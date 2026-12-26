@@ -1,0 +1,158 @@
+//! Laws for `std.game.audio`: levels stay in 16 bits, WAV files read back, panning keeps the power.
+
+use std.core.collections
+use std.math.core
+
+/// `n` in 0 to `top`, excluded.
+law_pick(n: i64, top: i64) : i64 => (n & 65535) % top
+
+/// Any numbers as 16-bit samples.
+law_samples(xs: _) : _ => xs.map((it & 65535) - 32768)
+
+law_in_range(xs: _) : bool => len(xs.keep(it < AU_MIN || it > AU_MAX)) == 0
+
+law_abs(v: f64) : f64 => v < 0.0 ? 0.0 - v : v
+
+#law("clipping leaves 16-bit samples alone and takes the rest to the nearer end")
+audio_clip(v: i64) {
+    c = au_clip(v)
+    #assert(c >= AU_MIN && c <= AU_MAX && (c == v || (v > AU_MAX && c == AU_MAX) || (v < AU_MIN && c == AU_MIN)))
+}
+
+#law("generated waves have the asked length and level, whatever the level asked")
+audio_waves(freq: i64, amp: i64) {
+    f = law_pick(freq, 4000) * 1.0
+    a = law_pick(amp, 60) / 10.0 - 3.0
+    level = clamp(law_abs(a) * 32767.0, 0.0, 32768.0)
+    sine = au_sine(f, 8000, 200, a)
+    square = au_square(f, 8000, 200, a)
+    #assert(len(sine) == 200 && len(square) == 200 && len(au_silence(200)) == 200)
+    #assert(law_in_range(sine) && law_in_range(square) && au_peak(sine) <= level + 0.5)
+    // A square wave only knows its two levels, and spends half of each period on either.
+    #assert(len(square.keep(it != square[0] && it != -square[0])) == 0 && law_abs(au_peak(square) - level) <= 1.0)
+    #assert(au_peak(au_silence(9)) == 0 && len(au_sine(f, 0, 200, a)) == 0 && len(au_square(f, 0, 200, a)) == 0)
+}
+
+#law("a tone crosses zero twice in each period")
+audio_pitch(n: i64) {
+    f = law_pick(n, 60) + 1
+    for [au_sine(f * 10.0, 8000, 1600, 0.5), au_square(f * 10.0, 8000, 1600, 0.5)] {
+        want = 4 * f
+        got = au_zero_crossings(it)
+        #assert(got >= want - 2 && got <= want + 1)
+    }
+}
+
+#law("the mean level lies between silence and the peak, and gain scales both")
+audio_levels(xs: _) {
+    s = law_samples(xs)
+    rms = au_rms(s)
+    #assert(rms >= 0.0 && rms <= au_peak(s) + 0.001 && (rms == 0.0) == (au_peak(s) == 0))
+    #assert(au_gain(s, 1.0) == s && au_peak(au_gain(s, 0.0)) == 0 && law_in_range(au_gain(s, 9.0)))
+    half = au_gain(s, 0.5)
+    for s { #assert(law_abs(half[index] - it * 0.5) <= 0.5) }
+}
+
+#law("a fade starts and ends in silence, leaves the middle alone and is never louder")
+audio_fade(xs: _, fade: i64) {
+    s = law_samples(xs)
+    f = law_pick(fade, 20)
+    out = au_fade(s, f)
+    #assert(len(out) == len(s))
+    for s {
+        inside = index >= f && index <= len(s) - 1 - f
+        #assert(law_abs(out[index]) <= law_abs(it) && out[index] * it >= 0 && (!inside || out[index] == it))
+    }
+    if f > 0 && len(s) > 0 { #assert(out[0] == 0 && out[len(s) - 1] == 0) }
+}
+
+#law("a pan keeps the power, and the two sides mirror each other")
+audio_pan_power(p: i64) {
+    pan = law_pick(p, 401) / 100.0 - 2.0
+    left = au_pan_left(pan)
+    right = au_pan_right(pan)
+    #assert(law_abs(left * left + right * right - 1.0) < 0.000001 && left > -0.000001 && right > -0.000001)
+    #assert(law_abs(au_pan_left(-pan) - right) < 0.000001 && (pan <= 0.0 || right > left) && (pan >= 0.0 || left > right))
+    #assert(pan > -1.0 || law_abs(left - 1.0) < 0.000001)
+}
+
+#law("a panned sound has both sides for each sample, and folds back to what it was in the middle")
+audio_pan_folds(xs: _, p: i64) {
+    s = law_samples(xs)
+    pan = law_pick(p, 201) / 100.0 - 1.0
+    st = au_pan(s, pan)
+    #assert(len(st) == 2 * len(s) && law_in_range(st))
+    mono = au_to_mono(st)
+    share = (au_pan_left(pan) + au_pan_right(pan)) / 2.0
+    for s {
+        #assert(law_abs(st[index * 2] - it * au_pan_left(pan)) <= 0.5 && law_abs(st[index * 2 + 1] - it * au_pan_right(pan)) <= 0.5)
+        #assert(law_abs(mono[index] - it * share) <= 1.5)
+    }
+}
+
+#law("a WAV file reads back with its format and samples, also after chunks it does not know")
+audio_wav_round_trip(xs: _, ch: i64, extra: _) {
+    channels = law_pick(ch, 6) + 1
+    s = law_samples(xs)
+    wav = au_wav_encode(s, channels, 44100)
+    #assert(len(wav) == AU_HEADER_LEN + 2 * len(s) && len(wav.keep(it < 0 || it > 255)) == 0)
+    // The sizes the header states are the sizes of the file.
+    #assert(au_get_u32(wav, 4) == len(wav) - 8 && au_get_u32(wav, 40) == 2 * len(s) && au_get_u32(wav, 28) == 88200 * channels)
+    // An unknown chunk between the two known ones; an odd one is padded.
+    mixed = au_put_u32(au_put_tag(wav[0..36], "LIST"), len(extra))
+    for extra { mixed = arr_push(mixed, it & 255) }
+    if len(extra) % 2 == 1 { mixed = arr_push(mixed, 0) }
+    for wav[36..len(wav)] { mixed = arr_push(mixed, it) }
+    for [wav, mixed] {
+        info = au_wav_parse(it) or err { panic "{err}" }
+        #assert(info.channels == channels && info.rate == 44100 && info.bits == 16 && info.data_len == 2 * len(s))
+        #assert(au_wav_samples(it, info) == s && info.frames() == len(s) / channels)
+        #assert(law_abs(info.seconds() * 44100.0 - info.frames()) < 0.001)
+    }
+}
+
+#law("a cut WAV file is refused or gives the samples that are there")
+audio_wav_cut(xs: _, at: i64) {
+    s = law_samples(xs)
+    wav = au_wav_encode(s, 1, 8000)
+    n = law_pick(at, len(wav) + 1)
+    if n < AU_HEADER_LEN {
+        #assert_err(au_wav_parse(wav[0..n]))
+        return
+    }
+    info = au_wav_parse(wav[0..n]) or err { panic "{err}" }
+    #assert(au_wav_samples(wav[0..n], info) == s[0..((n - AU_HEADER_LEN) / 2)])
+}
+
+#law("bytes that are no WAV file are refused, never a crash")
+audio_wav_noise(xs: _, at: i64, by: i64) {
+    if len(xs) < 12 { #assert_err(au_wav_parse(xs.map(it & 255))) }
+    wav = au_wav_encode([1, 2, 3], 1, 8000)
+    i = law_pick(at, len(wav))
+    wav[i] = by & 255
+    info = au_wav_parse(wav) or err { return }
+    #assert(info.channels > 0 && info.data_offset + info.data_len <= len(wav))
+    #assert(len(au_wav_samples(wav, info)) == info.data_len / (info.bits / 8))
+}
+
+#law("a mix is the sum of what was added at each place, clipped only at the end")
+audio_mixer(a: _, b: _, at: i64) {
+    x = law_samples(a)
+    y = law_samples(b)
+    start = law_pick(at, 12) - 2
+    from = start < 0 ? 0 : start
+    m = AudioMixer.new(1)
+    @m.add(x, 1.0)
+    #assert(@m.add_at(y, 1.0, start) == (len(x) > from + len(y) ? len(x) : from + len(y)))
+    out = m.render()
+    over = false
+    for out {
+        i = index
+        sum = (if i < len(x) { x[i] } else { 0 }) + (if i >= from && i < from + len(y) { y[i - from] } else { 0 })
+        #assert(it == au_clip(sum))
+        if sum != au_clip(sum) { over = true }
+    }
+    #assert(m.clips() == over && m.sample_count() == len(out) && m.frames() == len(out))
+    @m.clear()
+    #assert(m.sample_count() == 0)
+}

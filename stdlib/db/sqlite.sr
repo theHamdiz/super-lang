@@ -1,0 +1,406 @@
+//! std.db.sqlite — SQLite databases, in a file or in memory
+//!
+//! Import with:
+//!   use std.db.sqlite
+//!
+//!   db = Sqlite.open("app.db") or err { return }
+//!   db.exec("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, name TEXT NOT NULL)") or err { return }
+//!   db.run("INSERT INTO users (name) VALUES (?)", ["Amina"]) or err { return }
+//!   rows = db.query("SELECT * FROM users WHERE name = ?", ["Amina"]) or err { return }
+//!   for rows { print("{it.id} {it.name}") }
+//!
+//! This is the SQLite engine itself, so any SQLite tool can open the files. A file opens in WAL
+//! mode with foreign keys on and a five second busy timeout.
+//!
+//! Parameters are an array for `?` or `$1`, `$2`, … (the first value, the second, …), or a map for `:name`. They are bound, never pasted into the
+//! SQL. Rows are maps keyed by column name; NULL is `none`, BLOB is bytes, a column declared
+//! BOOLEAN is a `bool`, and arrays and maps are stored as JSON text.
+//!
+//! A `Sqlite` is a handle: copies share the connection. Statements from several tasks take turns on
+//! it, but a transaction belongs to the connection, so give each task that writes its own `open`.
+
+use sql
+use std.sys.fs
+use std.sys.proc
+
+/// Opens a private database that disappears when it is closed.
++SQLITE_MEMORY = ":memory:"
+
+/// The failure of `query_one` and `value` when the query answers no row.
++SQLITE_NO_ROW = "sqlite: no row"
+
+/// An open connection.
++Sqlite: Drop = {
+    handle: i64 = 0
+
+    /// Open the file at `path`, creating it when it is missing.
+    open(path: str) : Sqlite! => sqlite_connect(path, "rwc")
+
+    /// Open an existing file; writes fail.
+    open_readonly(path: str) : Sqlite! => sqlite_connect(path, "ro")
+
+    /// A private in-memory database, for tests and scratch work.
+    memory() : Sqlite! => sqlite_connect(SQLITE_MEMORY, "rwc")
+
+    /// Close the connection. Answers false when it was closed already.
+    close(@self) : bool {
+        done = host.sys_sqlite_close(self.handle)
+        self.handle = 0
+        done
+    }
+
+    /// Run any number of `;`-separated statements that take no parameters.
+    exec(self, script: str) : bool! => host.sys_sqlite_exec(self.handle, script)
+
+    /// Run one statement; answers how many rows it changed. `params` is `[]` when it takes none.
+    run(self, sql: str, params: _) : i64! => host.sys_sqlite_run(self.handle, sql, params)
+
+    /// Every row, as an array of maps.
+    query(self, sql: str, params: _) : _! => host.sys_sqlite_query(self.handle, sql, params)
+
+    /// Every row decoded as the struct `t`: `users = db.query(User, "SELECT id, name FROM users", [])`.
+    /// A field without a column keeps its default; a column that does not fit fails with its
+    /// place, like `row 3.age: expected i64, found str`.
+    query(self, t: type, sql: str, params: _) : _! {
+        rows = self.query(sql, params) or err { fail err }
+        sql_decode_rows(t, rows)
+    }
+
+    /// The first row. Fails with `SQLITE_NO_ROW` when there is none.
+    query_one(self, sql: str, params: _) : _! {
+        rows = self.query(sql, params) or err { fail err }
+        sql_first(rows, SQLITE_NO_ROW)
+    }
+
+    /// The first row decoded as the struct `t`:
+    /// `user = db.query_one(User, "SELECT * FROM users WHERE id = …", …) or return none`.
+    query_one(self, t: type, sql: str, params: _) : t! {
+        row = self.query_one(sql, params) or err { fail err }
+        t(row, "")
+    }
+
+    /// The first column of the first row, as in `db.value("SELECT count(*) FROM users", []) or 0`.
+    value(self, sql: str, params: _) : _! {
+        t = self.table(sql, params) or err { fail err }
+        sql_first_value(t.rows, SQLITE_NO_ROW)
+    }
+
+    /// `{cols, rows, affected}` with rows as arrays: keeps column order and repeated names.
+    table(self, sql: str, params: _) : _! => host.sys_sqlite_table(self.handle, sql, params)
+
+    /// Rowid of the last row this connection inserted.
+    last_id(self) : i64 {
+        st = host.sys_sqlite_status(self.handle) or err { return 0 }
+        st.last_id
+    }
+
+    /// Rows changed by the last INSERT, UPDATE or DELETE.
+    changes(self) : i64 {
+        st = host.sys_sqlite_status(self.handle) or err { return 0 }
+        st.changes
+    }
+
+    /// True between `begin` and `commit` or `rollback`.
+    in_tx(self) : bool {
+        st = host.sys_sqlite_status(self.handle) or err { return false }
+        st.in_tx
+    }
+
+    /// Start a transaction that takes the write lock now, waiting up to the busy timeout.
+    begin(self) : bool! => self.exec("BEGIN IMMEDIATE")
+    commit(self) : bool! => self.exec("COMMIT")
+    rollback(self) : bool! => self.exec("ROLLBACK")
+
+    /// Mark a point inside a transaction to come back to.
+    savepoint(self, name: str) : bool! => self.exec("SAVEPOINT {sql_ident(name)}")
+
+    /// Undo everything since `savepoint(name)`; the transaction goes on.
+    rollback_to(self, name: str) : bool! => self.exec("ROLLBACK TO {sql_ident(name)}")
+
+    /// Forget the savepoint and keep its work.
+    release(self, name: str) : bool! => self.exec("RELEASE {sql_ident(name)}")
+
+    /// What `std.db.migrate` calls first in each transaction. `tx` holds the write lock already.
+    lock_for_migration(self) : bool! => true
+
+    /// Run `body` in a transaction: commit when it returns a value, roll back when it fails, and
+    /// answer what it answered. Inside another `tx` it uses a savepoint, so only its own work is
+    /// undone.
+    ///
+    ///   db.tx(|tx| {
+    ///       tx.run("UPDATE accounts SET balance = balance - 10 WHERE id = 1", []) or err { fail err }
+    ///       tx.run("UPDATE accounts SET balance = balance + 10 WHERE id = 2", []) or err { fail err }
+    ///   }) or err { print("nothing changed: {err}") }
+    tx(self, body: _) : _! {
+        nested = self.in_tx()
+        start = nested ? "SAVEPOINT super_tx" : "BEGIN IMMEDIATE"
+        self.exec(start) or err { fail err }
+        out = body(self) or err {
+            why = "{err}"
+            undo = nested ? "ROLLBACK TO super_tx; RELEASE super_tx" : "ROLLBACK"
+            // SQLite may have rolled back already (disk full, for one).
+            if self.in_tx() { self.exec(undo) or false }
+            fail why
+        }
+        finish = nested ? "RELEASE super_tx" : "COMMIT"
+        self.exec(finish) or err {
+            why = "{err}"
+            if self.in_tx() && !nested { self.exec("ROLLBACK") or false }
+            fail why
+        }
+        out
+    }
+
+    /// How long a statement waits for another connection's lock before it fails.
+    busy_timeout(self, ms: i64) : bool! => host.sys_sqlite_busy_timeout(self.handle, ms)
+
+    /// Copy the database to a file while it stays in use.
+    backup(self, path: str) : bool! => host.sys_sqlite_backup(self.handle, path)
+
+    /// Names of the tables, sorted.
+    tables(self) : _! {
+        rows = self.query("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite^_%' ESCAPE '^' ORDER BY name", []) or err { fail err }
+        rows.map(it.name)
+    }
+
+    /// Columns of `table` in order: `{name, kind, required, key}`. Empty for an unknown table.
+    columns(self, table: str) : _! {
+        rows = self.query("SELECT name, type AS kind, \"notnull\" AS required, pk FROM pragma_table_info(?)", [table]) or err { fail err }
+        rows.map({name: it.name, kind: it.kind, required: it.required == 1, key: it.pk > 0})
+    }
+
+    /// Version of the SQLite library.
+    version(self) : str! {
+        st = host.sys_sqlite_status(self.handle) or err { fail err }
+        st.version
+    }
+
+    /// A forgotten connection is closed when its last holder goes away.
+    drop(@self) { @self.close() }
+}
+
+sqlite_connect(path: str, mode: str) : Sqlite! {
+    handle = host.sys_sqlite_open(path, mode) or err { fail err }
+    Sqlite.{handle}
+}
+
+// --- tests ----------------------------------------------------------------------------------------
+
+scratch(name: str) : str => "{fs_temp_dir()}/super-sqlite-{proc_pid()}-{name}.db"
+
+scrap(path: str) {
+    for ["", "-wal", "-shm"] { fs_remove(path + it) or false }
+}
+
+shop() : Sqlite! {
+    db = Sqlite.memory() or err { fail err }
+    db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, sku TEXT UNIQUE, price REAL, live BOOLEAN, raw BLOB)") or err { fail err }
+    db
+}
+
+test "rows, parameters and counters" {
+    db = shop() or err { panic "{err}" }
+    assert_eq(db.run("INSERT INTO items (sku, price, live) VALUES (?, ?, true)", ["a'; DROP TABLE items; --", 1.5]) or -1, 1)
+    assert_eq(db.last_id(), 1)
+    assert_eq(db.run("INSERT INTO items (sku, live) VALUES (:sku, :live)", {sku: "日本 ☕", live: false}) or -1, 1)
+    assert_eq(db.last_id(), 2)
+    rows = db.query("SELECT * FROM items ORDER BY id", []) or []
+    assert_eq(len(rows), 2)
+    assert_eq(rows[0].sku, "a'; DROP TABLE items; --")
+    assert_eq(rows[0].price, 1.5)
+    assert_eq(rows[0].live, true)
+    assert_eq(rows[1].sku, "日本 ☕")
+    #assert(rows[1].price == none)
+    assert_eq(db.run("UPDATE items SET price = 2", []) or -1, 2)
+    assert_eq(db.changes(), 2)
+    big = db.value("SELECT ?", [-9223372036854775807 - 1]) or 0
+    assert_eq(big, -9223372036854775807 - 1)
+    #assert(@db.close())
+    #assert(!@db.close())
+}
+
+test "numbered parameters take the value of their number, wherever they stand" {
+    db = shop() or err { panic "{err}" }
+    db.run("INSERT INTO items (price, sku) VALUES ($2, $1)", ["tea", 2.5]) or err { panic "{err}" }
+    assert_eq(db.run("UPDATE items SET sku = $2, price = $3 WHERE sku = $1", ["tea", "coffee", 4.0]) or -1, 1)
+    row = db.query_one("SELECT sku, price FROM items WHERE price > $1 AND price < $1 + 9", [3.5]) or {sku: "", price: 0.0}
+    assert_eq(row.sku, "coffee")
+    assert_eq(row.price, 4.0)
+    #assert_err(db.query("SELECT $1, $2", [1]))
+    #assert_err(db.query("SELECT $0", [1]))
+    @db.close()
+}
+
+test "one row, one value, and none of either" {
+    db = shop() or err { panic "{err}" }
+    assert_eq(db.value("SELECT count(*) FROM items", []) or -1, 0)
+    why = ""
+    db.query_one("SELECT * FROM items WHERE id = ?", [9]) or err { why = "{err}" }
+    assert_eq(why, SQLITE_NO_ROW)
+    db.run("INSERT INTO items (sku) VALUES (?)", ["x"]) or 0
+    row = db.query_one("SELECT id, sku FROM items", []) or {id: 0, sku: ""}
+    assert_eq(row.sku, "x")
+    t = db.table("SELECT 1 AS a, 2 AS a", []) or err { panic "{err}" }
+    assert_eq(len(t.cols), 2)
+    assert_eq(t.rows[0][1], 2)
+    @db.close()
+}
+
+test "mistakes are errors that say what is wrong" {
+    db = shop() or err { panic "{err}" }
+    why = ""
+    db.query("SELEC 1", []) or err { why = "{err}" }
+    #assert(contains(why, "syntax error"))
+    db.run("INSERT INTO items (sku) VALUES (?)", []) or err { why = "{err}" }
+    #assert(contains(why, "takes 1 parameter"))
+    db.run("INSERT INTO items (sku) VALUES (?), (?)", ["same", "same"]) or err { why = "{err}" }
+    #assert(contains(why, "UNIQUE constraint failed: items.sku"))
+    @db.close()
+    db.query("SELECT 1", []) or err { why = "{err}" }
+    #assert(contains(why, "closed"))
+    Sqlite.open("/no/such/dir/x.db") or err { why = "{err}" }
+    #assert(contains(why, "unable to open"))
+}
+
+test "transactions commit, roll back and nest" {
+    db = shop() or err { panic "{err}" }
+    got = db.tx(|tx| {
+        tx.run("INSERT INTO items (sku) VALUES (?)", ["a"]) or err { fail err }
+        "done"
+    }) or "failed"
+    assert_eq(got, "done")
+    why = ""
+    db.tx(|tx| {
+        tx.run("INSERT INTO items (sku) VALUES (?)", ["b"]) or err { fail err }
+        tx.run("INSERT INTO items (sku) VALUES (?)", ["a"]) or err { fail err }
+        "unreachable"
+    }) or err { why = "{err}" }
+    #assert(contains(why, "UNIQUE"))
+    assert_eq(db.value("SELECT count(*) FROM items", []) or -1, 1)
+    #assert(!db.in_tx())
+    db.tx(|tx| {
+        tx.run("INSERT INTO items (sku) VALUES (?)", ["c"]) or err { fail err }
+        tx.tx(|inner| {
+            inner.run("INSERT INTO items (sku) VALUES (?)", ["d"]) or err { fail err }
+            fail "changed my mind"
+        }) or none
+        "kept c"
+    }) or err { why = "{err}" }
+    assert_eq(db.value("SELECT count(*) FROM items", []) or -1, 2)
+    db.begin() or false
+    db.run("INSERT INTO items (sku) VALUES ('e')", []) or 0
+    db.savepoint("here") or false
+    db.run("INSERT INTO items (sku) VALUES ('f')", []) or 0
+    db.rollback_to("here") or false
+    db.release("here") or false
+    db.commit() or false
+    assert_eq(db.value("SELECT count(*) FROM items", []) or -1, 3)
+    @db.close()
+}
+
+test "tables and columns" {
+    db = shop() or err { panic "{err}" }
+    names = db.tables() or []
+    assert_eq(len(names), 1)
+    assert_eq(names[0], "items")
+    cols = db.columns("items") or []
+    assert_eq(len(cols), 5)
+    assert_eq(cols[0].name, "id")
+    #assert(cols[0].key && !cols[1].key)
+    assert_eq(cols[1].kind, "TEXT")
+    assert_eq(len(db.columns("nope") or []), 0)
+    @db.close()
+}
+
+test "a file keeps its data across close, reopen, backup and another process" {
+    path = scratch("file")
+    copy = scratch("copy")
+    db = Sqlite.open(path) or err { panic "{err}" }
+    db.exec("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT); INSERT INTO notes (body) VALUES ('kept')") or err { panic "{err}" }
+    #assert(db.backup(copy) or false)
+    @db.close()
+
+    ro = Sqlite.open_readonly(copy) or err { panic "{err}" }
+    assert_eq(ro.value("SELECT body FROM notes", []) or "", "kept")
+    #assert_err(ro.run("DELETE FROM notes", []))
+    @ro.close()
+
+    script = scratch("child") + ".sr"
+    code = r"use std.db.sqlite
+
+main() {
+    args = host.sys_args()
+    db = Sqlite.open(args[1]) or err { return print(err) }
+    print(db.value(args[2], []) or 0)
+    db.run(args[3], []) or err { print(err) }
+}
+"
+    #assert(fs_write_str(script, code) or false)
+    exe = host.sys_env_get("SUPER_BIN") or if fs_exists("/proc/self/exe") { "/proc/self/exe" } else { "super" }
+    child = proc_run(exe, ["run", script, "--", path, "SELECT body FROM notes", "INSERT INTO notes (body) VALUES ('from the child')"]) or err { panic "{err}" }
+    assert_eq(child.stderr, "")
+    #assert(contains(child.stdout, "kept"))
+    again = Sqlite.open(path) or err { panic "{err}" }
+    assert_eq(again.value("SELECT body FROM notes WHERE id = 2", []) or "", "from the child")
+    @again.close()
+    fs_remove(script) or false
+    scrap(path)
+    scrap(copy)
+}
+
+test "tasks write to one file through their own connections" {
+    path = scratch("tasks")
+    db = Sqlite.open(path) or err { panic "{err}" }
+    db.exec("CREATE TABLE hits (n INTEGER)") or false
+    scope {
+        for 0..8 {
+            spawn {
+                mine = Sqlite.open(path) or err { panic "{err}" }
+                for 0..25 { mine.run("INSERT INTO hits VALUES (1)", []) or err { print("{err}") } }
+                @mine.close()
+            }
+        }
+    }
+    assert_eq(db.value("SELECT count(*) FROM hits", []) or -1, 200)
+    @db.close()
+    scrap(path)
+}
+
+SqliteItem = {
+    id: i64 = 0
+    sku: str = ""
+    on_sale: bool = false
+    note: str? = none
+    missing: i64 = 7
+}
+
+test "rows as structs" {
+    db = Sqlite.memory() or err { panic "{err}" }
+    db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, sku TEXT, on_sale BOOLEAN, note TEXT)") or err { panic "{err}" }
+    db.run("INSERT INTO items VALUES (1, 'a', 1, NULL), (2, 'b', 0, 'n')", []) or err { panic "{err}" }
+    items = db.query(SqliteItem, "SELECT * FROM items ORDER BY id", []) or err { panic "{err}" }
+    assert_eq(items, [SqliteItem{id: 1, sku: "a", on_sale: true}, SqliteItem{id: 2, sku: "b", note: "n"}])
+    b = db.query_one(SqliteItem, "SELECT * FROM items WHERE id = ?", [2]) or err { panic "{err}" }
+    assert_eq(b.note, "n")
+    why = ""
+    db.query_one(SqliteItem, "SELECT * FROM items WHERE id = 9", []) or err { why = err }
+    assert_eq(why, SQLITE_NO_ROW)
+    db.query(SqliteItem, "SELECT 1 AS id UNION ALL SELECT 'x'", []) or err { why = err }
+    assert_eq(why, "row 1.id: expected i64, found str")
+    @db.close()
+}
+
+test "a commit that SQLite refuses leaves nothing behind" {
+    db = Sqlite.open(":memory:") or err { panic "{err}" }
+    db.exec("PRAGMA foreign_keys = ON; CREATE TABLE owners (id INTEGER PRIMARY KEY);
+        CREATE TABLE pets (owner INTEGER REFERENCES owners (id) DEFERRABLE INITIALLY DEFERRED)") or err { panic "{err}" }
+    why = ""
+    db.tx(|tx| {
+        tx.run("INSERT INTO pets VALUES (?)", [7]) or err { fail err }
+        "the owner is only looked for at the end"
+    }) or err { why = "{err}" }
+    #assert(contains(why, "FOREIGN KEY"))
+    #assert(!db.in_tx())
+    assert_eq(db.value("SELECT count(*) FROM pets", []) or -1, 0)
+    @db.close()
+}

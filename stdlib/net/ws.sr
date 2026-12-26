@@ -1,0 +1,1004 @@
+//! std.net.ws — WebSocket (RFC 6455) frames and handshake helpers
+//!
+//! Import with:
+//!   use std.net.ws
+//!
+//!   wire = ws_encode(ws_text("hello"), 0)        // server -> client, unmasked
+//!   frame = ws_decode(wire) or err { return }
+//!   reply = ws_pong_for(ws_ping([1, 2]))
+//!
+//! Frames carry their payload as a byte array (i64 values 0..255). Masking uses
+//! a 32-bit key given as an integer; pass 0 to send unmasked (server frames).
+//! A whole connection, `ws://` or `wss://`:
+//!
+//!   app = @app.get("/chat", |req| { takeover(|conn| { chat(conn, req) }) })
+//!
+//!   chat(conn: Conn, req: Request) {
+//!       ws = WsConn.accept(conn, req) or err { return }
+//!       loop {
+//!           msg = @ws.recv() or err { break }
+//!           @ws.send_text("echo {msg.text}") or err { break }
+//!       }
+//!   }
+//!
+//!   ws = WsConn.connect("wss://example.com/chat") or err { return }
+//!
+//! Accept digests use `sha1_base64` from std.sec.hash; offline tests use
+//! `ws_upgrade_response_with` with a precomputed digest.
+
+use std.core.str
+use std.core.collections
+use std.sec.hash
+use std.sec.encoding
+use std.io.socket
+
+/// `WS_CONTINUATION` is `0`.
++WS_CONTINUATION = 0
+/// `WS_TEXT` is `1`.
++WS_TEXT = 1
+/// `WS_BINARY` is `2`.
++WS_BINARY = 2
+/// `WS_CLOSE` is `8`.
++WS_CLOSE = 8
+/// `WS_PING` is `9`.
++WS_PING = 9
+/// `WS_PONG` is `10`.
++WS_PONG = 10
+
+/// `WS_GUID` is `"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"`.
++WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+/// `WS_VERSION` is `"13"`.
++WS_VERSION = "13"
+/// `WS_MAX_CONTROL_PAYLOAD` is `125`.
++WS_MAX_CONTROL_PAYLOAD = 125
+
+/// `WS_CLOSE_NORMAL` is `1000`.
++WS_CLOSE_NORMAL = 1000
+/// `WS_CLOSE_GOING_AWAY` is `1001`.
++WS_CLOSE_GOING_AWAY = 1001
+/// `WS_CLOSE_PROTOCOL_ERROR` is `1002`.
++WS_CLOSE_PROTOCOL_ERROR = 1002
+/// `WS_CLOSE_UNSUPPORTED` is `1003`.
++WS_CLOSE_UNSUPPORTED = 1003
+/// `WS_CLOSE_TOO_BIG` is `1009`.
++WS_CLOSE_TOO_BIG = 1009
+
+/// `WsFrame` is one WebSocket frame (fin, opcode, mask, payload).
++WsFrame = {
+    /// Fin on `WsFrame` (`bool`). Defaults to `true`.
+    fin: bool = true
+    /// Opcode on `WsFrame` (`i64`). Defaults to `1`.
+    opcode: i64 = 1
+    /// Masked on `WsFrame` (`bool`). Defaults to `false`.
+    masked: bool = false
+    /// Payload on `WsFrame`. Defaults to `[]`.
+    payload: _ = []
+}
+
+/// Same as `len`.
++ws_count(a: _) : i64 => len(a)
+
+/// Same as `byte_len`.
++ws_len(s: str) : i64 => byte_len(s)
+
+/// Ws pow (`base`, `n`). Returns `i64`.
++ws_pow(base: i64, n: i64) : i64 {
+    acc = 1
+    for 0..n { acc = acc * base }
+    acc
+}
+
+/// Ws xor8 (`a`, `b`). Returns `i64`.
++ws_xor8(a: i64, b: i64) : i64 {
+    (a ^ b) & 255
+}
+
+/// In-place word-XOR masking — mutates `@payload` without building a new buffer.
++ws_unmask_inplace(@payload, key: _) {
+    n = len(payload)
+    for 0..n {
+        payload[it] = ws_xor8(payload[it], key[it & 3])
+    }
+}
+
+/// Ws unmask words (`payload`, `key`).
++ws_unmask_words(payload: _, key: _) : _ {
+    out = arr_new(len(payload), 0)
+    n = len(payload)
+    for 0..n {
+        out = arr_set(out, it, ws_xor8(payload[it], key[it & 3]))
+    }
+    out
+}
+
+/// Code of the ASCII character `c`, and 63 (`?`) for any other.
++ws_byte_of(c: str) : i64 {
+    b = ord(c)
+    if b < 0 || b > 127 { return 63 }
+    b
+}
+
+/// The character with code `b`.
++ws_char_of(b: i64) : str => chr(b)
+
+// --- frame construction ------------------------------------------------------------------
+
+/// Encode one WebSocket frame.
++ws_frame(opcode: i64, payload: _) : WsFrame => WsFrame.{fin: true, opcode, masked: false, payload}
+
+/// WebSocket text frame whose payload is `s`.
++ws_text(s: str) : WsFrame {
+    ws_frame(WS_TEXT, socket_octets(s))
+}
+
+/// WebSocket binary frame whose payload is `payload`.
++ws_binary(payload: _) : WsFrame => ws_frame(WS_BINARY, payload)
+/// WebSocket ping frame.
++ws_ping(payload: _) : WsFrame => ws_frame(WS_PING, payload)
+/// WebSocket pong frame.
++ws_pong(payload: _) : WsFrame => ws_frame(WS_PONG, payload)
+
+/// The pong a peer must answer a ping with: same payload.
++ws_pong_for(ping: WsFrame) : WsFrame => ws_frame(WS_PONG, ping.payload)
+
+/// WebSocket close frame. A reason that does not fit into a control frame is cut, between two
+/// characters.
++ws_close(code: i64, reason: str) : WsFrame {
+    bytes = [(code >> 8) & 255, code & 255]
+    room = WS_MAX_CONTROL_PAYLOAD - 2
+    for 0..char_count(reason) {
+        octets = socket_octets(reason[it])
+        if ws_count(octets) > room { break }
+        room -= ws_count(octets)
+        for octets { bytes = arr_push(bytes, it) }
+    }
+    ws_frame(WS_CLOSE, bytes)
+}
+
+/// True when this frame is close, ping, or pong.
++ws_is_control(f: WsFrame) : bool => f.opcode >= 8
+
+/// Ws text of (`f`). Returns `str`.
++ws_text_of(f: WsFrame) : str {
+    socket_buf_text(f.payload)
+}
+
+/// Status code of a close frame, or -1 when the frame carries none.
++ws_close_code(f: WsFrame) : i64 {
+    ensure f.opcode == WS_CLOSE else { return -1 }
+    bytes = f.payload
+    ensure ws_count(bytes) >= 2 else { return -1 }
+    bytes[0] * 256 + bytes[1]
+}
+
+// --- encoding ---------------------------------------------------------------------------------
+
+/// Serialize one frame. `mask_key` 0 means unmasked; otherwise the low 32 bits are
+/// written big-endian and the payload is XOR-masked with them.
++ws_encode(f: WsFrame, mask_key: i64) : _! {
+    n = len(f.payload)
+    ensure !ws_is_control(f) || n <= WS_MAX_CONTROL_PAYLOAD else {
+        fail "ws: control frame payload too large"
+    }
+    ensure !ws_is_control(f) || f.fin else {
+        fail "ws: control frames cannot be fragmented"
+    }
+    masked = mask_key != 0
+    head = 2
+    if n >= 126 { head = 4 }
+    if n >= 65536 { head = 10 }
+    if masked { head += 4 }
+    out = arr_new(head + n, 0)
+    b0 = f.opcode
+    if (f.fin) { b0 += 128 }
+    out = arr_set(out, 0, b0)
+    mbit = 0
+    if masked { mbit = 128 }
+    at = 1
+    if n < 126 {
+        out = arr_set(out, at, mbit + n)
+        at += 1
+    } else {
+        if n < 65536 {
+            out = arr_set(out, at, mbit + 126)
+            out = arr_set(out, at + 1, n / 256)
+            out = arr_set(out, at + 2, n % 256)
+            at += 3
+        } else {
+            out = arr_set(out, at, mbit + 127)
+            at += 1
+            for 0..8 { out = arr_set(out, at + it, (n >> (8 * (7 - it))) & 255) }
+            at += 8
+        }
+    }
+    key = arr_new(4, 0)
+    if masked {
+        for 0..4 {
+            kb = (mask_key >> (8 * (3 - it))) & 255
+            key = arr_set(key, it, kb)
+            out = arr_set(out, at + it, kb)
+        }
+        at += 4
+    }
+    bytes = f.payload
+    if masked { bytes = ws_unmask_words(bytes, key) }
+    for 0..n {
+        out = arr_set(out, at + it, bytes[it])
+    }
+    out
+}
+
+/// Total encoded size of the frame whose header starts `wire`, or -1 if the
+/// header itself is incomplete, or -2 if its length has the sign bit set.
++ws_frame_size(wire: _) : i64 {
+    total = ws_count(wire)
+    ensure total >= 2 else { return -1 }
+    len7 = wire[1] % 128
+    masked = wire[1] >= 128
+    head = 2
+    plen = len7
+    if len7 == 126 {
+        ensure total >= 4 else { return -1 }
+        head = 4
+        plen = wire[2] * 256 + wire[3]
+    }
+    if len7 == 127 {
+        ensure total >= 10 else { return -1 }
+        head = 10
+        plen = 0
+        for 0..8 { plen = plen * 256 + wire[2 + it] }
+        // Leave room for the header, so that the sum below cannot wrap either.
+        if plen < 0 || plen > 9223372036854775793 { return -2 }
+    }
+    if masked { head += 4 }
+    head + plen
+}
+
+/// Close code for a frame header that breaks RFC 6455 section 5.2, or 0: reserved bits, unknown
+/// opcodes, long or fragmented control frames.
+ws_header_fault(b0: i64, len7: i64) : i64 {
+    opcode = b0 & 15
+    if (b0 & 112) != 0 || (opcode > 2 && opcode < 8) || opcode > 10 { return WS_CLOSE_PROTOCOL_ERROR }
+    if opcode >= 8 && (b0 < 128 || len7 > WS_MAX_CONTROL_PAYLOAD) { return WS_CLOSE_PROTOCOL_ERROR }
+    0
+}
+
+/// True when a payload of `size` bytes could not have used a shorter length field than `len7` says.
+ws_length_minimal(len7: i64, size: i64) : bool {
+    if len7 == 126 { return size >= 126 }
+    if len7 == 127 { return size >= 65536 }
+    true
+}
+
+/// Frame parsed from the bytes `wire`, or fail when it is cut off or breaks the framing rules.
++ws_decode(wire: _) : WsFrame! {
+    size = ws_frame_size(wire)
+    ensure size != -1 else {
+        fail "ws: incomplete header"
+    }
+    ensure size >= 0 && ws_header_fault(wire[0], wire[1] % 128) == 0 else {
+        fail "ws: protocol error"
+    }
+    ensure len(wire) >= size else {
+        fail "ws: incomplete payload"
+    }
+    fin = wire[0] >= 128
+    opcode = wire[0] % 16
+    masked = wire[1] >= 128
+    len7 = wire[1] % 128
+    head = 2
+    if len7 == 126 { head = 4 }
+    if len7 == 127 { head = 10 }
+    key_at = head
+    if masked { head += 4 }
+    plen = size - head
+    ensure ws_length_minimal(len7, plen) else {
+        fail "ws: protocol error"
+    }
+    payload = arr_new(plen, 0)
+    for 0..plen {
+        payload = arr_set(payload, it, wire[head + it])
+    }
+    if masked {
+        key = [wire[key_at], wire[key_at + 1], wire[key_at + 2], wire[key_at + 3]]
+        ws_unmask_inplace(@payload, key)
+    }
+    WsFrame.{fin, opcode, masked, payload}
+}
+
+// --- fixed-capacity rooms / pubsub -----------------------------------------------------------
+
+/// `WsRoom` is a set of WebSocket clients that share broadcasts.
++WsRoom = {
+    /// Clients on `WsRoom`. Defaults to `[]`.
+    clients: _ = []
+    /// Head on `WsRoom` (`i64`). Defaults to `0`.
+    head: i64 = 0
+    /// Count on `WsRoom` (`i64`). Defaults to `0`.
+    count: i64 = 0
+    /// Cap on `WsRoom` (`i64`). Defaults to `0`.
+    cap: i64 = 0
+
+    /// Create a fresh `WsRoom`.
+    new(cap: i64) : WsRoom {
+        n = cap
+        if n < 1 { n = 1 }
+        WsRoom.{clients: arr_new(n, -1), head: 0, count: 0, cap: n}
+    }
+
+    /// Has on this `WsRoom` (`client`).
+    has(self, client: i64) : bool {
+        n = self.count
+        for 0..n {
+            if self.clients[(self.head + it) % self.cap] == client { return true }
+        }
+        false
+    }
+
+    /// Join on this `WsRoom` (`client`).
+    join(@self, client: i64) : bool {
+        ensure self.has(client) == false && self.count < self.cap else { return false }
+        tail = (self.head + self.count) % self.cap
+        self.clients = arr_set(self.clients, tail, client)
+        self.count += 1
+        true
+    }
+
+    /// O(1) swap-remove: swap with last occupied slot, then shrink.
+    leave(@self, client: i64) : bool {
+        at = -1
+        n = self.count
+        for 0..n {
+            if at < 0 && self.clients[(self.head + it) % self.cap] == client { at = it }
+        }
+        ensure at >= 0 else { return false }
+        last = (self.head + self.count - 1) % self.cap
+        slot = (self.head + at) % self.cap
+        self.clients = arr_set(self.clients, slot, self.clients[last])
+        self.clients = arr_set(self.clients, last, -1)
+        self.count -= 1
+        true
+    }
+
+    /// Subscribers on this `WsRoom`.
+    subscribers(self) : _ {
+        out = arr_new(self.count, -1)
+        n = self.count
+        for 0..n {
+            out = arr_set(out, it, self.clients[(self.head + it) % self.cap])
+        }
+        out
+    }
+}
+
+// --- handshake -----------------------------------------------------------------------------------
+
+/// Validate the client's upgrade request headers (values as received).
++ws_check_upgrade(upgrade: str, connection: str, key: str, version: str) : bool {
+    ws_has_token(upgrade, "websocket") && ws_has_token(connection, "upgrade") && ws_valid_key(key) && version == WS_VERSION
+}
+
+/// True when the comma-separated header value `list` holds `token` (lower case), in any case.
+ws_has_token(list: str, token: str) : bool {
+    for split(list, ",") {
+        if to_lower(trim(it)) == token { return true }
+    }
+    false
+}
+
+/// Sec-WebSocket-Accept value for the client key `client_key`, or fail.
++ws_accept_key(client_key: str) : str! {
+    digest = sha1_base64("{client_key}{WS_GUID}") or ""
+    ensure digest != "" else {
+        fail "ws: sha1_base64 unavailable"
+    }
+    digest
+}
+
+/// HTTP 101 response that completes a WebSocket handshake.
++ws_upgrade_response_with(accept: str) : str {
+    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+}
+
+/// HTTP 101 response that completes a WebSocket handshake, or fail.
++ws_upgrade_response(client_key: str) : str! {
+    accept = ws_accept_key(client_key) or ""
+    ensure accept != "" else {
+        fail "ws: cannot compute accept key"
+    }
+    ws_upgrade_response_with(accept)
+}
+
+// --- connections ------------------------------------------------------------------------------------
+
+/// One complete message.
++WsMessage = {
+    /// `WS_TEXT` or `WS_BINARY`.
+    opcode: i64 = 1
+    /// The message when it is text.
+    text: str = ""
+    /// The bytes when it is binary.
+    data: _ = []
+}
+
+/// An open WebSocket, either end. `recv` answers pings by itself and joins fragments.
++WsConn: Drop = {
+    /// Socket, plain or TLS. Defaults to `-1`.
+    fd: i64 = -1
+    /// Bytes received and not looked at yet.
+    buf: _ = []
+    /// True for the client's end, which masks what it sends.
+    client: bool = false
+    /// True once the connection has ended. Defaults to `false`.
+    closed: bool = false
+    /// Close code the peer sent, or `-1`.
+    close_code: i64 = -1
+    /// Longest message to accept. Defaults to 1 MiB.
+    max_message: i64 = 1048576
+
+    /// Server side: answer the upgrade request `req` on `conn`, inside a `takeover` handler of
+    /// `std.net.http`. A request that is no valid upgrade gets a 400 or 426 reply, and this fails.
+    accept(conn: _, req: _) : WsConn! {
+        key = ws_req_header(req, "sec-websocket-key")
+        upgrade = ws_req_header(req, "upgrade")
+        connection = ws_req_header(req, "connection")
+        version = ws_req_header(req, "sec-websocket-version")
+        why = ""
+        if req.method != "GET" || !ws_has_token(upgrade, "websocket") || !ws_has_token(connection, "upgrade") { why = "400 Bad Request" }
+        if why == "" && version != WS_VERSION { why = "426 Upgrade Required" }
+        if why == "" && !ws_valid_key(key) { why = "400 Bad Request" }
+        if why != "" {
+            socket_tcp_write(conn.fd, "HTTP/1.1 {why}\r\nSec-WebSocket-Version: {WS_VERSION}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") or -1
+            fail "ws: not a WebSocket upgrade"
+        }
+        reply = ws_upgrade_response(key) or err { fail "{err}" }
+        socket_set_timeout(conn.fd, 0, conn.write_timeout_ms) or false
+        socket_tcp_write(conn.fd, reply) or err { fail "ws: {err}" }
+        WsConn.{fd: conn.fd, buf: conn.buf, client: false}
+    }
+
+    /// Client side: connect to a `ws://` or `wss://` URL, or fail.
+    connect(url: str) : WsConn! => WsConn.connect_with(url, "", 10000)
+
+    /// `connect` that also trusts the authorities in `ca_pem` (PEM text) and gives up after
+    /// `timeout_ms`.
+    connect_with(url: str, ca_pem: str, timeout_ms: i64) : WsConn! {
+        secure = starts_with(url, "wss://")
+        if !secure && !starts_with(url, "ws://") { fail "ws: not a ws:// or wss:// URL" }
+        rest = url[find(url, "//") + 2..char_count(url)]
+        slash = find(rest, "/")
+        host_part = rest
+        path = "/"
+        if slash >= 0 {
+            host_part = rest[0..slash]
+            path = rest[slash..char_count(rest)]
+        }
+        if host_part == "" || contains(path, " ") || contains(url, "\r") || contains(url, "\n") || contains(host_part, "@") { fail "ws: bad URL" }
+        addr = host_part
+        bracket = find(host_part, "]")
+        if find_from(host_part, ":", max_of(bracket, 0)) < 0 {
+            addr = "{host_part}:80"
+            if secure { addr = "{host_part}:443" }
+        }
+        fd = -1
+        if secure {
+            fd = socket_tls_dial(addr, "", "http/1.1", ca_pem, timeout_ms) or err { fail "ws: {err}" }
+        } else {
+            fd = socket_tcp_dial(addr, timeout_ms) or err { fail "ws: {err}" }
+        }
+        socket_set_timeout(fd, timeout_ms, timeout_ms) or false
+        key = base64_encode_bytes(socket_octets_of(host.sys_rand_bytes(16)))
+        socket_tcp_write(fd, "GET {path} HTTP/1.1\r\nHost: {host_part}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: {WS_VERSION}\r\n\r\n") or -1
+        buf = socket_buf_slice("", 0, 0)
+        end = -1
+        for 0..64 {
+            got = socket_tcp_read(fd, 4096) or socket_buf_slice("", 0, 0)
+            if socket_buf_len(got) == 0 { break }
+            buf = socket_buf_concat(buf, got)
+            end = socket_buf_find(buf, "\r\n\r\n", 0)
+            if end >= 0 { break }
+        }
+        head = ""
+        if end >= 0 { head = socket_buf_text(socket_buf_slice(buf, 0, end + 2)) }
+        if !ws_reply_ok(head, ws_accept_key(key) or "?") {
+            socket_fd_close(fd)
+            fail "ws: the server refused the upgrade"
+        }
+        socket_set_timeout(fd, 0, timeout_ms) or false
+        WsConn.{fd, buf: socket_buf_slice(buf, end + 4, socket_buf_len(buf)), client: true}
+    }
+
+    /// Fail a `recv` that waits longer than `ms`; 0 = wait as long as it takes.
+    set_timeout(self, ms: i64) : bool => socket_set_timeout(self.fd, ms, 10000) or false
+
+    /// Next text or binary message, or fail when the connection has ended.
+    recv(@self) : WsMessage! {
+        opcode = 0
+        parts = socket_buf_slice("", 0, 0)
+        loop {
+            if self.closed { fail "ws: closed" }
+            f = @self.next_frame() or err {
+                @self.abort()
+                fail "{err}"
+            }
+            if f.why > 0 {
+                @self.close(f.why, "")
+                fail "ws: protocol error {f.why}"
+            }
+            if f.opcode == WS_PING {
+                @self.send(WS_PONG, f.payload) or -1
+                continue
+            }
+            if f.opcode == WS_PONG { continue }
+            if f.opcode == WS_CLOSE {
+                self.close_code = 1005
+                code = WS_CLOSE_NORMAL
+                if socket_buf_len(f.payload) >= 2 {
+                    two = socket_octets_of(socket_buf_slice(f.payload, 0, 2))
+                    self.close_code = two[0] * 256 + two[1]
+                }
+                @self.close(code, "")
+                fail "ws: closed by the peer ({self.close_code})"
+            }
+            // A new message may only begin once the previous one is complete.
+            if (f.opcode == WS_CONTINUATION) != (opcode != 0) || f.opcode > WS_BINARY {
+                @self.close(WS_CLOSE_PROTOCOL_ERROR, "")
+                fail "ws: unexpected frame"
+            }
+            if f.opcode != WS_CONTINUATION { opcode = f.opcode }
+            if socket_buf_len(parts) + socket_buf_len(f.payload) > self.max_message {
+                @self.close(WS_CLOSE_TOO_BIG, "")
+                fail "ws: message too big"
+            }
+            if socket_buf_len(parts) == 0 { parts = f.payload } else { parts = socket_buf_concat(parts, f.payload) }
+            if !f.fin { continue }
+            if opcode == WS_BINARY { return WsMessage.{opcode, text: "", data: parts} }
+            text = socket_buf_text(parts)
+            if socket_text_len(text) != socket_buf_len(parts) || (text != "" && socket_buf_find(parts, text, 0) != 0) {
+                @self.close(1007, "")
+                fail "ws: text is not UTF-8"
+            }
+            return WsMessage.{opcode, text, data: []}
+        }
+        fail "ws: closed"
+    }
+
+    /// Send a text message, or fail.
+    send_text(@self, s: str) : i64! => @self.send(WS_TEXT, s)
+
+    /// Send a binary message (bytes, or an array of values 0..255), or fail.
+    send_binary(@self, data: _) : i64! => @self.send(WS_BINARY, data)
+
+    /// Ask the peer for a sign of life; `recv` skips its answer.
+    ping(@self) : i64! => @self.send(WS_PING, "")
+
+    /// Send one unfragmented frame, or fail.
+    send(@self, opcode: i64, payload: _) : i64! {
+        if self.closed { fail "ws: closed" }
+        n = socket_buf_len(payload)
+        if opcode >= 8 && n > WS_MAX_CONTROL_PAYLOAD { fail "ws: control frame payload too large" }
+        head = [128 + opcode]
+        mbit = 0
+        if self.client { mbit = 128 }
+        if n < 126 {
+            head = arr_push(head, mbit + n)
+        } else {
+            width = 2
+            if n >= 65536 { width = 8 }
+            head = arr_push(head, mbit + if width == 2 { 126 } else { 127 })
+            for 0..width { head = arr_push(head, (n >> (8 * (width - 1 - it))) & 255) }
+        }
+        body = payload
+        if self.client {
+            key = socket_octets_of(host.sys_rand_bytes(4))
+            for key { head = arr_push(head, it) }
+            body = ws_mask(payload, key)
+        }
+        socket_tcp_write(self.fd, socket_buf_concat(head, body)) or err {
+            @self.abort()
+            fail "ws: {err}"
+        }
+    }
+
+    /// Say goodbye with `code` and end the connection. False when it had ended already.
+    close(@self, code: i64, reason: str) : bool {
+        if self.closed { return false }
+        @self.send(WS_CLOSE, ws_close(code, reason).payload) or -1
+        @self.abort()
+    }
+
+    /// End the connection without a word.
+    abort(@self) : bool {
+        if self.closed { return false }
+        self.closed = true
+        socket_shutdown(self.fd, 1) or false
+        // The server's end belongs to the takeover handler, whose return closes it.
+        if self.client { socket_fd_close(self.fd) }
+        true
+    }
+
+    /// Next frame, unmasked; `why` holds a close code when it breaks the rules.
+    -next_frame(@self) : _! {
+        loop {
+            have = socket_buf_len(self.buf)
+            if have >= 2 {
+                head = socket_octets_of(socket_buf_slice(self.buf, 0, 14))
+                opcode = head[0] & 15
+                fin = head[0] >= 128
+                masked = head[1] >= 128
+                len7 = head[1] & 127
+                bad = {why: 0, fin, opcode, payload: ""}
+                bad.why = ws_header_fault(head[0], len7)
+                if masked == self.client { bad.why = WS_CLOSE_PROTOCOL_ERROR }
+                if bad.why > 0 { return bad }
+                at = 2
+                size = len7
+                if len7 == 126 { at = 4 }
+                if len7 == 127 { at = 10 }
+                if have >= at {
+                    if at > 2 {
+                        size = 0
+                        for 2..at { size = size * 256 + head[it] }
+                    }
+                    if size >= 0 && !ws_length_minimal(len7, size) {
+                        bad.why = WS_CLOSE_PROTOCOL_ERROR
+                        return bad
+                    }
+                    if size > self.max_message || size < 0 {
+                        bad.why = WS_CLOSE_TOO_BIG
+                        return bad
+                    }
+                    start = at
+                    if masked { start = at + 4 }
+                    if have >= start + size {
+                        payload = socket_buf_slice(self.buf, start, start + size)
+                        if masked { payload = ws_mask(payload, [head[at], head[at + 1], head[at + 2], head[at + 3]]) }
+                        self.buf = socket_buf_slice(self.buf, start + size, have)
+                        return {why: 0, fin, opcode, payload}
+                    }
+                }
+            }
+            got = socket_tcp_read(self.fd, 65536) or err { fail "ws: {err}" }
+            if socket_buf_len(got) == 0 { fail "ws: connection lost" }
+            self.buf = socket_buf_concat(self.buf, got)
+        }
+        fail "ws: closed"
+    }
+
+    /// A forgotten connection is closed when its last holder goes away, without a goodbye. The
+    /// server's end lasts until the takeover handler returns.
+    drop(@self) {
+        if self.client { @self.abort() }
+    }
+}
+
+/// `data` as an array of byte values.
+socket_octets_of(data: _) : _ => host.sys_str_to_bytes(data)
+
+/// True when `head` is a 101 reply that answers our key with `accept`. Header names have no case,
+/// the digest does.
+ws_reply_ok(head: str, accept: str) : bool {
+    rows = split(head, "\r\n")
+    if !starts_with(rows[0], "HTTP/1.1 101") { return false }
+    for rows {
+        colon = find(it, ":")
+        if colon > 0 && to_lower(it[0..colon]) == "sec-websocket-accept" { return trim(it[(colon + 1)..char_count(it)]) == accept }
+    }
+    false
+}
+
+/// The larger of two numbers.
+max_of(a: i64, b: i64) : i64 {
+    if a > b { return a }
+    b
+}
+
+/// First value of header `name` (lower case) of the HTTP request `req`, or `""`.
+ws_req_header(req: _, name: str) : str {
+    names = req.hdr_names
+    vals = req.hdr_vals
+    for names {
+        if to_lower(it) == name { return vals[index] }
+    }
+    ""
+}
+
+/// True when `key` is 16 bytes in base64, which is all a server can check.
+ws_valid_key(key: str) : bool {
+    if byte_len(key) != 24 || !ends_with(key, "==") { return false }
+    for 0..22 {
+        if !is_ascii_alnum(key[it]) && key[it] != "+" && key[it] != "/" { return false }
+    }
+    true
+}
+
+/// `data` XOR the four byte values `key`, repeated.
+ws_mask(data: _, key: _) : _ {
+    if host.sys_has("sys_bytes_mask") {
+        return host.sys_bytes_mask(data, (key[0] << 24) | (key[1] << 16) | (key[2] << 8) | key[3])
+    }
+    ws_unmask_words(socket_octets_of(data), key)
+}
+
+// --- tests ------------------------------------------------------------------------------------------
+
+/// Socket pair for connection tests: `[server end, client end]`.
+t_ws_pair() : _ {
+    ln = socket_tcp_listen("127.0.0.1:0") or -1
+    c = socket_tcp_connect(socket_local_addr(ln) or "") or -1
+    s = socket_tcp_accept(ln) or -1
+    socket_fd_close(ln)
+    socket_set_timeout(s, 500, 500) or false
+    socket_set_timeout(c, 500, 500) or false
+    pair = [s, c]
+    pair
+}
+
+/// Test that messages of every length class cross in both directions.
+test "connection: text, binary, ping and close" {
+    p = t_ws_pair()
+    s = WsConn.{fd: p[0], buf: "", client: false}
+    c = WsConn.{fd: p[1], buf: "", client: true}
+    @c.send_text("häy ☃") or -1
+    assert_eq((@s.recv() or WsMessage{}).text, "häy ☃")
+    for [0, 1, 125, 126, 65535, 65536, 70000] {
+        data = arr_new(it, 200)
+        @c.send_binary(data) or -1
+        got = @s.recv() or WsMessage{}
+        assert_eq(got.opcode, WS_BINARY)
+        assert_eq(socket_buf_len(got.data), it)
+        @s.send_binary(got.data) or -1
+        back = @c.recv() or WsMessage{}
+        assert_eq(socket_buf_len(back.data), it)
+        if it > 0 { assert_eq(socket_octets_of(back.data)[it - 1], 200) }
+    }
+    @s.ping() or -1
+    @s.send_text("after ping") or -1
+    assert_eq((@c.recv() or WsMessage{}).text, "after ping")
+    #assert(@c.close(1001, "bye"))
+    #assert(!@c.close(1000, ""))
+    assert_eq((@s.recv() or WsMessage.{text: "ended"}).text, "ended")
+    assert_eq(s.close_code, 1001)
+    socket_fd_close(p[0])
+}
+
+/// Test that fragments are joined, with a control frame allowed between them.
+test "connection: fragmented messages" {
+    p = t_ws_pair()
+    c = WsConn.{fd: p[1], buf: "", client: true}
+    socket_tcp_write(p[0], [1, 3, 72, 101, 108, 137, 0, 128, 2, 108, 111]) or -1
+    assert_eq((@c.recv() or WsMessage{}).text, "Hello")
+    socket_fd_close(p[0])
+    @c.abort()
+}
+
+/// Test that broken input ends the connection with the right close code.
+test "connection: protocol violations" {
+    // Unmasked client frame, reserved bit, long control frame, continuation without a start,
+    // text that is not UTF-8, message over the limit.
+    cases = [[129, 1, 65], [193, 128, 0, 0, 0, 0], [137, 254, 0, 200, 0, 0, 0, 0], [128, 128, 0, 0, 0, 0], [129, 129, 0, 0, 0, 0, 255], [130, 255, 0, 0, 0, 0, 127, 0, 0, 0, 0, 0, 0, 0]]
+    codes = [1002, 1002, 1002, 1002, 1007, 1009]
+    for cases {
+        p = t_ws_pair()
+        s = WsConn.{fd: p[0], buf: "", client: false}
+        c = WsConn.{fd: p[1], buf: "", client: true}
+        socket_tcp_write(p[1], it) or -1
+        assert_eq((@s.recv() or WsMessage.{text: "refused"}).text, "refused")
+        assert_eq((@c.recv() or WsMessage.{text: "closed"}).text, "closed")
+        assert_eq(c.close_code, codes[index])
+        socket_fd_close(p[0])
+    }
+}
+
+/// Test that URLs that cannot be used are refused before connecting.
+test "connection: bad URLs" {
+    for ["http://x/", "ws://", "ws://a b/ c", "wss://user@host/", "ws://h/\r\nX: y"] {
+        assert_eq((WsConn.connect(it) or WsConn.{fd: -7}).fd, -7)
+    }
+}
+
+/// Test that opcode and close-code constants.
+test "opcode and close-code constants" {
+    assert_eq(WS_TEXT, 1)
+    assert_eq(WS_BINARY, 2)
+    assert_eq(WS_CLOSE, 8)
+    assert_eq(WS_PING, 9)
+    assert_eq(WS_PONG, 10)
+    assert_eq(WS_CLOSE_NORMAL, 1000)
+    assert_eq(WS_VERSION, "13")
+}
+
+/// Test that xor8.
+test "xor8" {
+    assert_eq(ws_xor8(104, 1), 105)
+    assert_eq(ws_xor8(255, 255), 0)
+    assert_eq(ws_xor8(0, 77), 77)
+    assert_eq(ws_xor8(170, 85), 255)
+}
+
+/// Test that word masking handles full words and tails.
+test "word masking handles full words and tails" {
+    masked = ws_unmask_words([1, 2, 3, 4, 5, 6], [255, 0, 255, 0])
+    assert_eq(masked[0], 254)
+    assert_eq(masked[1], 2)
+    assert_eq(masked[4], 250)
+    assert_eq(masked[5], 6)
+}
+
+/// Test that unmasked text frame.
+test "unmasked text frame" {
+    wire = ws_encode(ws_text("hi"), 0) or []
+    assert_eq(ws_count(wire), 4)
+    assert_eq(wire[0], 129)
+    assert_eq(wire[1], 2)
+    assert_eq(wire[2], 104)
+    assert_eq(wire[3], 105)
+}
+
+/// Test that masked text frame uses the key.
+test "masked text frame uses the key" {
+    wire = ws_encode(ws_text("hi"), 16909060) or []
+    assert_eq(ws_count(wire), 8)
+    assert_eq(wire[1], 130)
+    assert_eq(wire[2], 1)
+    assert_eq(wire[3], 2)
+    assert_eq(wire[4], 3)
+    assert_eq(wire[5], 4)
+    assert_eq(wire[6], 105)
+    assert_eq(wire[7], 107)
+}
+
+/// Test that decode inverts encode (masked and unmasked).
+test "decode inverts encode (masked and unmasked)" {
+    plain = ws_decode(ws_encode(ws_text("hello"), 0) or []) or ws_close(1, "")
+    assert_eq(plain.opcode, WS_TEXT)
+    #assert(plain.fin)
+    #assert(!(plain.masked))
+    assert_eq(ws_text_of(plain), "hello")
+    masked = ws_decode(ws_encode(ws_text("hello"), 3735928559) or []) or ws_close(1, "")
+    #assert(masked.masked)
+    assert_eq(ws_text_of(masked), "hello")
+}
+
+/// Test that extended 16-bit length.
+test "extended 16-bit length" {
+    body = []
+    for 0..200 { body = arr_push(body, 7) }
+    wire = ws_encode(ws_binary(body), 0) or []
+    assert_eq(wire[1], 126)
+    assert_eq(wire[2], 0)
+    assert_eq(wire[3], 200)
+    assert_eq(ws_count(wire), 204)
+    assert_eq(ws_frame_size(wire), 204)
+    back = ws_decode(wire) or ws_close(1, "")
+    assert_eq(ws_count(back.payload), 200)
+    assert_eq(back.opcode, WS_BINARY)
+}
+
+/// Test that extended 64-bit length header sizing.
+test "extended 64-bit length header sizing" {
+    // 10-byte header announcing a 65536-byte unmasked payload
+    head = [130, 127, 0, 0, 0, 0, 0, 1, 0, 0]
+    assert_eq(ws_frame_size(head), 65546)
+    assert_eq(ws_frame_size([130, 127, 0, 0]), -1)
+    // masked: +4 key bytes
+    assert_eq(ws_frame_size([130, 254, 1, 0]), 4 + 4 + 256)
+}
+
+/// Test that ping / pong.
+test "ping / pong" {
+    ping = ws_ping([9, 8, 7])
+    #assert(ws_is_control(ping))
+    pong = ws_pong_for(ping)
+    assert_eq(pong.opcode, WS_PONG)
+    assert_eq(ws_count(pong.payload), 3)
+    assert_eq(pong.payload[2], 7)
+    wire = ws_encode(pong, 0) or []
+    assert_eq(wire[0], 138)
+}
+
+/// Test that close frames carry a status code.
+test "close frames carry a status code" {
+    f = ws_close(WS_CLOSE_NORMAL, "bye")
+    assert_eq(f.opcode, WS_CLOSE)
+    assert_eq(f.payload[0], 3)
+    assert_eq(f.payload[1], 232)
+    assert_eq(ws_close_code(f), 1000)
+    assert_eq(ws_close_code(ws_text("x")), -1)
+    assert_eq(ws_close_code(ws_frame(WS_CLOSE, [])), -1)
+}
+
+/// Test that control frame rules.
+test "control frame rules" {
+    big = []
+    for 0..126 { big = arr_push(big, 0) }
+    assert_eq(ws_count(ws_encode(ws_ping(big), 0) or []), 0)
+    frag = WsFrame.{fin: false, opcode: WS_PING, masked: false, payload: []}
+    assert_eq(ws_count(ws_encode(frag, 0) or []), 0)
+    cont = WsFrame.{fin: false, opcode: WS_TEXT, masked: false, payload: [65]}
+    assert_eq(ws_count(ws_encode(cont, 0) or []), 3)
+}
+
+/// Test that decode rejects truncated input.
+test "decode rejects truncated input" {
+    assert_eq(ws_frame_size([]), -1)
+    assert_eq(ws_frame_size([129]), -1)
+    assert_eq(ws_frame_size([129, 126, 0]), -1)
+    assert_eq(ws_frame_size([129, 2, 104, 105]), 4)
+    nothing = WsFrame.{fin: true, opcode: 99, masked: false, payload: []}
+    assert_eq((ws_decode([129, 5, 104]) or nothing).opcode, 99)
+    assert_eq((ws_decode([129]) or nothing).opcode, 99)
+}
+
+/// Test that fragmented frame flags survive a round trip.
+test "fragmented frame flags survive a round trip" {
+    f = WsFrame.{fin: false, opcode: WS_TEXT, masked: false, payload: [97, 98]}
+    back = ws_decode(ws_encode(f, 0) or []) or ws_close(1, "")
+    #assert(!(back.fin))
+    assert_eq(back.opcode, WS_TEXT)
+    assert_eq(ws_text_of(back), "ab")
+}
+
+/// Test that frames which break the framing rules are refused.
+test "frames that break the rules" {
+    // Reserved bit, unknown opcode, long ping, fragmented ping, 1 byte in a 16-bit length,
+    // a length with the sign bit, one that wraps when the header is added.
+    for [[193, 0], [131, 0], [137, 126, 0, 126], [9, 0], [130, 126, 0, 1, 7], [130, 127, 255, 255, 255, 255, 255, 255, 255, 246], [130, 127, 127, 255, 255, 255, 255, 255, 255, 255]] {
+        assert_eq((ws_decode(it) or WsFrame.{opcode: -1}).opcode, -1)
+    }
+    // A negative key is its low 32 bits.
+    f = ws_decode(ws_encode(ws_text("hello"), -2) or []) or WsFrame{}
+    assert_eq(ws_text_of(f), "hello")
+    // A long reason is cut so that the close frame can be sent.
+    assert_eq(len(ws_close(1000, repeat("é", 100)).payload), 124)
+    s = WsConn.{fd: -1}
+    assert_eq(@s.send(WS_PING, arr_new(126, 0)) or -1, -1)
+    #assert(!s.closed)
+}
+
+/// Test that the server's reply must carry our digest, letter for letter.
+test "handshake replies" {
+    a = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    #assert(ws_reply_ok("HTTP/1.1 101 Switching Protocols\r\nsec-websocket-ACCEPT:  {a}\r\n", a))
+    #assert(!ws_reply_ok("HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: {to_lower(a)}\r\n", a))
+    #assert(!ws_reply_ok("HTTP/1.1 200 OK\r\nSec-WebSocket-Accept: {a}\r\n", a))
+    #assert(!ws_reply_ok("", a))
+}
+
+/// Test that handshake validation.
+test "handshake validation" {
+    key = "dGhlIHNhbXBsZSBub25jZQ=="
+    #assert(ws_check_upgrade("websocket", "Upgrade", key, "13"))
+    #assert(ws_check_upgrade("websocket", "keep-alive, Upgrade", key, "13"))
+    #assert(ws_check_upgrade("WEBSOCKET", "Upgrade, keep-alive", key, "13"))
+    #assert(!(ws_check_upgrade("notwebsocket", "Upgrade", key, "13")))
+    #assert(!(ws_check_upgrade("websocket", "Upgrade", "dGhlIHNhbXBsZSBub25j====", "13")))
+    #assert(!(ws_check_upgrade("h2c", "Upgrade", key, "13")))
+    #assert(!(ws_check_upgrade("websocket", "close", key, "13")))
+    #assert(!(ws_check_upgrade("websocket", "Upgrade", "short", "13")))
+    #assert(!(ws_check_upgrade("websocket", "Upgrade", key, "8")))
+}
+
+/// Test that upgrade response layout.
+test "upgrade response layout" {
+    assert_eq(ws_upgrade_response_with("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="), "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n")
+    assert_eq(ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==") or "no-host", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+    assert_eq(ws_upgrade_response("dGhlIHNhbXBsZSBub25jZQ==") or "no-host", "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n")
+}
+
+/// Test that rooms keep fixed-capacity publish order.
+test "rooms keep fixed-capacity publish order" {
+    room = WsRoom.new(3)
+    #assert(@room.join(10))
+    #assert(@room.join(20))
+    #assert(!(@room.join(10)))
+    #assert(@room.join(30))
+    #assert(!(@room.join(40)))
+    #assert(@room.leave(20))
+    #assert(@room.join(40))
+    ids = room.subscribers()
+    assert_eq(ws_count(ids), 3)
+    assert_eq(ids[0], 10)
+    assert_eq(ids[1], 30)
+    assert_eq(ids[2], 40)
+}

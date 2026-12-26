@@ -1,0 +1,426 @@
+//! From the text of a file to its tokens. White space and ordinary comments are left out.
+
+use std.core.str
+use token
+
+/// Something wrong at the bytes `lo..hi` of a file.
++Problem = {
+    lo: i64
+    hi: i64
+    message: str
+}
+
+/// The tokens of a file, the last one being `Kind.End`, and what is wrong with it.
++Scan = {
+    tokens: _
+    problems: _
+}
+
++scan(source: str) : Scan {
+    lexer = Lexer{source}
+    while @lexer.advance() {}
+    Scan{tokens: lexer.tokens, problems: lexer.problems}
+}
+
+TAB = 9
+NEWLINE = 10
+FORM_FEED = 12
+RETURN = 13
+SPACE = 32
+BANG = 33
+QUOTE = 34
+HASH = 35
+STAR = 42
+PLUS = 43
+MINUS = 45
+DOT = 46
+SLASH = 47
+ZERO = 48
+NINE = 57
+BACKSLASH = 92
+UNDERSCORE = 95
+OPEN = 123
+CLOSE = 125
+
++is_digit_byte(b: i64) : bool => b >= ZERO && b <= NINE
+
++is_upper_byte(b: i64) : bool => b >= 65 && b <= 90
+
++is_name_start(b: i64) : bool => b >= 97 && b <= 122 || is_upper_byte(b) || b == UNDERSCORE
+
++is_name_byte(b: i64) : bool => is_name_start(b) || is_digit_byte(b)
+
++is_space_byte(b: i64) : bool => b == SPACE || b == NEWLINE || b == TAB || b == RETURN || b == FORM_FEED
+
+/// Value of a digit up to `f`, or 99.
++digit_value(b: i64) : i64 {
+    if is_digit_byte(b) { return b - ZERO }
+    if b >= 97 && b <= 102 { return b - 87 }
+    if b >= 65 && b <= 70 { return b - 55 }
+    99
+}
+
+/// Characters that `\` may stand before to mean one character.
+SHORT_ESCAPES = "nrt0\\\"'\{}"
+
+Lexer = {
+    source: str
+    at: i64 = 0
+    tokens: _ = []
+    problems: _ = []
+    fresh_line: bool = true
+
+    byte(self, ahead: i64) : i64 => byte_at(self.source, self.at + ahead)
+
+    since(self, start: i64) : str => byte_slice(self.source, start, self.at)
+
+    report(@self, start: i64, message: str) {
+        @self.problems.push(Problem{lo: start, hi: self.at, message})
+    }
+
+    emit(@self, kind: Kind, start: i64, text: str) {
+        @self.tokens.push(Token{kind, lo: start, hi: self.at, text, first: self.fresh_line})
+        self.fresh_line = false
+    }
+
+    /// Read the next token. False at the end of the file.
+    advance(@self) : bool {
+        @self.skip_space()
+        start = self.at
+        b = self.byte(0)
+        if b < 0 {
+            @self.emit(Kind.End, start, "")
+            return false
+        }
+        if is_name_start(b) {
+            if b == 114 && self.raw_text_ahead() { @self.raw_text(start) } else { @self.word(start) }
+            return true
+        }
+        if is_digit_byte(b) || b == MINUS && is_digit_byte(self.byte(1)) && !self.after_value() {
+            if b == MINUS { self.at += 1 }
+            @self.number(start)
+            return true
+        }
+        if b == QUOTE {
+            @self.quoted_text(start)
+            return true
+        }
+        if b == SLASH && @self.comment(start) { return true }
+        @self.punctuation(start)
+        true
+    }
+
+    skip_space(@self) {
+        b = self.byte(0)
+        while is_space_byte(b) {
+            if b == NEWLINE { self.fresh_line = true }
+            self.at += 1
+            b = self.byte(0)
+        }
+    }
+
+    after_value(self) : bool {
+        last = self.tokens.last()
+        ensure last != none else { return false }
+        last.kind.ends_value()
+    }
+
+    punctuation(@self, start: i64) {
+        size = 3
+        while size > 0 {
+            word = byte_slice(self.source, start, start + size)
+            kind = PUNCTUATION[word]
+            if kind != none {
+                // At the end of the text the slice may be shorter than `size`.
+                self.at = start + len(word)
+                @self.emit(kind, start, word)
+                return
+            }
+            size -= 1
+        }
+        // A character outside ASCII has more than one byte.
+        self.at += 1
+        while (self.byte(0) & 0xC0) == 0x80 { self.at += 1 }
+        found = self.since(start)
+        @self.report(start, "unexpected character `{found}`")
+        @self.emit(Kind.Bad, start, found)
+    }
+
+    word(@self, start: i64) {
+        while is_name_byte(self.byte(0)) { self.at += 1 }
+        text = self.since(start)
+        @self.emit(KEYWORDS[text] or Kind.Ident, start, text)
+    }
+
+    digits(@self) {
+        while is_digit_byte(self.byte(0)) || self.byte(0) == UNDERSCORE { self.at += 1 }
+    }
+
+    number(@self, start: i64) {
+        // `0x…`, `0b…` and `0o…` have no sign and no fraction.
+        base = when self.byte(1) | 32 {
+            120 => 16
+            98 => 2
+            111 => 8
+            else => 10
+        }
+        if base != 10 && self.byte(0) == ZERO && self.at == start {
+            self.at += 2
+            first = self.at
+            while digit_value(self.byte(0)) < base || self.byte(0) == UNDERSCORE { self.at += 1 }
+            if replace(self.since(first), "_", "") == "" {
+                @self.report(start, "expected digits after radix prefix")
+                @self.emit(Kind.Bad, start, "")
+                return
+            }
+            @self.emit(Kind.Int, start, self.since(start))
+            return
+        }
+        kind = Kind.Int
+        @self.digits()
+        if self.byte(0) == DOT && is_digit_byte(self.byte(1)) {
+            kind = Kind.Float
+            self.at += 1
+            @self.digits()
+        }
+        sign = self.byte(1)
+        if (self.byte(0) | 32) == 101 && (is_digit_byte(sign) || sign == PLUS || sign == MINUS) {
+            kind = Kind.Float
+            self.at += 1
+            if !is_digit_byte(sign) { self.at += 1 }
+            @self.digits()
+        }
+        @self.emit(kind, start, self.since(start))
+    }
+
+    /// `"…"`, kept as it is written: the parser reads the escapes and the code in braces.
+    quoted_text(@self, start: i64) {
+        self.at += 1
+        while self.byte(0) >= 0 {
+            b = self.byte(0)
+            if b == QUOTE {
+                text = self.since(start + 1)
+                self.at += 1
+                @self.emit(Kind.Str, start, text)
+                return
+            }
+            if b == BACKSLASH { @self.escape() } else { self.at += 1 }
+        }
+        @self.report(start, "unterminated string")
+        @self.emit(Kind.Bad, start, "")
+    }
+
+    /// Step over `\n`, `\x41` or `\u{e9}`, and check that it means something.
+    escape(@self) {
+        start = self.at
+        self.at += 1
+        letter = self.byte(0)
+        if letter < 0 { return }
+        self.at += 1
+        while (self.byte(0) & 0xC0) == 0x80 { self.at += 1 }
+        name = self.since(start + 1)
+        if contains(SHORT_ESCAPES, name) { return }
+        when name {
+            "x" => {
+                high = digit_value(self.byte(0))
+                low = digit_value(self.byte(1))
+                if high > 15 || low > 15 {
+                    @self.report(start, "`\\x` escape needs exactly two hex digits")
+                    return
+                }
+                self.at += 2
+                if high > 7 {
+                    @self.report(start, "`\\xNN` escape must be ≤ 0x7F (use `\\u\{…}` for non-ASCII)")
+                }
+            }
+            "u" => {
+                if self.byte(0) != OPEN {
+                    @self.report(start, "`\\u` escape must be written `\\u\{…}`")
+                    return
+                }
+                self.at += 1
+                first = self.at
+                code = 0
+                while digit_value(self.byte(0)) < 16 {
+                    // Anything beyond the last character stays beyond it.
+                    code = code > 0x10FFFF ? code : code * 16 + digit_value(self.byte(0))
+                    self.at += 1
+                }
+                count = self.at - first
+                closed = self.byte(0) == CLOSE
+                if closed { self.at += 1 }
+                if !closed || count < 1 || count > 6 || !is_character(code) {
+                    @self.report(start, "`\\u\{…}` needs 1-6 hex digits forming a valid Unicode scalar")
+                }
+            }
+            else => @self.report(start, "unknown escape sequence `\\{name}` (use `\\\\` for a literal backslash, or a raw string `r\"…\"`)")
+        }
+    }
+
+    raw_text_ahead(self) : bool {
+        ahead = 1
+        while self.byte(ahead) == HASH { ahead += 1 }
+        self.byte(ahead) == QUOTE
+    }
+
+    /// `r"…"` and `r#"…"#` say what they say. The token gets the text with escapes, like that of
+    /// any other string.
+    raw_text(@self, start: i64) {
+        self.at += 1
+        hashes = 0
+        while self.byte(0) == HASH {
+            hashes += 1
+            self.at += 1
+        }
+        ending = "\"" + repeat("#", hashes)
+        self.at += 1
+        found = byte_find_from(self.source, ending, self.at)
+        if found < 0 {
+            self.at = len(self.source)
+            @self.report(start, "unterminated raw string")
+            @self.emit(Kind.Bad, start, "")
+            return
+        }
+        text = escaped(byte_slice(self.source, self.at, found))
+        self.at = found + len(ending)
+        @self.emit(Kind.Str, start, text)
+    }
+
+    /// Reads a comment that starts here, if one does. False when it is a division.
+    comment(@self, start: i64) : bool {
+        second = self.byte(1)
+        third = self.byte(2)
+        if second == SLASH {
+            // `////` is an ordinary comment again.
+            kind = when third {
+                HASH => Kind.MetaLine
+                BANG => Kind.DocInner
+                SLASH => self.byte(3) == SLASH ? none : Kind.DocOuter
+                else => none
+            }
+            @self.line_comment(start, kind)
+            return true
+        }
+        if second != STAR { return false }
+        kind = when third {
+            HASH => Kind.MetaBlock
+            BANG => Kind.DocInner
+            // So are `/***` and `/**/`.
+            STAR => self.byte(3) == STAR || self.byte(3) == SLASH ? none : Kind.DocOuter
+            else => none
+        }
+        @self.block_comment(start, kind)
+        true
+    }
+
+    line_comment(@self, start: i64, kind: _) {
+        end = byte_find_from(self.source, NL, start)
+        if end < 0 { end = len(self.source) }
+        self.at = end
+        if kind == none { return }
+        text = byte_slice(self.source, start + 3, end)
+        if kind == Kind.MetaLine {
+            if end < len(self.source) { self.at += 1 }
+            @self.emit(kind, start, trim_ascii(text))
+            self.fresh_line = true
+            return
+        }
+        if starts_with(text, " ") { text = byte_slice(text, 1, len(text)) }
+        while ends_with(text, " ") || ends_with(text, "\r") { text = byte_slice(text, 0, len(text) - 1) }
+        @self.emit(kind, start, text)
+    }
+
+    block_comment(@self, start: i64, kind: _) {
+        ending = kind == Kind.MetaBlock ? "#*/" : "*/"
+        first = start + (kind == none ? 2 : 3)
+        end = byte_find_from(self.source, ending, first)
+        if end < 0 {
+            self.at = len(self.source)
+            if kind == none { return }
+            what = kind == Kind.MetaBlock ? "/*# meta-comment" : "documentation comment"
+            @self.report(start, "unterminated {what}")
+            @self.emit(Kind.Bad, start, "")
+            return
+        }
+        self.at = end + len(ending)
+        text = byte_slice(self.source, first, end)
+        if kind != none { @self.emit(kind, start, kind == Kind.MetaBlock ? trim_ascii(text) : without_margin(text)) }
+        if byte_find(text, NL) >= 0 { self.fresh_line = true }
+    }
+}
+
+/// Is there a character with this number?
++is_character(code: i64) : bool => code >= 0 && code <= 0x10FFFF && !(code >= 0xD800 && code <= 0xDFFF)
+
++trim_ascii(text: str) : str {
+    lo = 0
+    hi = len(text)
+    while lo < hi && is_space_byte(byte_at(text, lo)) { lo += 1 }
+    while hi > lo && is_space_byte(byte_at(text, hi - 1)) { hi -= 1 }
+    byte_slice(text, lo, hi)
+}
+
+/// `text` as it has to stand between quotes to mean itself.
++escaped(text: str) : str {
+    out = replace(text, "\\", "\\\\")
+    out = replace(out, "\"", "\\\"")
+    out = replace(out, "\{", "\\\{")
+    replace(out, "}", "\\}")
+}
+
+/// The text of a block comment without the ` *` that lines begin with.
+without_margin(text: str) : str {
+    kept = []
+    for raw in lines(text) {
+        line = trim_ascii(raw)
+        if starts_with(line, "*") {
+            line = byte_slice(line, 1, len(line))
+            if starts_with(line, " ") { line = byte_slice(line, 1, len(line)) }
+        }
+        if line != "" || len(kept) > 0 { @kept.push(line) }
+    }
+    while kept.last() == "" { @kept.pop() }
+    kept.join(NL)
+}
+
+kinds(source: str) : str {
+    words = []
+    for token in scan(source).tokens { @words.push("{token.kind}") }
+    replace(words.join(" "), "Kind.", "")
+}
+
+test "words, numbers and signs" {
+    assert_eq(kinds("+TaxRate = 0.14"), "Plus Ident Eq Float End")
+    assert_eq(kinds("0..len(xs)"), "Int DotDot Ident LParen Ident RParen End")
+    assert_eq(kinds("a>>>b >> c >= 1"), "Ident GreaterGreaterGreater Ident GreaterGreater Ident GtEq Int End")
+    assert_eq(kinds("n-1 (-1) -n 1e-5 0xFF_00"), "Ident Minus Int LParen Int RParen Minus Ident Float Int End")
+    assert_eq(kinds("'\{ x } $\{ y }"), "QuoteStart Ident RBrace SpliceStart Ident RBrace End")
+}
+
+test "comments" {
+    assert_eq(kinds("a // x\nb /* c */ d //// e"), "Ident Ident Ident End")
+    tokens = scan("/// one\n//! two \n/** a\n * b\n */\n//# simd\nx").tokens
+    assert_eq(tokens.map(it.text), ["one", "two", "a\nb", "simd", "x", ""])
+    assert_eq(tokens.map(it.first), [true, true, true, true, true, false])
+}
+
+test "the last token ends with the text" {
+    for source in [")", "a.", "x =="] {
+        tokens = scan(source).tokens
+        assert_eq(tokens[len(tokens) - 2].hi, len(source))
+    }
+}
+
+test "strings" {
+    tokens = scan("\"a \{b} \\\" c\" r#\"\\d \"q\" \{\"#").tokens
+    assert_eq(tokens[0].text, "a \{b} \\\" c")
+    assert_eq(tokens[1].text, "\\\\d \\\"q\\\" \\\{")
+}
+
+test "mistakes have a place" {
+    for case in [["a $ § b", 4, 6], ["\"open", 0, 5], ["\"\\q\"", 1, 3], ["\"\\u\{d800}\"", 1, 9], ["0x", 0, 2]] {
+        problems = scan(case[0]).problems
+        assert_eq(len(problems), 1)
+        assert_eq([problems[0].lo, problems[0].hi], [case[1], case[2]])
+    }
+}

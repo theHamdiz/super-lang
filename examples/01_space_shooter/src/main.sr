@@ -1,0 +1,414 @@
+// An arcade shooter for the terminal. Everything on the field is an entity of one ECS world.
+//
+// Play:  super run examples/01_space_shooter/        left and right steer, down stops, space fires, r restarts, q quits
+// Watch: super run --watch examples/01_space_shooter/        edit while the game goes on
+// Demo:  super run examples/01_space_shooter/ -- --demo 600  a pilot plays that many frames, no terminal needed
+// Test:  super test examples/01_space_shooter/
+
+use std.cli.cmd
+use std.game.ecs
+use std.math.{core, rand}
+use std.sys.time
+use std.tui
+
+WIDTH = 40
+HEIGHT = 16
+FRAME_MS = 50
+SHIP_SPEED = 12.0
+SHOT_SPEED = 20.0
+
+#assert_size(Pos, 16)
+Pos = {
+    x: f64 = 0.0
+    y: f64 = 0.0
+}
+
+#assert_size(Vel, 16)
+Vel = {
+    vx: f64 = 0.0
+    vy: f64 = 0.0
+}
+
+#assert_size(Collider, 8)
+Collider = {
+    radius: f64 = 0.5
+}
+
+Enemy = {
+    hp: i64 = 1
+    score: i64 = 100
+
+    damage(@self, amount: i64) : bool {
+        self.hp -= amount
+        self.hp <= 0
+    }
+}
+
+Sprite = {
+    glyph: str
+    color: i64 = 7
+}
+
+Game = {
+    score: i64 = 0
+    health: i64 = 3
+    wave: i64 = 0
+    ship: i64 = -1
+    reload: i64 = 0
+
+    over(self) : bool => self.health <= 0
+}
+
+// Both keep their values when the source changes under `super run --watch`.
+state world = World.new()
+state game = Game{}
+
+place(pos: Pos, vel: Vel, radius: f64, sprite: Sprite) : i64 {
+    id = @world.spawn()
+    @world.add(id, "Pos", pos)
+    @world.add(id, "Vel", vel)
+    @world.add(id, "Collider", Collider{radius})
+    @world.add(id, "Sprite", sprite)
+    id
+}
+
+launch() {
+    world = World.new()
+    game = Game{}
+    game.ship = place(Pos{x: WIDTH / 2.0, y: HEIGHT - 1.0}, Vel{}, 0.8, Sprite{glyph: "A", color: 10})
+}
+
+/// Wave `n` has `n` rows, at most five, and is faster than the one before. Its front row is tough.
+spawn_wave(n: i64) {
+    rows = i_min(n, 5)
+    for row in 0..rows {
+        tough = row == rows - 1
+        for col in 0..8 {
+            id = place(
+                Pos{x: 4.0 + col * 4.0, y: 0.5 + row},
+                Vel{vx: row % 2 == 0 ? 3.0 + n : -3.0 - n},
+                0.7,
+                tough ? Sprite{glyph: "M", color: 13} : Sprite{glyph: "w", color: 11}
+            )
+            @world.add(id, "Enemy", tough ? Enemy{hp: 2, score: 250} : Enemy{})
+        }
+    }
+}
+
+update(dt: f64) {
+    par @(pos: Pos), (vel: Vel) in world {
+        pos.x += vel.vx * dt
+        pos.y += vel.vy * dt
+    }
+}
+
+/// Enemies turn at the walls and come one row closer, the ship stops there, and shots leave the field.
+hold_borders() {
+    for @(pos: Pos), @(vel: Vel) in world {
+        outside = pos.x < 0.0 || pos.x > WIDTH - 1.0
+        pos.x = clamp(pos.x, 0.0, WIDTH - 1.0)
+        if world.has(it, "Enemy") {
+            if outside {
+                vel.vx = -vel.vx
+                pos.y += 1.0
+            }
+            if pos.y > HEIGHT - 1.0 {
+                game.health -= 1
+                @world.despawn(it)
+            }
+        } else {
+            if pos.y < 0.0 { @world.despawn(it) }
+        }
+    }
+}
+
+Body = {
+    id: i64
+    x: f64
+    y: f64
+    radius: f64
+
+    touches(self, x: f64, y: f64, radius: f64) : bool {
+        dx = self.x - x
+        dy = self.y - y
+        reach = self.radius + radius
+        dx * dx + dy * dy <= reach * reach
+    }
+}
+
+CELL = 4
+COLS = WIDTH / CELL
+ROWS = HEIGHT / CELL
+
+/// Bodies sorted into square cells. No radius is above half a cell, so whatever touches a point's body
+/// is in the cell of that point or in one of the eight around it.
+SpatialGrid = {
+    cells: _ = [[]; COLS * ROWS]
+
+    column(x: f64) : i64 => i_clamp(x.to_int() / CELL, 0, COLS - 1)
+    row(y: f64) : i64 => i_clamp(y.to_int() / CELL, 0, ROWS - 1)
+
+    add(@self, body: Body) {
+        @self.cells[SpatialGrid.row(body.y) * COLS + SpatialGrid.column(body.x)].push(body)
+    }
+
+    touching(self, x: f64, y: f64, radius: f64) : _ {
+        col = SpatialGrid.column(x)
+        row = SpatialGrid.row(y)
+        found = []
+        for r in i_max(row - 1, 0)..i_min(row + 2, ROWS) {
+            for c in i_max(col - 1, 0)..i_min(col + 2, COLS) {
+                for body in self.cells[r * COLS + c] {
+                    if body.touches(x, y, radius) { @found.push(body.id) }
+                }
+            }
+        }
+        found
+    }
+}
+
+/// A shot costs the enemy it hits a point; an enemy that reaches the ship is lost, and so is a life.
+collide() {
+    grid = SpatialGrid{}
+    for (pos: Pos), (ball: Collider) in world {
+        if !world.has(it, "Enemy") { @grid.add(Body{id: it, x: pos.x, y: pos.y, radius: ball.radius}) }
+    }
+    for (pos: Pos), (ball: Collider), @(enemy: Enemy) in world {
+        foe = it
+        for other in grid.touching(pos.x, pos.y, ball.radius) {
+            if other == game.ship {
+                game.health -= 1
+                @world.despawn(foe)
+                break
+            }
+            // A shot is spent on the first enemy it meets.
+            continue if !world.is_alive(other)
+            @world.despawn(other)
+            if @enemy.damage(1) {
+                game.score += enemy.score
+                @world.despawn(foe)
+                break
+            }
+        }
+    }
+}
+
+steer(vx: f64) {
+    @world.add(game.ship, "Vel", Vel{vx})
+}
+
+fire() {
+    ensure game.reload == 0 else { return }
+    game.reload = 5
+    ship = world.get(game.ship, "Pos")
+    shot = place(Pos{x: ship.x, y: ship.y - 1.0}, Vel{vy: -SHOT_SPEED}, 0.4, Sprite{glyph: "|", color: 14})
+    @world.add(shot, "Shot", true)
+}
+
+press(key: Key) {
+    if key.kind == "left" || key.ch == "a" { steer(-SHIP_SPEED) }
+    if key.kind == "right" || key.ch == "d" { steer(SHIP_SPEED) }
+    if key.kind == "down" || key.ch == "s" { steer(0.0) }
+    if key.ch == " " { fire() }
+}
+
+/// The key a careful player would press now: under the place where the lowest enemy meets a shot, fire.
+pilot() : Key {
+    ship = world.get(game.ship, "Pos")
+    lowest = -1.0
+    gap = 0.0
+    for (pos: Pos), (vel: Vel), (_enemy: Enemy) in world {
+        if pos.y > lowest {
+            lowest = pos.y
+            gap = pos.x + vel.vx * (ship.y - pos.y) / SHOT_SPEED - ship.x
+        }
+    }
+    if abs(gap) < 0.7 && game.reload == 0 { return Key{kind: "char", ch: " "} }
+    Key{kind: gap < 0.0 ? "left" : "right", ch: ""}
+}
+
+/// One frame of the game.
+step(key: Key) {
+    if world.count_of("Enemy") == 0 {
+        game.wave += 1
+        spawn_wave(game.wave)
+    }
+    press(key)
+    game.reload = i_max(game.reload - 1, 0)
+    update(FRAME_MS / 1000.0)
+    hold_borders()
+    collide()
+}
+
+new_view() : Screen => Screen.new(WIDTH + 2, HEIGHT + 3)
+
+draw(@view: Screen) {
+    @view.clear(7, 0)
+    @view.print_at(1, 0, "SCORE={game.score} HP={game.health} WAVE={game.wave}", 15, 0, 1)
+    @view.block(Rect.new(0, 1, WIDTH + 2, HEIGHT + 2), "")
+    for (pos: Pos), (sprite: Sprite) in world {
+        @view.print_at(1 + pos.x.to_int(), 2 + pos.y.to_int(), sprite.glyph, sprite.color, 0, 1)
+    }
+    if game.over() { @view.print_at(WIDTH / 2 - 4, HEIGHT / 2, " GAME OVER ", 15, 1, 1) }
+}
+
+/// `frames` frames without a terminal; shows the field at the start and at the end.
+demo(frames: i64) {
+    view = new_view()
+    draw(@view)
+    print(view.plain())
+    for 0..frames {
+        break if game.over()
+        step(pilot())
+    }
+    draw(@view)
+    print(view.plain())
+}
+
+play(@term: Term) {
+    view = new_view()
+    while true {
+        key = @term.poll()
+        break if key.ch == "q" || key.kind == "esc" || (key.kind == "ctrl" && key.ch == "c")
+        if key.ch == "r" { launch() }
+        if !game.over() { step(key) }
+        draw(@view)
+        term.draw(@view)
+        sleep_ms(FRAME_MS)
+    }
+}
+
++main() {
+    command = Command.new("space_shooter").opt("demo", "", "FRAMES", "0", "let a pilot play that many frames", false).as_int()
+    options = command.parse_cli() or err { return print("{err}") }
+    if options.help { return print(command.help()) }
+    // A round that was under way before a reload goes on.
+    if game.ship < 0 { launch() }
+    frames = options.get_int("demo", 0)
+    if frames > 0 { return demo(frames) }
+    term = Term.open()
+    if term.raw { play(@term) } else { demo(200) }
+    @term.close()
+}
+
+// --- tests ---
+
+x_of(id: i64) : f64 {
+    pos = world.get(id, "Pos")
+    pos.x
+}
+
+enemy_at(x: f64, y: f64, hp: i64) : i64 {
+    id = place(Pos{x, y}, Vel{vx: 4.0}, 0.7, Sprite{glyph: "w"})
+    @world.add(id, "Enemy", Enemy{hp, score: 70})
+    id
+}
+
+test "everything with a velocity moves by it" {
+    ship = place(Pos{x: 1.0, y: 2.0}, Vel{vx: 10.0, vy: -4.0}, 0.5, Sprite{glyph: "A"})
+    rock = @world.spawn()
+    @world.add(rock, "Pos", Pos{x: 7.0, y: 7.0})
+    update(0.5)
+    assert_eq(world.get(ship, "Pos"), Pos{x: 6.0, y: 0.0})
+    assert_eq(world.get(rock, "Pos"), Pos{x: 7.0, y: 7.0})
+}
+
+test "a wave is that many rows of eight, and its front row is tough" {
+    spawn_wave(3)
+    assert_eq(world.count_of("Enemy"), 24)
+    toughest = 0
+    for (pos: Pos), (enemy: Enemy) in world {
+        #assert(pos.x >= 0.0 && pos.x <= WIDTH - 1.0)
+        assert_eq(enemy.hp, pos.y > 2.0 ? 2 : 1)
+        toughest += enemy.hp - 1
+    }
+    assert_eq(toughest, 8)
+}
+
+test "the grid finds what comparing with every body finds" {
+    rng = Rng.new(7)
+    grid = SpatialGrid{}
+    bodies = []
+    for 0..200 {
+        body = Body{id: it, x: @rng.float_range(0.0, 40.0), y: @rng.float_range(0.0, 16.0), radius: @rng.float_range(0.1, 2.0)}
+        @bodies.push(body)
+        @grid.add(body)
+    }
+    met = 0
+    for body in bodies {
+        found = grid.touching(body.x, body.y, body.radius)
+        @found.sort()
+        all = bodies.keep(it.touches(body.x, body.y, body.radius)).map(it.id)
+        assert_eq(found, all)
+        met += len(all)
+    }
+    // More than each body meeting itself.
+    #assert(met > 400)
+}
+
+test "shots wear an enemy down, and its score counts once" {
+    launch()
+    foe = enemy_at(10.0, 5.0, 2)
+    first = place(Pos{x: 10.5, y: 5.5}, Vel{}, 0.4, Sprite{glyph: "|"})
+    collide()
+    #assert(world.is_alive(foe))
+    #assert(!world.is_alive(first))
+    assert_eq(game.score, 0)
+    // Two at once: one kills, the other flies on.
+    second = place(Pos{x: 10.0, y: 5.0}, Vel{}, 0.4, Sprite{glyph: "|"})
+    third = place(Pos{x: 9.8, y: 5.0}, Vel{}, 0.4, Sprite{glyph: "|"})
+    collide()
+    #assert(!world.is_alive(foe))
+    #assert(world.is_alive(second) != world.is_alive(third))
+    assert_eq(game.score, 70)
+}
+
+test "a life is lost when an enemy hits the ship and when one gets past it" {
+    launch()
+    ram = enemy_at(x_of(game.ship), HEIGHT - 1.5, 5)
+    collide()
+    assert_eq(game.health, 2)
+    #assert(!world.is_alive(ram))
+    enemy_at(1.0, HEIGHT + 0.0, 5)
+    hold_borders()
+    assert_eq(game.health, 1)
+    assert_eq(world.count_of("Enemy"), 0)
+    #assert(world.is_alive(game.ship))
+}
+
+test "an enemy turns at the wall and comes closer" {
+    foe = enemy_at(WIDTH - 1.0, 3.0, 1)
+    update(0.25)
+    hold_borders()
+    assert_eq(world.get(foe, "Pos"), Pos{x: WIDTH - 1.0, y: 4.0})
+    assert_eq(world.get(foe, "Vel"), Vel{vx: -4.0})
+}
+
+test "keys steer the ship up to the wall, and firing takes time" {
+    launch()
+    start = x_of(game.ship)
+    step(Key{kind: "left", ch: ""})
+    #assert(x_of(game.ship) < start)
+    for 0..100 { step(Key{kind: "char", ch: "a"}) }
+    assert_eq(x_of(game.ship), 0.0)
+    fire()
+    fire()
+    assert_eq(world.count_of("Shot"), 1)
+}
+
+test "the field shows every enemy, and a demo always ends the same" {
+    seen = []
+    for 0..2 {
+        launch()
+        for 0..150 { step(pilot()) }
+        view = new_view()
+        draw(@view)
+        @seen.push(view.plain())
+    }
+    assert_eq(seen[0], seen[1])
+    #assert(game.score > 0)
+    assert_eq(count(seen[0], "w") + count(seen[0], "M"), world.count_of("Enemy"))
+    #assert(contains(seen[0], "SCORE={game.score} HP=3 WAVE={game.wave}"))
+    // The ship, and the A of WAVE.
+    assert_eq(count(seen[0], "A"), 2)
+}

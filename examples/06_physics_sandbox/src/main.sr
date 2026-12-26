@@ -1,0 +1,307 @@
+// Rigid discs in a box: impulses with bounce and friction, a quadtree, parallel integration
+//
+// Run:  super run examples/06_physics_sandbox/src/main.sr
+// Test: super test examples/06_physics_sandbox/
+
+use std.math.core
+use std.math.rand
+
++Disc = {
+    x: f64
+    y: f64
+    vx: f64 = 0.0
+    vy: f64 = 0.0
+    spin: f64 = 0.0
+    r: f64 = 1.0
+    mass: f64 = 1.0
+
+    /// How hard a solid disc is to turn.
+    inertia(self) : f64 => self.mass * self.r * self.r / 2.0
+
+    energy(self) : f64 => (self.mass * (self.vx * self.vx + self.vy * self.vy) + self.inertia() * self.spin * self.spin) / 2.0
+
+    overlaps(self, other: Disc) : bool {
+        dx, dy, reach = other.x - self.x, other.y - self.y, self.r + other.r
+        dx * dx + dy * dy < reach * reach
+    }
+
+    // The speed first, then the place with the new speed: this order keeps orbits and piles stable.
+    move(@self, gravity: f64, dt: f64) {
+        self.vy -= gravity * dt
+        self.x += self.vx * dt
+        self.y += self.vy * dt
+    }
+
+    /// Bounce off the walls of a box that starts at the origin.
+    contain(@self, w: f64, h: f64, bounce: f64) {
+        if self.x < self.r { self.x, self.vx = self.r, abs(self.vx) * bounce }
+        if self.x > w - self.r { self.x, self.vx = w - self.r, -abs(self.vx) * bounce }
+        if self.y < self.r { self.y, self.vy = self.r, abs(self.vy) * bounce }
+        if self.y > h - self.r { self.y, self.vy = h - self.r, -abs(self.vy) * bounce }
+    }
+}
+
+/// Resolve the contact of two discs. False when they do not touch.
++collide(@a: Disc, @b: Disc, bounce: f64, friction: f64) : bool {
+    ensure a.overlaps(b) else { return false }
+    dx, dy = b.x - a.x, b.y - a.y
+    dist = sqrt(dx * dx + dy * dy)
+    // The normal points from `a` to `b`. Discs on one spot are pushed apart sideways.
+    nx, ny = 1.0, 0.0
+    if dist > 0.0 { nx, ny = dx / dist, dy / dist }
+
+    // Push them apart, the lighter one further: their centre of mass stays where it is.
+    ia, ib = 1.0 / a.mass, 1.0 / b.mass
+    push = (a.r + b.r - dist) / (ia + ib)
+    a.x, a.y = a.x - nx * push * ia, a.y - ny * push * ia
+    b.x, b.y = b.x + nx * push * ib, b.y + ny * push * ib
+
+    // Speed of `b` seen from `a` at the point of contact, along the normal and along the rim.
+    vx, vy = b.vx - a.vx, b.vy - a.vy
+    closing = vx * nx + vy * ny
+    if closing >= 0.0 { return true }
+    sliding = vy * nx - vx * ny - a.spin * a.r - b.spin * b.r
+
+    hit = -(1.0 + bounce) * closing / (ia + ib)
+    // Friction stops the sliding if it can, and is never stronger than its share of the hit.
+    stop = -sliding / (ia + ib + a.r * a.r / a.inertia() + b.r * b.r / b.inertia())
+    rub = clamp(stop, -friction * hit, friction * hit)
+
+    // The same impulse on both, in opposite directions.
+    jx, jy = hit * nx - rub * ny, hit * ny + rub * nx
+    a.vx, a.vy = a.vx - jx * ia, a.vy - jy * ia
+    b.vx, b.vy = b.vx + jx * ib, b.vy + jy * ib
+    a.spin -= rub * a.r / a.inertia()
+    b.spin -= rub * b.r / b.inertia()
+    true
+}
+
+Node = {
+    x: f64
+    y: f64
+    half: f64
+    kids: i64 = -1
+    items: _ = []
+
+    /// The quarter around the centre of `d`, or -1 when `d` is wider than that or outside.
+    quarter(self, d: Disc) : i64 {
+        ensure abs(d.x - self.x) <= self.half && abs(d.y - self.y) <= self.half && d.r * 2.0 <= self.half else { return -1 }
+        (d.x > self.x ? 1 : 0) + (d.y > self.y ? 2 : 0)
+    }
+
+    /// Discs may stick out of their square, by up to half its width.
+    near(self, d: Disc) : bool => abs(d.x - self.x) <= 2.0 * self.half + d.r && abs(d.y - self.y) <= 2.0 * self.half + d.r
+}
+
+/// Every disc lives in the smallest square around its centre that is as wide as the disc.
+/// Discs outside the area stay in the root, which every search visits.
++Quadtree = {
+    nodes: _ = []
+
+    new(size: f64) : Quadtree => Quadtree{nodes: [Node{x: size / 2.0, y: size / 2.0, half: size / 2.0}]}
+
+    insert(@self, id: i64, d: Disc) {
+        at = 0
+        loop {
+            quarter = self.nodes[at].quarter(d)
+            break if quarter < 0
+            if self.nodes[at].kids < 0 { @self.split(at) }
+            at = self.nodes[at].kids + quarter
+        }
+        @self.nodes[at].items.push(id)
+    }
+
+    -split(@self, at: i64) {
+        node = self.nodes[at]
+        self.nodes[at].kids = len(self.nodes)
+        h = node.half / 2.0
+        for 0..4 {
+            @self.nodes.push(Node{x: node.x + (it % 2 == 0 ? -h : h), y: node.y + (it < 2 ? -h : h), half: h})
+        }
+    }
+
+    /// Add to `found` the discs below node `at` that could touch `d`.
+    query(self, at: i64, d: Disc, @found: _) {
+        node = self.nodes[at]
+        for node.items { @found.push(it) }
+        if node.kids < 0 { return }
+        for kid in node.kids..(node.kids + 4) {
+            if self.nodes[kid].near(d) { self.query(kid, d, @found) }
+        }
+    }
+}
+
+/// Pairs `[i, j]` with `i < j` that could touch, each once: a disc asks for those before it.
++broad_phase(discs: _, size: f64) : _ {
+    tree = Quadtree.new(size)
+    pairs = []
+    for j in 0..len(discs) {
+        found = []
+        tree.query(0, discs[j], @found)
+        @found.sort()
+        for i in found { @pairs.push([i, j]) }
+        @tree.insert(j, discs[j])
+    }
+    pairs
+}
+
+/// Move every disc by `dt`. Each task works on its own share, and the shares are joined in order,
+/// so the number of tasks does not show in the result.
++integrate(discs: _, gravity: f64, dt: f64, tasks: i64) : _ {
+    share = (len(discs) + tasks - 1) / tasks
+    moving = (0..tasks).map(spawn moved(discs.skip(it * share).take(share), gravity, dt))
+    out = []
+    for moving { @out.extend(await it) }
+    out
+}
+
+moved(discs: _, gravity: f64, dt: f64) : _ {
+    for @discs { @it.move(gravity, dt) }
+    discs
+}
+
++World = {
+    discs: _ = []
+    w: f64 = 32.0
+    h: f64 = 16.0
+    gravity: f64 = 9.81
+    bounce: f64 = 0.6
+    friction: f64 = 0.4
+
+    /// Advance by `dt` and count the contacts.
+    step(@self, dt: f64) : i64 {
+        self.discs = integrate(self.discs, self.gravity, dt, 4)
+        hits = 0
+        for pair in broad_phase(self.discs, max(self.w, self.h)) {
+            a, b = self.discs[pair[0]], self.discs[pair[1]]
+            if collide(@a, @b, self.bounce, self.friction) {
+                self.discs[pair[0]], self.discs[pair[1]] = a, b
+                hits += 1
+            }
+        }
+        for @self.discs { @it.contain(self.w, self.h, self.bounce) }
+        hits
+    }
+
+    energy(self) : f64 => self.discs.map(it.energy() + it.mass * self.gravity * it.y).sum()
+
+    /// Two characters per metre across and one per metre up, since a character is twice as high as wide.
+    draw(self) : str {
+        out = ""
+        for row in 0..self.h.to_int() {
+            for col in 0..(self.w * 2.0).to_int() {
+                dot = Disc{x: (col + 0.5) / 2.0, y: self.h - row - 0.5, r: 0.0}
+                out += self.discs.any(it.overlaps(dot)) ? "o" : "."
+            }
+            out += "\n"
+        }
+        out
+    }
+}
+
+scatter(n: i64, seed: i64) : World {
+    rng = Rng.new(seed)
+    world = World{}
+    for 0..n {
+        r = 0.6 + @rng.float() * 0.9
+        @world.discs.push(Disc{
+            x: 2.0 + @rng.float() * 28.0, y: 2.0 + @rng.float() * 12.0
+            vx: @rng.float() * 8.0 - 4.0, vy: @rng.float() * 8.0 - 4.0
+            r, mass: r * r
+        })
+    }
+    world
+}
+
++main() {
+    world = scatter(14, 7)
+    contacts = 0
+    for frame in 0..3 {
+        print("t = {frame} s, energy {world.energy().round()}, {contacts} contacts so far")
+        print(world.draw())
+        for 0..120 { contacts += @world.step(1.0 / 120.0) }
+    }
+}
+
+/// Pairs that touch, found by looking at every pair.
+touching(discs: _) : _ {
+    pairs = []
+    for j in 0..len(discs) {
+        for i in 0..j {
+            if discs[i].overlaps(discs[j]) { @pairs.push([i, j]) }
+        }
+    }
+    pairs
+}
+
+test "a head-on hit gives the speeds of the textbook" {
+    for bounce in [0.0, 0.5, 1.0] {
+        a, b = Disc{x: 0.0, y: 0.0, vx: 3.0, mass: 1.0}, Disc{x: 1.9, y: 0.0, vx: -1.0, mass: 2.0}
+        #assert(collide(@a, @b, bounce, 0.4))
+        // Momentum is 1 * 3 + 2 * -1 = 1, and they part with `bounce` times the speed they met with, 4.
+        #assert(m_close(a.vx, (1.0 - 2.0 * bounce * 4.0) / 3.0))
+        #assert(m_close(b.vx - a.vx, bounce * 4.0))
+        #assert(a.spin == 0.0 && b.spin == 0.0)
+    }
+}
+
+test "glancing hits keep both momenta and never add energy" {
+    rng = Rng.new(3)
+    for 0..200 {
+        a = Disc{x: 5.0, y: 5.0, vx: @rng.float() * 6.0, vy: @rng.float(), spin: @rng.float() * 9.0 - 4.5, r: 1.5, mass: 2.0}
+        b = Disc{x: 6.0 + @rng.float(), y: 4.0 + @rng.float() * 2.0, vx: @rng.float() * -6.0, spin: @rng.float() * 9.0}
+        was_a, was_b = a, b
+        #assert(collide(@a, @b, 0.7, 0.5))
+        #assert(m_close(a.mass * a.vx + b.mass * b.vx, a.mass * was_a.vx + b.mass * was_b.vx))
+        #assert(m_close(a.mass * a.vy + b.mass * b.vy, a.mass * was_a.vy + b.mass * was_b.vy))
+        #assert(m_close(a.mass * a.x + b.mass * b.x, a.mass * was_a.x + b.mass * was_b.x))
+        turn = |d, v| { d.mass * (d.x * v.vy - d.y * v.vx) + d.inertia() * v.spin }
+        #assert(m_close(turn(a, a) + turn(b, b), turn(a, was_a) + turn(b, was_b)))
+        #assert(a.energy() + b.energy() <= was_a.energy() + was_b.energy() + 0.000000001)
+    }
+}
+
+test "the quadtree misses no pair and spares most of them" {
+    for seed in 0..20 {
+        discs = scatter(60, seed).discs
+        // Two far outside, one on the middle lines, one twice on the same spot.
+        @discs.extend([Disc{x: -5.0, y: 40.0}, Disc{x: -5.5, y: 40.0}, Disc{x: 16.0, y: 16.0}, discs[0]])
+        found = broad_phase(discs, 32.0)
+        assert_eq(found.keep(discs[it[0]].overlaps(discs[it[1]])), touching(discs))
+        #assert(len(found) < 64 * 63 / 2 / 5)
+    }
+}
+
+test "any number of tasks gives the result of a plain loop" {
+    discs = scatter(50, 1).discs
+    plain = discs
+    for @plain { @it.move(9.81, 0.01) }
+    for [1, 3, 7, 50, 64] { assert_eq(integrate(discs, 9.81, 0.01, it), plain) }
+}
+
+test "a fall follows the closed form of the integrator" {
+    d = Disc{x: 0.0, y: 100.0}
+    for 0..100 { @d.move(10.0, 0.01) }
+    #assert(m_close(d.vy, -10.0) && m_close(d.y, 100.0 - 10.0 * 0.01 * 0.01 * 100.0 * 101.0 / 2.0))
+}
+
+test "without gravity, loss and friction the energy stays for ten seconds" {
+    world = scatter(20, 5)
+    world.gravity, world.bounce, world.friction = 0.0, 1.0, 0.0
+    before, hits = world.energy(), 0
+    for 0..1200 { hits += @world.step(1.0 / 120.0) }
+    #assert(hits > 50 && abs(world.energy() / before - 1.0) < 0.000000001)
+}
+
+test "a pile stays in the box and calms down" {
+    world = scatter(30, 2)
+    before = world.energy()
+    for 0..1200 { @world.step(1.0 / 120.0) }
+    #assert(world.discs.all(it.x >= it.r && it.x <= world.w - it.r && it.y >= it.r && it.y <= world.h - it.r))
+    #assert(world.energy() < before / 2.0)
+}
+
+test "a frame shows a disc where it is" {
+    world = World{discs: [Disc{x: 2.0, y: 1.0}], w: 4.0, h: 3.0}
+    assert_eq(world.draw(), "........\n..oooo..\n..oooo..\n")
+}

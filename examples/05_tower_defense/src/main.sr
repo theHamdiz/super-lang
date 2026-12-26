@@ -1,0 +1,376 @@
+// Tower defense with 50,000 creeps: they walk one road in waves, and towers shell them from its sides.
+//
+// Run:   super run examples/05_tower_defense/ -- --creeps 5000
+// Build: super build --release examples/05_tower_defense/     (all 50,000 take the VM most of a minute)
+// Test:  super test examples/05_tower_defense/
+//
+// There is no chance in it: a game always ends the same.
+
+use std.cli.cmd
+use std.math.{core, noise, rand}
+
+CELL = 4.0
+COLS = 32
+/// Road points per unit of way.
+FINE = 10
+WAVES = 5
+/// Ticks from one wave to the next, and until all of a wave have entered.
+WAVE_GAP = 100.0
+WAVE_LENGTH = 60.0
+TOWER_RANGE = 10.0
+/// The first tower costs this, and each further one that much more.
+TOWER_COST = 100
+COST_RISE = 5
+RELOAD = 8
+SHELL_SPEED = 4.0
+SHELL_DAMAGE = 2
+BLAST = 2.5
+
+CORNERS = [[0.0, 12.0], [112.0, 12.0], [112.0, 44.0], [16.0, 44.0], [16.0, 76.0], [112.0, 76.0], [112.0, 108.0], [0.0, 108.0]]
+
+/// The road as points `1 / FINE` apart: a creep's place is a lookup by the way it has come.
+Road = {
+    xs: _ = []
+    ys: _ = []
+
+    pave() : Road {
+        road = Road{}
+        for leg in 1..len(CORNERS) {
+            a, b = CORNERS[leg - 1], CORNERS[leg]
+            steps = (hypot(b[0] - a[0], b[1] - a[1]) * FINE).to_int()
+            for 0..steps {
+                part = it / (steps * 1.0)
+                @road.xs.push(m_lerp(a[0], b[0], part))
+                @road.ys.push(m_lerp(a[1], b[1], part))
+            }
+        }
+        road
+    }
+
+    length(self) : f64 => len(self.xs) / (FINE * 1.0)
+}
+
+/// Creeps by the square cell they are in. `members[first[c]..first[c + 1]]` are those of cell `c`.
+CreepGrid = {
+    first: _ = []
+    members: _ = []
+
+    cell(x: f64, y: f64) : i64 {
+        i_clamp((y / CELL).to_int(), 0, COLS - 1) * COLS + i_clamp((x / CELL).to_int(), 0, COLS - 1)
+    }
+
+    /// Two passes over `ids`: count what each cell gets, then put every creep in its place.
+    build(ids: _, xs: _, ys: _) : CreepGrid {
+        first = [0; COLS * COLS + 1]
+        for ids { first[CreepGrid.cell(xs[it], ys[it]) + 1] += 1 }
+        for 1..len(first) { first[it] += first[it - 1] }
+        next = first
+        members = arr_new(len(ids), 0)
+        for id in ids {
+            cell = CreepGrid.cell(xs[id], ys[id])
+            members[next[cell]] = id
+            next[cell] += 1
+        }
+        CreepGrid.{first, members}
+    }
+}
+
+Tower = {
+    x: f64
+    y: f64
+    ready_at: i64 = 0
+}
+
+Shell = {
+    x: f64
+    y: f64
+    target: i64
+}
+
+/// The creeps are columns, so a tick runs over plain numbers. `way` is how far a creep has come; it is
+/// negative while the creep waits for its wave. `hp` is 0 once it is dead or through.
+Game = {
+    road: Road
+    way: _ = []
+    speed: _ = []
+    side: _ = []
+    hp: _ = []
+    x: _ = []
+    y: _ = []
+    walking: _ = []
+    grid: CreepGrid = CreepGrid{}
+    towers: _ = []
+    shells: _ = []
+    tick: i64 = 0
+    gold: i64 = 600
+    killed: i64 = 0
+    leaked: i64 = 0
+
+    new(creeps: i64) : Game {
+        game = Game{road: Road.pave()}
+        per_wave = i_max((creeps + WAVES - 1) / WAVES, 1)
+        for i in 0..creeps {
+            wave = i / per_wave
+            wait = wave * WAVE_GAP + (i % per_wave) * WAVE_LENGTH / per_wave
+            @game.add(-wait, 1.4 + 0.2 * value1(i / 40.0, 1), 3.0 * nz_unit2(i, 0, 2) - 1.5, 1 + 3 * wave * wave)
+        }
+        game
+    }
+
+    add(@self, way: f64, speed: f64, side: f64, hp: i64) {
+        @self.way.push(way)
+        @self.speed.push(speed)
+        @self.side.push(side)
+        @self.hp.push(hp)
+        @self.x.push(0.0)
+        @self.y.push(0.0)
+    }
+
+    /// Every living creep goes on; one at the end of the road is through.
+    march(@self) {
+        end = self.road.length()
+        @self.walking.clear()
+        for i in 0..len(self.hp) {
+            continue if self.hp[i] <= 0
+            self.way[i] += self.speed[i]
+            way = self.way[i]
+            if way >= end {
+                self.hp[i] = 0
+                self.leaked += 1
+            }
+            if way >= 0.0 && way < end {
+                at = (way * FINE).to_int()
+                self.x[i] = self.road.xs[at] + self.side[i]
+                self.y[i] = self.road.ys[at] + self.side[i]
+                @self.walking.push(i)
+            }
+        }
+        self.grid = CreepGrid.build(self.walking, self.x, self.y)
+    }
+
+    /// The living creeps at most `reach` away, from the cells that the circle touches.
+    near(self, x: f64, y: f64, reach: f64) : _ {
+        found = []
+        left, right = CreepGrid.cell(x - reach, y) % COLS, CreepGrid.cell(x + reach, y) % COLS
+        for row in CreepGrid.cell(0.0, y - reach) / COLS..CreepGrid.cell(0.0, y + reach) / COLS + 1 {
+            for at in self.grid.first[row * COLS + left]..self.grid.first[row * COLS + right + 1] {
+                id = self.grid.members[at]
+                dx, dy = self.x[id] - x, self.y[id] - y
+                if self.hp[id] > 0 && dx * dx + dy * dy <= reach * reach { @found.push(id) }
+            }
+        }
+        found
+    }
+
+    /// The creep in range that is closest to the end of the road, or -1.
+    target(self, tower: Tower) : i64 {
+        best = -1
+        for self.near(tower.x, tower.y, TOWER_RANGE) {
+            if best < 0 || self.way[it] > self.way[best] { best = it }
+        }
+        best
+    }
+
+    fire(@self) {
+        for i in 0..len(self.towers) {
+            tower = self.towers[i]
+            continue if tower.ready_at > self.tick
+            target = self.target(tower)
+            continue if target < 0
+            @self.shells.push(Shell{x: tower.x, y: tower.y, target})
+            self.towers[i].ready_at = self.tick + RELOAD
+        }
+    }
+
+    /// Shells follow their target, or fly to where it fell, and burst there.
+    fly(@self) {
+        flying = []
+        for shell in self.shells {
+            dx, dy = self.x[shell.target] - shell.x, self.y[shell.target] - shell.y
+            left = hypot(dx, dy)
+            if left <= SHELL_SPEED {
+                @self.burst(shell.x + dx, shell.y + dy)
+            } else {
+                @flying.push(Shell{x: shell.x + dx / left * SHELL_SPEED, y: shell.y + dy / left * SHELL_SPEED, target: shell.target})
+            }
+        }
+        self.shells = flying
+    }
+
+    burst(@self, x: f64, y: f64) {
+        for self.near(x, y, BLAST) {
+            self.hp[it] -= SHELL_DAMAGE
+            if self.hp[it] <= 0 {
+                self.killed += 1
+                self.gold += 1
+            }
+        }
+    }
+
+    /// All gold goes into towers: spread along the road, 6 units from its middle, on alternating sides.
+    build(@self) {
+        while true {
+            n = len(self.towers)
+            cost = TOWER_COST + COST_RISE * n
+            break if self.gold < cost
+            at = (n * 37 + 20) * FINE % len(self.road.xs)
+            side = n % 2 == 0 ? 6.0 : -6.0
+            @self.towers.push(Tower{x: self.road.xs[at] + side, y: self.road.ys[at] + side})
+            self.gold -= cost
+        }
+    }
+
+    step(@self) {
+        self.tick += 1
+        @self.march()
+        @self.fly()
+        @self.fire()
+        @self.build()
+    }
+
+    over(self) : bool => self.killed + self.leaked == len(self.hp)
+}
+
+report(game: Game) {
+    print("tick {game.tick}: {len(game.walking)} on the road, {game.killed} killed, {game.leaked} through, {len(game.towers)} towers")
+}
+
++main() {
+    command = Command.new("tower_defense").opt("creeps", "", "N", "50000", "how many creeps come", false).as_int()
+    options = command.parse_cli() or err { return print("{err}") }
+    if options.help { return print(command.help()) }
+    game = Game.new(options.get_int("creeps", 50000))
+    while !game.over() {
+        if game.tick % 100 == 0 { report(game) }
+        @game.step()
+    }
+    report(game)
+}
+
+// --- tests ---
+
+/// `count` creeps strewn over the map; every fifth is dead.
+strewn(count: i64) : Game {
+    rng = Rng.new(5)
+    game = Game{road: Road{}}
+    for 0..count {
+        @game.add(@rng.float_range(0.0, 500.0), 1.0, 0.0, it % 5 == 0 ? 0 : 1)
+        game.x[it] = @rng.float_range(0.0, 127.9)
+        game.y[it] = @rng.float_range(0.0, 127.9)
+    }
+    game.grid = CreepGrid.build((0..count).map(it), game.x, game.y)
+    game
+}
+
+test "the road visits every corner and never jumps" {
+    road = Road.pave()
+    // 112 + 32 + 96 + 32 + 96 + 32 + 112 units.
+    assert_eq(road.length(), 512.0)
+    for 1..len(road.xs) {
+        #assert(hypot(road.xs[it] - road.xs[it - 1], road.ys[it] - road.ys[it - 1]) <= 0.1001)
+    }
+    for corner in CORNERS[0..7] {
+        met = (0..len(road.xs)).keep(road.xs[it] == corner[0] && road.ys[it] == corner[1])
+        assert_eq(len(met), 1)
+    }
+}
+
+test "the grid finds what measuring to every creep finds" {
+    game = strewn(3000)
+    rng = Rng.new(6)
+    met = 0
+    for 0..200 {
+        x, y, reach = @rng.float_range(-5.0, 135.0), @rng.float_range(-5.0, 135.0), @rng.float_range(0.0, 20.0)
+        found = game.near(x, y, reach)
+        @found.sort()
+        all = (0..3000).keep(it % 5 != 0 && hypot(game.x[it] - x, game.y[it] - y) <= reach)
+        assert_eq(found, all)
+        met += len(all)
+    }
+    #assert(met > 1000)
+}
+
+test "a tower takes the creep in range that has come the farthest" {
+    game = strewn(3000)
+    for cx in 0..8 {
+        tower = Tower{x: cx * 16.0, y: 64.0}
+        best = -1
+        for 0..3000 {
+            near = hypot(game.x[it] - tower.x, game.y[it] - tower.y) <= TOWER_RANGE
+            if near && game.hp[it] > 0 && (best < 0 || game.way[it] > game.way[best]) { best = it }
+        }
+        assert_eq(game.target(tower), best)
+    }
+    assert_eq(game.target(Tower{x: 1000.0, y: 1000.0}), -1)
+}
+
+test "creeps wait for their turn, walk, and are through at the end" {
+    game = Game{road: Road.pave()}
+    @game.add(-1.0, 1.0, 0.5, 1)
+    @game.add(510.5, 1.0, 0.0, 1)
+    @game.march()
+    assert_eq(game.walking, [0, 1])
+    assert_eq([game.x[0], game.y[0]], [0.5, 12.5])
+    @game.march()
+    assert_eq(game.walking, [0])
+    assert_eq([game.x[0], game.y[0]], [1.5, 12.5])
+    assert_eq([game.leaked, game.killed], [1, 0])
+}
+
+test "a shell flies to its target and hurts all around it once" {
+    game = Game{road: Road.pave(), gold: 0}
+    // Two stand together and one apart; the first has more hp than one shell takes.
+    @game.add(100.0, 0.0, 0.0, 3)
+    @game.add(101.0, 0.0, 0.0, 2)
+    @game.add(110.0, 0.0, 0.0, 2)
+    @game.march()
+    @game.shells.push(Shell{x: 100.0, y: 22.0, target: 0})
+    // 10 units at 4 a tick: it bursts in the third.
+    @game.fly()
+    @game.fly()
+    assert_eq(game.hp, [3, 2, 2])
+    @game.fly()
+    assert_eq(game.hp, [1, 0, 2])
+    assert_eq(len(game.shells), 0)
+    assert_eq([game.killed, game.gold], [1, 1])
+}
+
+test "a tower needs time to reload" {
+    game = Game{road: Road.pave()}
+    @game.add(100.0, 0.0, 0.0, 1000)
+    @game.towers.push(Tower{x: 100.0, y: 18.0})
+    @game.march()
+    for 0..17 {
+        game.tick += 1
+        @game.fire()
+    }
+    // In ticks 1, 9 and 17.
+    assert_eq(len(game.shells), 3)
+}
+
+test "gold buys towers until the next one costs too much" {
+    game = Game{road: Road.pave(), gold: 330}
+    @game.build()
+    // 100 + 105 + 110.
+    assert_eq([len(game.towers), game.gold], [3, 15])
+    for tower in game.towers {
+        nearest = (0..len(game.road.xs)).map(hypot(game.road.xs[it] - tower.x, game.road.ys[it] - tower.y)).min()
+        // Beside the road, with the road in range.
+        #assert(nearest >= 5.0 && nearest < TOWER_RANGE)
+    }
+}
+
+test "no creep is lost, and a game always ends the same" {
+    ends = []
+    for 0..2 {
+        game = Game.new(2000)
+        while !game.over() {
+            @game.step()
+            alive = game.hp.keep(it > 0)
+            assert_eq(len(alive) + game.killed + game.leaked, 2000)
+        }
+        @ends.push([game.tick, game.killed, game.leaked, game.gold, len(game.towers)])
+    }
+    assert_eq(ends[0], ends[1])
+    #assert(ends[0][1] > 0)
+}

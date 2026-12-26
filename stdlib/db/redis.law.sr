@@ -1,0 +1,135 @@
+//! Laws for `std.db.redis`: the wire format in both directions, and urls. No server is involved: a
+//! link without a socket reads what is already in its ring.
+
+/// A link that has received `data`, after which the connection is lost.
+law_link(data: _) : Link {
+    ring = host.sys_rbuf_new(REDIS_BUFFER)
+    host.sys_rbuf_put(ring, data) or err { panic "{err}" }
+    Link.{fd: -1, ring}
+}
+
+/// What `link_read` makes of `data`, as text; `left` is what it did not read.
+law_read(data: _) : _ {
+    link = law_link(data)
+    got = {value: "lost", error: "", left: 0}
+    r = link_read(link) or err {
+        #assert(starts_with("{err}", REDIS_LOST))
+        host.sys_rbuf_close(link.ring)
+        return got
+    }
+    got = {value: r.value, error: r.error, left: host.sys_rbuf_len(link.ring) or 0}
+    host.sys_rbuf_close(link.ring)
+    got
+}
+
+/// Text with characters that matter on the wire.
+law_wire_text(n: i64) : str {
+    marks = ["", "\r\n", "$3\r\nabc", "é", "*1", "日本", "plain", "\n+OK\r"]
+    marks[n & 7] + marks[(n >> 3) & 7]
+}
+
+#law("a command reads back as its arguments, whatever text is in them")
+redis_command_reads_back(xs: _, s: str, n: i64) {
+    args = redis_args2("SET", s, xs.map(law_wire_text(it)))
+    args = arr_push(args, n)
+    want = args.map("{it}")
+    got = law_read(redis_encode(args))
+    #assert(got.error == "" && got.left == 0 && got.value == want)
+}
+
+#law("arguments follow the verb in order")
+redis_args_in_order(xs: _) {
+    all = redis_args("DEL", xs.map("k{it}"))
+    #assert(all[0] == "DEL" && len(all) == len(xs) + 1)
+    #assert(all[1..len(all)] == xs.map("k{it}"))
+    #assert(redis_args2("DEL", "k", xs.map("k{it}")) == redis_args("DEL", redis_args("k", xs.map("k{it}"))))
+}
+
+#law("parts are joined end to end")
+redis_join_is_concat(xs: _) {
+    parts = xs.map(law_wire_text(it))
+    want = ""
+    for parts { want = want + it }
+    #assert(host.sys_bytes_to_str(redis_join(parts.map(redis_bytes(it)))) == want)
+}
+
+/// One reply on the wire and the value it stands for.
+law_reply(n: i64) : _ {
+    text = law_wire_text(n >> 3)
+    size = redis_bytes(text).len
+    when n & 7 {
+        0 => {wire: ":{n}\r\n", value: n}
+        1 => {wire: "+OK {n}\r\n", value: "OK {n}"}
+        2 => {wire: "$-1\r\n", value: none}
+        3 => {wire: "*-1\r\n", value: none}
+        4 => {wire: "*2\r\n:{n}\r\n${size}\r\n{text}\r\n", value: [n, text]}
+        5 => {wire: "*0\r\n", value: []}
+        else => {wire: "${size}\r\n{text}\r\n", value: text}
+    }
+}
+
+#law("replies are read one after the other, each with its value")
+redis_replies_in_turn(xs: _) {
+    replies = xs.map(law_reply(it))
+    wire = ""
+    for replies { wire = wire + it.wire }
+    link = law_link(wire)
+    for replies {
+        r = link_read(link) or err { panic "{err}" }
+        #assert(r.error == "" && "{r.value}" == "{it.value}")
+    }
+    #assert((host.sys_rbuf_len(link.ring) or -1) == 0)
+    host.sys_rbuf_close(link.ring)
+    // The same replies as one array.
+    all = law_read("*{len(replies)}\r\n" + wire)
+    #assert(all.left == 0 && "{all.value}" == "{replies.map(it.value)}")
+}
+
+#law("the first error inside a reply is reported, and the rest of the reply is still read")
+redis_errors_inside(a: i64, b: i64) {
+    got = law_read("*4\r\n" + law_reply(a).wire + "*1\r\n-ERR one {a}\r\n-ERR two\r\n" + law_reply(b).wire + "+next\r\n")
+    #assert(got.error == "ERR one {a}" && got.left == 7)
+}
+
+#law("a reply that stops early is a lost connection, never a value")
+redis_cut_replies(n: i64, cut: i64) {
+    wire = redis_bytes(law_reply(n).wire)
+    ensure cut >= 0 && cut < wire.len else { return }
+    #assert(law_read(host.sys_bytes_slice(wire, 0, cut)).value == "lost")
+}
+
+#law("what is not a reply is a lost connection")
+redis_not_a_reply(s: str) {
+    ensure s != "" && !contains(":$*+-", s[0]) else { return }
+    #assert(law_read(s + "\r\n").value == "lost")
+    #assert(law_read(":{s}\r\n").value == "lost" || to_i64(split(s, "\n")[0]) != none)
+    #assert(law_read("$67108001\r\n").value == "lost")
+}
+
+#law("a url gives back what it was made of")
+redis_url_parts(port: i64, db: i64, secs: i64) {
+    ensure port > 0 && port < 65536 && db >= 0 && secs >= 0 else { return }
+    c = RedisConfig.parse("redis://u%40:p%2F%3A@h:{port}/{db}?timeout={secs}") or err {
+        #assert(secs > 1000000000)
+        return
+    }
+    #assert(c.host == "h" && c.port == port && c.db == db && !c.tls)
+    #assert(c.user == "u@" && c.password == "p/:")
+    #assert(c.timeout_ms == secs * 1000 && c.timeout_ms >= 0 && c.pool_timeout_ms == 30000)
+}
+
+#law("numbers in a url that mean nothing are refused")
+redis_url_numbers(n: i64) {
+    ensure n < 0 else { return }
+    for ["/{n}", "?timeout={n}", "?pool_timeout={n}", "?timeout=x{n}", "?timeout=1000000001"] {
+        #assert_err(RedisConfig.parse("redis://h" + it))
+    }
+}
+
+#law("only an expired wait counts as a timeout")
+redis_timeouts(code: i64) {
+    waited = code == 11 || code == 35 || code == 10060 || code == 10035
+    #assert(redis_timed_out("read: Resource (os error {code})") == waited)
+    #assert(redis_timed_out("x (os error 11)") && redis_timed_out("x (os error 35)"))
+    #assert(redis_timed_out("x (os error 10060)") && redis_timed_out("x (os error 10035)"))
+}

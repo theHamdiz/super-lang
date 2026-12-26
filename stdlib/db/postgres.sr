@@ -1,0 +1,543 @@
+//! std.db.postgres — PostgreSQL client: pools, transactions, COPY, LISTEN / NOTIFY
+//!
+//! Import with:
+//!   use std.db.postgres
+//!
+//!   db = Pg.open("postgres://app:secret@localhost:5432/shop", 8) or err { return print(err) }
+//!   db.run("INSERT INTO users (name) VALUES ($1)", ["Amina"]) or err { return print(err) }
+//!   rows = db.query("SELECT id, name FROM users WHERE name = $1", ["Amina"]) or err { return print(err) }
+//!   for rows { print("{it.id} {it.name}") }
+//!
+//! `Pg.open` answers a pool that any number of tasks may share; `Pg.connect` answers one session.
+//! Both have the same methods. A `Pg` is a handle, so copies are the same connection.
+//!
+//! Parameters are bound on the server, never pasted into the SQL. NULL is `none`, integers, floats,
+//! booleans and bytea arrive as Super values, and every other type as PostgreSQL's own exact text.
+//! An array parameter is a PostgreSQL array (`WHERE id = ANY($1)`); a map is sent as JSON.
+//!
+//! Url settings: `sslmode` (`disable`, `prefer` by default, `require`), `sslrootcert=<file>`,
+//! `channel_binding=require`, `connect_timeout` and `pool_timeout` in seconds, `application_name`,
+//! `options` (as in `options=-c%20statement_timeout%3D5000`), and `statement_cache=0` for poolers
+//! that cannot keep prepared statements. `sslmode=require` always verifies the certificate and the
+//! host name.
+//!
+//! A pool hands a connection on without the settings, locks, LISTENs and temporary tables of its last
+//! user. It does so after every `session` and `tx`, and after a single statement that shows such a
+//! change. It cannot see what a function of yours changes inside a plain `SELECT f()`: call such a
+//! function in a `session`.
+
+use sql
+use std.core.collections
+use std.core.str
+use std.sys.env
+use std.sys.time
+
+/// SQLSTATE codes, for `pg_last_error().code`.
++PG_UNIQUE_VIOLATION = "23505"
++PG_FOREIGN_KEY_VIOLATION = "23503"
++PG_NOT_NULL_VIOLATION = "23502"
++PG_CHECK_VIOLATION = "23514"
++PG_UNDEFINED_TABLE = "42P01"
++PG_UNDEFINED_COLUMN = "42703"
++PG_SYNTAX_ERROR = "42601"
++PG_SERIALIZATION_FAILURE = "40001"
++PG_DEADLOCK = "40P01"
++PG_LOCK_NOT_AVAILABLE = "55P03"
++PG_QUERY_CANCELED = "57014"
++PG_INVALID_PASSWORD = "28P01"
+/// The connection itself failed, so whether the statement ran is unknown.
++PG_CONNECTION_LOST = "08006"
+
+/// The failure of `query_one` and `value` when the query answers no row.
++PG_NO_ROW = "pg: no row"
+
+/// A pool of connections, or one session.
++Pg: Drop = {
+    handle: i64 = 0
+    pooled: bool = false
+
+    /// A pool of at most `size` connections. One is opened at once, so a wrong url or password
+    /// fails here.
+    open(url: str, size: i64) : Pg! {
+        handle = host.sys_pg_pool(url, size) or err { fail err }
+        Pg.{handle, pooled: true}
+    }
+
+    /// One session of its own.
+    connect(url: str) : Pg! {
+        handle = host.sys_pg_connect(url) or err { fail err }
+        Pg.{handle, pooled: false}
+    }
+
+    /// Pin one of the pool's connections: for LISTEN, session settings, or statements that must
+    /// share a session. `close` gives it back.
+    session(self) : Pg! {
+        handle = host.sys_pg_acquire(self.handle, -1) or err { fail err }
+        Pg.{handle, pooled: false}
+    }
+
+    /// Close the pool or session. Statements still running in other tasks finish first.
+    close(@self) : bool {
+        done = host.sys_pg_close(self.handle)
+        self.handle = 0
+        done
+    }
+
+    /// Run any number of `;`-separated statements that take no parameters; answers how many rows
+    /// they changed.
+    exec(self, script: str) : i64! => host.sys_pg_exec(self.handle, script)
+
+    /// Run one statement; answers how many rows it changed. `params` is `[]` when it takes none.
+    run(self, sql: str, params: _) : i64! => host.sys_pg_run(self.handle, sql, params)
+
+    /// Every row, as an array of maps.
+    query(self, sql: str, params: _) : _! => host.sys_pg_query(self.handle, sql, params)
+
+    /// Every row decoded as the struct `t`: `users = db.query(User, "SELECT id, name FROM users", [])`.
+    /// A field without a column keeps its default; a column that does not fit fails with its
+    /// place, like `row 3.age: expected i64, found str`.
+    query(self, t: type, sql: str, params: _) : _! {
+        rows = self.query(sql, params) or err { fail err }
+        sql_decode_rows(t, rows)
+    }
+
+    /// The first row. Fails with `PG_NO_ROW` when there is none.
+    query_one(self, sql: str, params: _) : _! {
+        rows = self.query(sql, params) or err { fail err }
+        sql_first(rows, PG_NO_ROW)
+    }
+
+    /// The first row decoded as the struct `t`:
+    /// `user = db.query_one(User, "SELECT * FROM users WHERE id = …", …) or return none`.
+    query_one(self, t: type, sql: str, params: _) : t! {
+        row = self.query_one(sql, params) or err { fail err }
+        t(row, "")
+    }
+
+    /// The first column of the first row, as in `db.value("SELECT count(*) FROM users", []) or 0`.
+    value(self, sql: str, params: _) : _! {
+        t = self.table(sql, params) or err { fail err }
+        sql_first_value(t.rows, PG_NO_ROW)
+    }
+
+    /// `{cols, rows, affected}` with rows as arrays: keeps column order and repeated names.
+    table(self, sql: str, params: _) : _! => host.sys_pg_table(self.handle, sql, params)
+
+    /// Run `body` in a transaction: commit when it returns a value, roll back when it fails, and
+    /// answer what it answered. Inside another `tx` it uses a savepoint, so only its own work is
+    /// undone. Use the connection handed to `body`; `db` itself is outside the transaction.
+    ///
+    ///   db.tx(|tx| {
+    ///       tx.run("UPDATE accounts SET balance = balance - $1 WHERE id = $2", [10, 1]) or err { fail err }
+    ///       tx.run("UPDATE accounts SET balance = balance + $1 WHERE id = $2", [10, 2]) or err { fail err }
+    ///   }) or err { print("nothing changed: {err}") }
+    tx(self, body: _) : _! => pg_tx(self, "BEGIN", body)
+
+    /// `tx` at SERIALIZABLE isolation, run again when the server says it conflicted with another
+    /// transaction, up to `tries` times in all. `body` must be safe to repeat.
+    tx_serializable(self, tries: i64, body: _) : _! {
+        for 1..tries {
+            out = pg_tx(self, "BEGIN ISOLATION LEVEL SERIALIZABLE", body) or err {
+                ensure pg_can_retry("{err}") else { fail err }
+                sleep_ms(it * 5)
+                continue
+            }
+            return out
+        }
+        pg_tx(self, "BEGIN ISOLATION LEVEL SERIALIZABLE", body)
+    }
+
+    /// What `std.db.migrate` calls first in each transaction: one migrating process at a time.
+    /// CockroachDB has no advisory locks; there, conflicting migrations fail and are run again.
+    lock_for_migration(self) : bool! {
+        product = self.value("SELECT version()", []) or err { fail err }
+        if contains(product, "CockroachDB") { return true }
+        self.query("SELECT pg_advisory_xact_lock(7311204455310)", []) or err { fail err }
+        true
+    }
+
+    /// `idle`, `active`, or `failed` when a statement of the open transaction was refused.
+    tx_state(self) : str! {
+        st = host.sys_pg_status(self.handle) or err { fail err }
+        st.tx
+    }
+
+    /// Load rows with COPY, far faster than INSERT: `data` is what `statement` expects, as in
+    /// `db.copy_in("COPY users (name) FROM STDIN", "Amina\nBo\n")`. Answers the row count.
+    copy_in(self, statement: str, data: _) : i64! => host.sys_pg_copy_in(self.handle, statement, data)
+
+    /// Load `rows` (arrays in the order of `cols`) into `table` with COPY.
+    copy_rows(self, table: str, cols: _, rows: _) : i64! {
+        names = sql_join(cols.map(sql_ident(it)), ", ")
+        host.sys_pg_copy_rows(self.handle, "COPY {sql_ident_path(table)} ({names}) FROM STDIN", rows)
+    }
+
+    /// Everything a `COPY … TO STDOUT` statement sends, as bytes.
+    copy_out(self, statement: str) : _! => host.sys_pg_copy_out(self.handle, statement)
+
+    /// Send `payload` to every session listening on `channel`.
+    notify(self, channel: str, payload: str) : i64! => self.run("SELECT pg_notify($1, $2)", [channel, payload])
+
+    /// Start listening on `channel`. Needs a session, because a pool gives each statement a
+    /// different connection.
+    listen(self, channel: str) : i64! {
+        ensure !self.pooled else { fail "pg: listen on a session: `s = db.session()`" }
+        self.exec("LISTEN {sql_ident(channel)}")
+    }
+
+    /// Wait up to `ms` milliseconds for notifications: an array of `{channel, payload, pid}`, empty
+    /// when none came.
+    ///
+    ///   for s.wait(1000) or err { fail err } { print("{it.channel}: {it.payload}") }
+    wait(self, ms: i64) : _! => host.sys_pg_wait_notify(self.handle, ms)
+
+    /// Tables of the current schema, sorted.
+    tables(self) : _! {
+        rows = self.query("SELECT tablename AS name FROM pg_tables WHERE schemaname = current_schema() ORDER BY 1", []) or err { fail err }
+        rows.map(it.name)
+    }
+
+    /// Columns of `table` in order: `{name, kind, required, key}`. Empty for an unknown table.
+    columns(self, table: str) : _! {
+        self.query("SELECT a.attname::text AS name, format_type(a.atttypid, a.atttypmod) AS kind,
+            a.attnotnull AS required, coalesce(a.attnum = ANY(i.indkey), false) AS key
+            FROM pg_attribute a LEFT JOIN pg_index i ON i.indrelid = a.attrelid AND i.indisprimary
+            WHERE a.attrelid = to_regclass($1) AND a.attnum > 0 AND NOT a.attisdropped
+            ORDER BY a.attnum", [sql_ident_path(table)])
+    }
+
+    /// `{tx, tls, pid, version}` of the session, or of one of the pool's.
+    status(self) : _! => host.sys_pg_status(self.handle)
+
+    /// A forgotten pool or session is closed when its last holder goes away.
+    drop(@self) { @self.close() }
+}
+
+/// Details of the last failure in this task: `{code, message, detail, hint, constraint, table,
+/// column}`. `code` is a SQLSTATE, or empty when the statement never reached the server.
++pg_last_error() : _ => host.sys_pg_last_error()
+
+/// True when `why` is a conflict with another transaction that running again can resolve.
++pg_can_retry(why: str) : bool => contains(why, "pg: 40001:") || contains(why, "pg: 40P01:")
+
+pg_tx(db: Pg, begin: str, body: _) : _! {
+    if db.pooled {
+        s = db.session() or err { fail err }
+        out = pg_tx(s, begin, body) or err {
+            @s.close()
+            fail err
+        }
+        @s.close()
+        return out
+    }
+    state = db.tx_state() or err { fail err }
+    nested = state != "idle"
+    db.exec(nested ? "SAVEPOINT super_tx" : begin) or err { fail err }
+    out = body(db) or err {
+        db.exec(nested ? "ROLLBACK TO super_tx; RELEASE super_tx" : "ROLLBACK") or 0
+        fail err
+    }
+    // A refused statement whose error `body` ignored: the server would turn COMMIT into ROLLBACK.
+    after = db.tx_state() or err { fail err }
+    if after == "failed" {
+        db.exec(nested ? "ROLLBACK TO super_tx; RELEASE super_tx" : "ROLLBACK") or 0
+        fail "pg: rolled back, because a statement in the transaction failed"
+    }
+    ensure after == "active" else { fail "pg: the body ended the transaction itself" }
+    db.exec(nested ? "RELEASE super_tx" : "COMMIT") or err { fail err }
+    out
+}
+
+// --- tests ----------------------------------------------------------------------------------------
+//
+// The live tests need a server: SUPER_TEST_PG_URL=postgres://user:password@host:port/db. They work in
+// a schema of their own and drop it.
+
+pg_with(url: str, setting: str) : str => url + (contains(url, "?") ? "&" : "?") + setting
+
+/// A pool whose tables live in schema `name`, or `none` without a test server.
+live(name: str, size: i64) : _ {
+    url = env_get_or("SUPER_TEST_PG_URL", "")
+    ensure url != "" else {
+        print("skipped (set SUPER_TEST_PG_URL): postgres {name}")
+        return none
+    }
+    db = Pg.open(pg_with(url, "options=-c%20search_path%3Dsuper_{name}&pool_timeout=2"), size) or err { panic "{err}" }
+    db.exec("DROP SCHEMA IF EXISTS super_{name} CASCADE; CREATE SCHEMA super_{name}") or err { panic "{err}" }
+    db
+}
+
+done(@db: Pg, name: str) {
+    db.exec("DROP SCHEMA super_{name} CASCADE") or err { panic "{err}" }
+    #assert(@db.close())
+}
+
+test "bad urls and closed handles are errors" {
+    why = ""
+    Pg.connect("mysql://localhost/x") or err { why = "{err}" }
+    #assert(contains(why, "postgres://"))
+    Pg.connect("postgres://127.0.0.1:1/x?connect_timeout=1") or err { why = "{err}" }
+    #assert(contains(why, "127.0.0.1:1"))
+    assert_eq(pg_last_error().code, PG_CONNECTION_LOST)
+    Pg.open("postgres://127.0.0.1:1/x", 0) or err { why = "{err}" }
+    #assert(contains(why, "pool size"))
+    Pg.{handle: 0}.query("SELECT 1", []) or err { why = "{err}" }
+    #assert(contains(why, "closed"))
+    #assert(pg_can_retry("pg: 40001: could not serialize access"))
+    #assert(!pg_can_retry("pg: 23505: duplicate key"))
+}
+
+test "live: values make the round trip" {
+    db = live("types", 2) or none
+    ensure db != none else { return }
+    db.exec("CREATE TABLE t (id int8 PRIMARY KEY, name text, ok bool, x float8, raw bytea, tags text[], doc jsonb, price numeric)") or err { panic "{err}" }
+    evil = "'); DROP TABLE t; -- \\ \" 日本 ☕"
+    raw = host.sys_bytes_concat([0, 1, 0, 255], "")
+    params = [9223372036854775807, evil, none, 1.5, raw]
+    params = arr_push(params, ["a,b", "c\"d"])
+    params = arr_push(params, {k: 1})
+    params = arr_push(params, "12.3400")
+    assert_eq(db.run("INSERT INTO t VALUES ($1, $2, $3, $4, $5, $6, $7, $8)", params) or err { panic "{err}" }, 1)
+    row = db.query_one("SELECT *, tags[1] AS first, doc->>'k' AS k FROM t WHERE name = $1", [evil]) or err { panic "{err}" }
+    assert_eq(row.id, 9223372036854775807)
+    assert_eq(row.name, evil)
+    #assert(row.ok == none)
+    assert_eq(row.x, 1.5)
+    assert_eq(host.sys_io_bytes_to_array(row.raw), [0, 1, 0, 255])
+    assert_eq(row.first, "a,b")
+    assert_eq(row.k, "1")
+    assert_eq(row.price, "12.3400")
+    assert_eq(db.value("SELECT $1::int8", [-9223372036854775807 - 1]) or 0, -9223372036854775807 - 1)
+    assert_eq(db.value("SELECT count(*) FROM t WHERE id = ANY($1)", [[1, 9223372036854775807]]) or 0, 1)
+    assert_eq(db.value("SELECT true", []) or false, true)
+    why = ""
+    db.query_one("SELECT * FROM t WHERE id = 5", []) or err { why = "{err}" }
+    assert_eq(why, PG_NO_ROW)
+    names = db.tables() or []
+    assert_eq(names, ["t"])
+    cols = db.columns("t") or []
+    id = cols[0]
+    #assert(id.name == "id" && id.kind == "bigint" && id.required && id.key)
+    name = cols[1]
+    #assert(name.name == "name" && name.kind == "text" && !name.required && !name.key)
+    done(@db, "types")
+}
+
+test "live: errors carry their SQLSTATE and details" {
+    db = live("errors", 1) or none
+    ensure db != none else { return }
+    db.exec("CREATE TABLE t (email text CONSTRAINT one_each UNIQUE)") or err { panic "{err}" }
+    db.run("INSERT INTO t VALUES ($1)", ["a@b"]) or err { panic "{err}" }
+    why = ""
+    db.run("INSERT INTO t VALUES ($1)", ["a@b"]) or err { why = "{err}" }
+    #assert(contains(why, "pg: 23505: "))
+    e = pg_last_error()
+    assert_eq(e.code, PG_UNIQUE_VIOLATION)
+    assert_eq(e.constraint, "one_each")
+    assert_eq(e.table, "t")
+    #assert(contains(e.detail, "a@b"))
+    db.query("SELECT * FROM missing", []) or err { why = "{err}" }
+    assert_eq(pg_last_error().code, PG_UNDEFINED_TABLE)
+    db.query("SELEC", []) or err { why = "{err}" }
+    assert_eq(pg_last_error().code, PG_SYNTAX_ERROR)
+    // COPY outside copy_in is refused, and the connection stays usable.
+    db.query("COPY t FROM STDIN", []) or err { why = "{err}" }
+    #assert(contains(why, "copy_in"))
+    assert_eq(db.value("SELECT count(*) FROM t", []) or 0, 1)
+    done(@db, "errors")
+}
+
+test "live: a wrong password is refused" {
+    url = env_get_or("SUPER_TEST_PG_URL", "")
+    ensure url != "" else { return print("skipped (set SUPER_TEST_PG_URL): postgres password") }
+    why = ""
+    Pg.connect(pg_with(url, "password=wrong")) or err { why = "{err}" }
+    #assert(contains(why, "password"))
+    assert_eq(pg_last_error().code, PG_INVALID_PASSWORD)
+}
+
+/// SUPER_TEST_PG_TLS_URL names a server with TLS, as in
+/// `postgres://…@localhost:5433/db?sslmode=require&sslrootcert=/path/ca.pem`.
+test "live: TLS is verified and binds the login" {
+    url = env_get_or("SUPER_TEST_PG_TLS_URL", "")
+    ensure url != "" else { return print("skipped (set SUPER_TEST_PG_TLS_URL): postgres TLS") }
+    db = Pg.connect(pg_with(url, "channel_binding=require")) or err { panic "{err}" }
+    st = db.status() or err { panic "{err}" }
+    #assert(st.tls)
+    #assert(db.value("SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()", []) or false)
+    @db.close()
+    why = ""
+    Pg.connect(replace(url, "sslrootcert=", "sslrootcert=system&application_name=")) or err { why = "{err}" }
+    #assert(contains(why, "certificate"))
+}
+
+test "live: transactions commit, roll back, nest and report swallowed errors" {
+    db = live("tx", 3) or none
+    ensure db != none else { return }
+    db.exec("CREATE TABLE t (n int UNIQUE)") or err { panic "{err}" }
+    got = db.tx(|tx| {
+        tx.run("INSERT INTO t VALUES (1)", []) or err { fail err }
+        tx.tx(|inner| {
+            inner.run("INSERT INTO t VALUES (2)", []) or err { fail err }
+            fail "changed my mind"
+        }) or none
+        tx.value("SELECT count(*) FROM t", []) or err { fail err }
+    }) or err { panic "{err}" }
+    assert_eq(got, 1)
+    why = ""
+    db.tx(|tx| {
+        tx.run("INSERT INTO t VALUES (3)", []) or err { fail err }
+        tx.run("INSERT INTO t VALUES (1)", []) or err { fail err }
+    }) or err { why = "{err}" }
+    #assert(contains(why, "23505"))
+    db.tx(|tx| {
+        tx.run("INSERT INTO t VALUES (4)", []) or err { fail err }
+        tx.run("INSERT INTO t VALUES (1)", []) or 0
+        "ignored it"
+    }) or err { why = "{err}" }
+    #assert(contains(why, "rolled back"))
+    assert_eq(db.value("SELECT sum(n)::int8 FROM t", []) or 0, 1)
+    // A transaction left open must not reach the next user of the connection.
+    db.run("BEGIN", []) or 0
+    st = db.status() or err { panic "{err}" }
+    assert_eq(st.tx, "idle")
+    done(@db, "tx")
+}
+
+test "live: serializable transactions retry a conflict" {
+    db = live("retry", 4) or none
+    ensure db != none else { return }
+    db.exec("CREATE TABLE t (n int8); INSERT INTO t VALUES (0)") or err { panic "{err}" }
+    scope {
+        for 0..4 {
+            spawn {
+                for 0..10 {
+                    db.tx_serializable(50, |tx| {
+                        n = tx.value("SELECT n FROM t", []) or err { fail err }
+                        tx.run("UPDATE t SET n = $1", [n + 1]) or err { fail err }
+                    }) or err { print("lost an update: {err}") }
+                }
+            }
+        }
+    }
+    assert_eq(db.value("SELECT n FROM t", []) or 0, 40)
+    done(@db, "retry")
+}
+
+test "live: a full pool fails after its timeout and recovers" {
+    db = live("full", 1) or none
+    ensure db != none else { return }
+    s = db.session() or err { panic "{err}" }
+    why = ""
+    db.query("SELECT 1", []) or err { why = "{err}" }
+    #assert(contains(why, "all 1 pool connections are busy"))
+    @s.close()
+    assert_eq(db.value("SELECT 1", []) or 0, 1)
+    done(@db, "full")
+}
+
+test "live: a killed connection is an error once, then replaced" {
+    db = live("kill", 2) or none
+    ensure db != none else { return }
+    s = db.session() or err { panic "{err}" }
+    st = s.status() or err { panic "{err}" }
+    why = ""
+    scope {
+        spawn {
+            sleep_ms(200)
+            db.query("SELECT pg_terminate_backend($1)", [st.pid]) or err { print("{err}") }
+        }
+        s.query("SELECT pg_sleep(20)", []) or err { why = "{err}" }
+    }
+    #assert(contains(why, "57P01"))
+    assert_eq(pg_last_error().code, PG_CONNECTION_LOST)
+    @s.close()
+    // One killed while idle is noticed before anyone gets it.
+    victim = db.value("SELECT pg_backend_pid()", []) or 0
+    admin = Pg.connect(env_get_or("SUPER_TEST_PG_URL", "")) or err { panic "{err}" }
+    admin.query("SELECT pg_terminate_backend($1)", [victim]) or err { panic "{err}" }
+    sleep_ms(100)
+    for 0..5 { assert_eq(db.value("SELECT 7", []) or 0, 7) }
+    @admin.close()
+    done(@db, "kill")
+}
+
+test "live: COPY moves 100000 rows both ways" {
+    db = live("copy", 1) or none
+    ensure db != none else { return }
+    db.exec("CREATE TABLE t (id int8, name text, raw bytea)") or err { panic "{err}" }
+    n = db.copy_rows("t", ["id", "name", "raw"], [[1, "tab\there \\N", none], [2, none, host.sys_bytes_concat([0, 10], "")]]) or err { panic "{err}" }
+    assert_eq(n, 2)
+    rows = db.query("SELECT * FROM t ORDER BY id", []) or err { panic "{err}" }
+    assert_eq(rows[0].name, "tab\there \\N")
+    #assert(rows[1].name == none)
+    assert_eq(host.sys_io_bytes_to_array(rows[1].raw), [0, 10])
+    many = (0..100000).map([it, "row {it}", none])
+    assert_eq(db.copy_rows("t", ["id", "name", "raw"], many) or err { panic "{err}" }, 100000)
+    assert_eq(db.value("SELECT sum(id)::int8 FROM t", []) or 0, 4999950003)
+    out = db.copy_out("COPY (SELECT id FROM t) TO STDOUT") or err { panic "{err}" }
+    data = host.sys_bytes_to_str(out)
+    db.exec("TRUNCATE t") or err { panic "{err}" }
+    assert_eq(db.copy_in("COPY t (id) FROM STDIN", data) or err { panic "{err}" }, 100002)
+    why = ""
+    db.copy_in("COPY t (id) FROM STDIN", "not a number\n") or err { why = "{err}" }
+    #assert(contains(why, "22P02"))
+    assert_eq(db.value("SELECT count(*) FROM t", []) or 0, 100002)
+    done(@db, "copy")
+}
+
+test "live: NOTIFY reaches another session" {
+    db = live("notify", 2) or none
+    ensure db != none else { return }
+    #assert_err(db.listen("Jobs"))
+    s = db.session() or err { panic "{err}" }
+    s.listen("Jobs") or err { panic "{err}" }
+    quiet = s.wait(20) or err { panic "{err}" }
+    assert_eq(len(quiet), 0)
+    got = 0
+    since = monotonic_ms()
+    db.notify("Jobs", "it's 42") or err { panic "{err}" }
+    for s.wait(5000) or err { panic "{err}" } {
+        assert_eq(it.channel, "Jobs")
+        assert_eq(it.payload, "it's 42")
+        got += 1
+    }
+    assert_eq(got, 1)
+    #assert(monotonic_ms() - since < 2000)
+    @s.close()
+    done(@db, "notify")
+}
+
+test "live: many tasks share one pool" {
+    db = live("tasks", 4) or none
+    ensure db != none else { return }
+    db.exec("CREATE TABLE t (n int)") or err { panic "{err}" }
+    scope {
+        for 0..16 {
+            spawn {
+                for 0..25 { db.run("INSERT INTO t VALUES ($1)", [it]) or err { print("{err}") } }
+            }
+        }
+    }
+    assert_eq(db.value("SELECT count(*) FROM t", []) or 0, 400)
+    done(@db, "tasks")
+}
+
+PgItem = {
+    id: i64 = 0
+    sku: str = ""
+    note: str? = none
+    missing: i64 = 7
+}
+
+test "live: rows as structs" {
+    db = live("typed", 1) or none
+    ensure db != none else { return }
+    items = db.query(PgItem, "SELECT 1 AS id, 'a' AS sku, NULL AS note UNION ALL SELECT 2, 'b', 'n' ORDER BY id", []) or err { panic "{err}" }
+    assert_eq(items, [PgItem{id: 1, sku: "a"}, PgItem{id: 2, sku: "b", note: "n"}])
+    b = db.query_one(PgItem, "SELECT 2 AS id, 'b' AS sku", []) or err { panic "{err}" }
+    assert_eq(b, PgItem{id: 2, sku: "b"})
+    why = ""
+    db.query(PgItem, "SELECT 'x' AS id", []) or err { why = err }
+    assert_eq(why, "row 0.id: expected i64, found str")
+}

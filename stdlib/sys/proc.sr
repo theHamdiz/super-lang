@@ -1,0 +1,688 @@
+//! std.sys.proc — child processes and process control
+//!
+//! Import with:
+//!   use std.sys.proc
+//!
+//! Then:
+//!   r = proc_run("git", ["rev-parse", "HEAD"]) or err { return }
+//!   if proc_ok(r) { print(r.stdout) }
+//!
+//! `proc_run` starts the program directly, without a shell, waits for it and captures both
+//! output streams. `proc_run_with` also feeds standard input and sets the working directory
+//! and extra environment variables. `proc_watch` stops a program that takes too long, and tells how
+//! long it ran and how much memory it used. `proc_which` looks for a program on a search path.
+//!
+//! A `ProcCommand` starts a program that runs beside this one, to write to it and read from it:
+//!
+//!   sorter = ProcCommand{program: "sort", stdin: ProcStream.Pipe, stdout: ProcStream.Pipe}.start() or err { panic err }
+//!   _ = sorter.write("b\na\n") or false
+//!   _ = sorter.close_input() or false
+//!   print(sorter.read_all() or "")     // a, b
+//!
+//! `wait_within` waits for a limited time, and `kill` stops the program. All of these let other
+//! tasks run meanwhile.
+//!
+//! `proc_fake_run` is a deterministic in-process stand-in
+//! (echo / true / false) for dry-run tooling.
+
+/// `ProcResult` is a child process exit code plus captured stdout and stderr.
++ProcResult = {
+    /// Code on `ProcResult` (`i64`). Defaults to `0`.
+    code: i64 = 0
+    /// Stdout on `ProcResult` (`str`). Defaults to `""`.
+    stdout: str = ""
+    /// Stderr on `ProcResult` (`str`). Defaults to `""`.
+    stderr: str = ""
+}
+
+/// Process result with exit code `code` and the captured streams.
++proc_result(code: i64, stdout: str, stderr: str) : ProcResult => ProcResult.{code, stdout, stderr}
+
+/// Length of `s`.
++proc_len(s: str) : i64 => host.sys_str_len(s)
+
+/// True when the exit code is 0.
++proc_ok(r: ProcResult) : bool => r.code == 0
+
+// --- command line construction -----------------------------------------------------
+
+/// True when `arg` must be quoted to round-trip through a shell.
++proc_needs_quote(arg: str) : bool {
+    n = proc_len(arg)
+    ensure n > 0 else { return true }
+    plain = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-./:=@%+,"
+    bad = false
+    for 0..n {
+        c = arg[it]
+        known = false
+        for 0..proc_len(plain) {
+            if plain[it] == c { known = true }
+        }
+        if !known { bad = true }
+    }
+    bad
+}
+
+/// POSIX shell quoting: wrap in single quotes, rewriting embedded quotes.
++shell_quote(arg: str) : str {
+    ensure proc_needs_quote(arg) else { return arg }
+    proc_quoted(arg)
+}
+
+proc_quoted(arg: str) : str {
+    out = "'"
+    for 0..proc_len(arg) {
+        c = arg[it]
+        if c == "'" { out = "{out}'\\''" } else { out = "{out}{c}" }
+    }
+    "{out}'"
+}
+
+/// Words that are syntax and not a command when they stand first without quotes.
+PROC_RESERVED = ["case", "do", "done", "elif", "else", "esac", "fi", "for", "if", "in", "then", "until", "while"]
+
+/// Shell command line that runs `cmd` with `args`. A command such as `A=1` or `if` is quoted:
+/// first in a line it would be an assignment or the start of a statement.
++command_line(cmd: str, args: _) : str {
+    out = shell_quote(cmd)
+    if out == cmd && host.sys_str_find(cmd, "=") >= 0 { out = proc_quoted(cmd) }
+    for PROC_RESERVED {
+        if it == cmd { out = proc_quoted(cmd) }
+    }
+    for args { out = "{out} {shell_quote(it)}" }
+    out
+}
+
+// --- execution --------------------------------------------------------------------------
+
+/// Run `cmd` and capture its exit code, stdout, and stderr, or fail when it cannot start.
+/// A child stopped by signal `n` reports code `128 + n`.
++proc_run(cmd: str, args: _) : ProcResult! => proc_run_with(cmd, args, "", "", {})
+
+/// Like `proc_run`, with `input` on standard input, `cwd` as the working directory (`""` keeps
+/// the current one) and the entries of `env` added to the environment.
++proc_run_with(cmd: str, args: _, input: _, cwd: str, env: _) : ProcResult! {
+    ensure cmd != "" else {
+        fail "proc: empty command"
+    }
+    r = host.sys_spawn_process(cmd, args, input, cwd, env) or err {
+        fail "proc: cannot run {err}"
+    }
+    ProcResult.{code: r.status, stdout: r.stdout, stderr: r.stderr}
+}
+
+/// Like `proc_run` but a non-zero exit code is also a failure.
++proc_check(cmd: str, args: _) : ProcResult! {
+    r = proc_run(cmd, args) or err {
+        fail "proc: cannot spawn {cmd}"
+    }
+    ensure proc_ok(r) else {
+        fail "proc: {cmd} exited with code {r.code}"
+    }
+    r
+}
+
+/// What `proc_watch` saw of a program.
++ProcUsage = {
+    /// Exit code and output. A program that was stopped has the code 137, and 1 on Windows. Its
+    /// output is what came until then.
+    result: ProcResult
+    /// Time from the start of the program until it had ended, in nanoseconds.
+    wall_ns: i64 = 0
+    /// The most memory the program had in use at one time (`VmHWM`), in KiB. 0 when it was too
+    /// short to look at, and on systems without `/proc`.
+    peak_kib: i64 = 0
+    /// Was its time over before it had ended and closed its output? Programs that it started
+    /// may hold that open.
+    timed_out: bool = false
+}
+
+/// How long `proc_watch` looks at a new program without a pause, in nanoseconds.
+PROC_EAGER_NS = 100000000
+/// How long `proc_watch` waits for the end of the output of a program that it has stopped, in
+/// milliseconds.
+PROC_GRACE_MS = 200
+/// The pause between two looks after that.
+PROC_PAUSE_NS = 100000
+
+/// Like `proc_run_with`, with nothing on standard input, and watched: after `timeout_ms`
+/// milliseconds (0 for no limit) the program is stopped, on Unix together with the programs that it
+/// started. Fails when it cannot start.
+///
+/// The memory is that of the program itself, not of programs that it starts. It is known on Linux
+/// only.
++proc_watch(cmd: str, args: _, cwd: str, env: _, timeout_ms: i64) : ProcUsage! {
+    pipe = ProcStream.Pipe
+    command = ProcCommand{program: cmd, args, dir: cwd, env, stdin: ProcStream.Null, stdout: pipe, stderr: pipe, group: true}
+    child = command.start() or err { fail err }
+    status_file = "{child.pid()}/status"
+    texts: [str?] = [none, none]
+    ended: ProcStatus? = none
+    peak = 0
+    stopped = false
+    began = host.sys_mono_ns()
+    looks = 0
+    while ended == none || texts[0] == none || texts[1] == none {
+        for 0..2 {
+            if texts[it] == none { texts[it] = child.all_within(it, 0) or err { fail err } }
+        }
+        if ended == none {
+            seen = proc_peak_kib(proc_file(status_file))
+            if seen > peak { peak = seen }
+            ended = child.wait_within(0) or err { fail err }
+        }
+        ran = host.sys_mono_ns() - began
+        if timeout_ms > 0 && ran > timeout_ms * 1000000 {
+            stopped = true
+            _ = child.kill() or err { fail err }
+            // One that has left the group is not stopped and can hold the output for as long as it
+            // likes: what is there counts.
+            if ended != none && ran > (timeout_ms + PROC_GRACE_MS) * 1000000 {
+                for 0..2 {
+                    if texts[it] == none { texts[it] = child.what_came(it) or err { fail err } }
+                }
+            }
+        }
+        looks += 1
+        if ran > PROC_EAGER_NS { host.sys_sleep_ns(PROC_PAUSE_NS) } else if looks % 64 == 0 { host.sys_sleep_ns(0) }
+    }
+    ensure ended != none else { fail "proc: {cmd} did not end" }
+    result = proc_result(ended.shell_code(), texts[0] or "", texts[1] or "")
+    ProcUsage{result, wall_ns: ended.wall_ns, peak_kib: peak, timed_out: stopped}
+}
+
+// --- programs that run beside this one ------------------------------------------------
+
+/// Where a stream of a program leads.
++ProcStream = {
+    /// Nowhere: reads end at once, and what is written is lost.
+    Null
+    /// To the same place as the stream of this program.
+    Inherit
+    /// To this program, which reads or writes it.
+    Pipe
+    /// For `stderr` only: to where `stdout` leads, in the order of writing.
+    Stdout
+
+    /// What the host calls it.
+    -mode(self) : i64 {
+        when self {
+            ProcStream.Null => 0
+            ProcStream.Inherit => 1
+            ProcStream.Pipe => 2
+            ProcStream.Stdout => 3
+        }
+    }
+}
+
+/// A program to start. The streams lead to those of this program unless the command says
+/// otherwise.
++ProcCommand = {
+    /// Name of the program, looked up on `PATH`, or its path.
+    program: str
+    /// Its arguments, each as it is: no shell reads them.
+    args: [str] = []
+    /// The directory it starts in. Defaults to the one of this program.
+    dir: str = ""
+    /// Environment variables, next to those of this program.
+    env: {str: str} = {}
+    /// Gives the program the variables in `env` and no others.
+    only_env: bool = false
+    /// Where its input comes from.
+    stdin: ProcStream = ProcStream.Inherit
+    /// Where its output goes.
+    stdout: ProcStream = ProcStream.Inherit
+    /// Where its error messages go.
+    stderr: ProcStream = ProcStream.Inherit
+    /// `kill`, `terminate` and `signal` reach the programs that it starts too (on Unix; on Linux
+    /// and macOS also those that go on after it has ended). It gets no Ctrl-C from the terminal then.
+    group: bool = false
+
+    /// Start the program and go on. Fails when there is no such program.
+    start(self) : ProcChild! {
+        ensure self.stdin != ProcStream.Stdout && self.stdout != ProcStream.Stdout else {
+            fail "proc: only stderr can lead to stdout"
+        }
+        streams = [self.stdin.mode(), self.stdout.mode(), self.stderr.mode()]
+        id = host.sys_child_start(self.program, self.args, self.dir, self.env, self.only_env, streams[0], streams[1], streams[2], self.group) or err {
+            fail "proc: {err}"
+        }
+        ProcChild{id}
+    }
+
+    /// Run the program to its end and give its exit code and output. What `stdin` and `stdout` say
+    /// does not count; `stderr` is separate unless it leads to `stdout`.
+    output(self) : ProcResult! {
+        merged = self.stderr == ProcStream.Stdout
+        command = self
+        command.stdin = ProcStream.Null
+        command.stdout = ProcStream.Pipe
+        if !merged { command.stderr = ProcStream.Pipe }
+        child = command.start() or err { fail err }
+        // Both at once: a program that waits for room in one pipe does not go on with the other.
+        errors = spawn proc_rest(child, 1, merged)
+        text = child.read_all() or err { fail err }
+        messages = await errors
+        status = child.wait() or err { fail err }
+        proc_result(status.shell_code(), text, messages)
+    }
+}
+
+/// Everything that comes from the output `which`, or "" when it is no pipe.
+proc_rest(child: ProcChild, which: i64, closed: bool) : str {
+    ensure !closed else { return "" }
+    child.rest_of(which) or ""
+}
+
+/// How a program ended.
++ProcStatus = {
+    /// Its exit code, or -1 when a signal ended it.
+    code: i64 = 0
+    /// The signal that ended it, or 0.
+    signal: i64 = 0
+    /// Processor time in the program itself and in the system for it, in nanoseconds, with that of
+    /// the programs it waited for. 0 on Windows.
+    user_ns: i64 = 0
+    system_ns: i64 = 0
+    /// From the start to the end.
+    wall_ns: i64 = 0
+
+    /// Did it end by itself with the code 0?
+    ok(self) : bool => self.code == 0
+
+    /// The number that a shell gives: the exit code, or 128 and the signal.
+    shell_code(self) : i64 => self.signal > 0 ? 128 + self.signal : self.code
+}
+
+/// A program that was started. When nobody holds the value any more, its pipes are closed and it
+/// goes on by itself. It takes a thread of this program until it ends.
++ProcChild: Drop = {
+    -id: i64
+
+    drop(@self) { _ = host.sys_child_close(self.id) }
+
+    /// Its process number.
+    pid(self) : i64 => host.sys_child_pid(self.id)
+
+    /// Write a text or bytes to its input. Waits while the program does not read.
+    write(self, data: _) : bool! {
+        host.sys_child_write(self.id, data) or err { fail "proc: {err}" }
+    }
+
+    /// Tell the program that no more input comes.
+    close_input(self) : bool! {
+        host.sys_child_end_input(self.id) or err { fail "proc: {err}" }
+    }
+
+    /// The next bytes of its output, at least one and at most `max`. Empty at the end.
+    read(self, max: i64) : _! {
+        host.sys_child_read(self.id, 0, max > 1 ? max : 1, -1) or err { fail "proc: {err}" }
+    }
+
+    /// `read` that waits for at most `ms` milliseconds, and gives none when nothing came.
+    read_within(self, max: i64, ms: i64) : _! {
+        host.sys_child_read(self.id, 0, max > 1 ? max : 1, proc_limit(ms)) or err { fail "proc: {err}" }
+    }
+
+    /// The next line of its output without the end of the line, or none after the last one.
+    read_line(self) : str?! => self.line_of(0) or err { fail err }
+
+    /// The next line of its error messages, or none after the last one.
+    read_error_line(self) : str?! => self.line_of(1) or err { fail err }
+
+    /// Everything that is left of its output.
+    read_all(self) : str! => self.rest_of(0) or err { fail err }
+
+    /// Everything that is left of its error messages.
+    read_errors(self) : str! => self.rest_of(1) or err { fail err }
+
+    -line_of(self, which: i64) : str?! {
+        line = host.sys_child_read(self.id, which, 0, -1) or err { fail "proc: {err}" }
+        end = len(line)
+        if end == 0 { return none }
+        text = host.sys_bytes_to_str(line)
+        size = host.sys_byte_len(text)
+        if host.sys_byte_at(text, size - 1) != 10 { return text }
+        size -= size > 1 && host.sys_byte_at(text, size - 2) == 13 ? 2 : 1
+        host.sys_byte_slice(text, 0, size)
+    }
+
+    -rest_of(self, which: i64) : str! {
+        rest = self.all_within(which, -1) or err { fail err }
+        rest or ""
+    }
+
+    /// What there is of an output now, whether or not more can come.
+    -what_came(self, which: i64) : str! {
+        part = host.sys_child_read(self.id, which, 1 << 40, 0) or err { fail "proc: {err}" }
+        part == none ? "" : host.sys_bytes_to_str(part)
+    }
+
+    /// Everything that is left of an output, or none if it has not ended within `limit`.
+    -all_within(self, which: i64, limit: i64) : str?! {
+        rest = host.sys_child_read(self.id, which, -1, limit) or err { fail "proc: {err}" }
+        rest == none ? none : host.sys_bytes_to_str(rest)
+    }
+
+    /// Wait until it has ended. Its input is closed first: many programs end only then.
+    wait(self) : ProcStatus! {
+        _ = self.close_input() or err { fail err }
+        end = self.wait_for(-1) or err { fail err }
+        end or { fail "proc: the program did not end" }
+    }
+
+    /// Wait for at most `ms` milliseconds. None when it is still running.
+    wait_within(self, ms: i64) : ProcStatus?! => self.wait_for(proc_limit(ms)) or err { fail err }
+
+    -wait_for(self, limit: i64) : ProcStatus?! {
+        end = host.sys_child_wait(self.id, limit) or err { fail "proc: {err}" }
+        if end == none { return none }
+        ProcStatus{code: end.code, signal: end.signal, user_ns: end.user_ns, system_ns: end.system_ns, wall_ns: end.wall_ns}
+    }
+
+    /// Stop it at once. False when it had ended before.
+    kill(self) : bool! => self.signal(9) or err { fail err }
+
+    /// Ask it to end. On Windows this is `kill`.
+    terminate(self) : bool! => self.signal(15) or err { fail err }
+
+    /// Send it a signal by number. False when it had ended before.
+    signal(self, number: i64) : bool! {
+        host.sys_child_signal(self.id, number) or err { fail "proc: {err}" }
+    }
+}
+
+/// Below 0 the host waits without a limit, which is not what a time that is over means.
+proc_limit(ms: i64) : i64 => ms > 0 ? ms : 0
+
+/// Text of a file below `/proc`, or "" when it is gone.
+proc_file(name: str) : str {
+    text = host.sys_read_str("/proc/{name}") or ""
+    text
+}
+
+/// The highest memory use in the text of a `/proc/…/status`, in KiB, or 0.
+proc_peak_kib(status: str) : i64 {
+    label = "VmHWM:"
+    at = host.sys_byte_find(status, label, 0)
+    ensure at >= 0 else { return 0 }
+    kib = 0
+    i = at + host.sys_byte_len(label)
+    while i < host.sys_byte_len(status) {
+        c = host.sys_byte_at(status, i)
+        if c >= 48 && c <= 57 { kib = kib * 10 + c - 48 } else if kib > 0 { break }
+        i += 1
+    }
+    kib
+}
+
+/// The file that `name` runs when it is looked up in the directories of `path`, which are separated
+/// by `:` as in the variable `PATH`. A name with a `/` is not looked up. None when there is no such
+/// program.
++proc_which(name: str, path: str) : str? {
+    ensure name != "" else { return none }
+    if host.sys_str_find(name, "/") >= 0 { return proc_can_run(name) ? name : none }
+    start = 0
+    while start <= host.sys_byte_len(path) {
+        end = host.sys_byte_find(path, ":", start)
+        if end < 0 { end = host.sys_byte_len(path) }
+        dir = host.sys_byte_slice(path, start, end)
+        file = dir == "" ? "./{name}" : "{dir}/{name}"
+        if proc_can_run(file) { return file }
+        start = end + 1
+    }
+    none
+}
+
+/// Is `path` a file that this user may run?
++proc_can_run(path: str) : bool {
+    file = host.sys_is_file(path) or false
+    ensure file else { return false }
+    if host.sys_os_name() == "windows" { return true }
+    asked = proc_run("sh", ["-c", "test -x \"$1\"", "sh", path]) or ProcResult{code: 1}
+    asked.code == 0
+}
+
+/// Stop this process with exit code `code`.
++proc_exit(code: i64) : i64 {
+    host.sys_exit(code)
+    code
+}
+
+/// Process id of this process.
++proc_pid() : i64 {
+    pid = host.sys_pid() or 0
+    pid
+}
+
+/// Sleep for `ms` milliseconds.
++proc_sleep_ms(ms: i64) : i64 {
+    host.sys_sleep_ms(ms)
+    ms
+}
+
+/// Deterministic fake: echo prints its args, true/false set the exit code,
+/// anything else is "command not found" (127).
++proc_fake_run(cmd: str, args: _) : ProcResult {
+    if cmd == "true" { return proc_result(0, "", "") }
+    if cmd == "false" { return proc_result(1, "", "") }
+    if cmd == "echo" {
+        out = ""
+        for args {
+            if index > 0 { out = "{out} " }
+            out = "{out}{it}"
+        }
+        proc_result(0, "{out}\n", "")
+    } else {
+        proc_result(127, "", "{cmd}: command not found")
+    }
+}
+
+// --- tests --------------------------------------------------------------------------------
+
+/// Test that shell_quote leaves safe words alone.
+test "shell_quote leaves safe words alone" {
+    assert_eq(shell_quote("ls"), "ls")
+    assert_eq(shell_quote("--flag=value"), "--flag=value")
+    assert_eq(shell_quote("src/main.sr"), "src/main.sr")
+}
+
+/// Test that shell_quote wraps unsafe words.
+test "shell_quote wraps unsafe words" {
+    assert_eq(shell_quote(""), "''")
+    assert_eq(shell_quote("hello world"), "'hello world'")
+    assert_eq(shell_quote("a;b"), "'a;b'")
+    assert_eq(shell_quote("it's"), "'it'\\''s'")
+}
+
+/// Test that command_line joins and quotes.
+test "command_line joins and quotes" {
+    assert_eq(command_line("git", ["commit", "-m", "first commit"]), "git commit -m 'first commit'")
+    assert_eq(command_line("ls", []), "ls")
+    assert_eq(command_line("A=1", ["B=2"]), "'A=1' B=2")
+    assert_eq(command_line("if", ["if"]), "'if' if")
+}
+
+/// Test that fake runner.
+test "fake runner" {
+    #assert(proc_ok(proc_fake_run("true", [])))
+    #assert(!(proc_ok(proc_fake_run("false", []))))
+    assert_eq(proc_fake_run("echo", ["a", "b"]).stdout, "a b\n")
+    nf = proc_fake_run("nope", [])
+    assert_eq(nf.code, 127)
+    assert_eq(nf.stderr, "nope: command not found")
+}
+
+/// Test that real children run, fail, take input and see their environment.
+test "proc_run runs real programs" {
+    missing = proc_run("no-such-program-here", []) or proc_result(-7, "", "")
+    assert_eq(missing.code, -7)
+    assert_eq(proc_run("", []) or proc_result(9, "", "").code, 9)
+    #assert(proc_pid() > 0)
+    if host.sys_os_name() == "windows" {
+        r = proc_run("cmd", ["/C", "exit 3"]) or proc_result(-1, "", "")
+        assert_eq(r.code, 3)
+        return
+    }
+    r = proc_run("sh", ["-c", "echo out; echo err >&2; exit 3"]) or proc_result(-1, "", "")
+    assert_eq(r.code, 3)
+    assert_eq(r.stdout, "out\n")
+    assert_eq(r.stderr, "err\n")
+    c = proc_run_with("cat", [], "fed in", "", {}) or proc_result(-1, "", "")
+    assert_eq(c.stdout, "fed in")
+    e = proc_run_with("sh", ["-c", "echo $SUPER_T; pwd"], "", "/", {SUPER_T: "yes"}) or proc_result(-1, "", "")
+    assert_eq(e.stdout, "yes\n/\n")
+    k = proc_run("sh", ["-c", "kill -9 $$"]) or proc_result(-1, "", "")
+    assert_eq(k.code, 137)
+    bad = proc_check("false", []) or proc_result(-3, "", "")
+    assert_eq(bad.code, -3)
+}
+
+/// Test the reading of a status file.
+test "peak memory is read from a status text" {
+    assert_eq(proc_peak_kib("Name:\tx\nVmPeak:\t  900 kB\nVmHWM:\t  1234 kB\nVmRSS:\t 12 kB\n"), 1234)
+    assert_eq(proc_peak_kib("Name:\tx\nState:\tZ (zombie)\n"), 0)
+}
+
+/// Test that a watched program tells its result, time and memory, and is stopped in time.
+test "proc_watch measures and stops programs" {
+    if !host.sys_is_dir("/proc/self/task") { return }
+    quick = proc_watch("sh", ["-c", "echo $SUPER_W; pwd; sleep 0.05; exit 4"], "/", {SUPER_W: "w"}, 20000) or ProcUsage{result: ProcResult{code: -1}}
+    assert_eq(quick.result, ProcResult{code: 4, stdout: "w\n/\n"})
+    #assert(quick.wall_ns >= 50000000 && !quick.timed_out)
+    #assert(quick.peak_kib > 100)
+    // The sleeping child of the shell holds the output open: it has to go too.
+    slow = proc_watch("sh", ["-c", "sleep 30; echo late"], "", {}, 100) or ProcUsage{result: ProcResult{code: -1}}
+    #assert(slow.timed_out && slow.wall_ns < 10000000000)
+    assert_eq(slow.result.code, 137)
+    assert_eq(slow.result.stdout, "")
+    // What it said before that is kept, also when a program of its own still runs.
+    said = proc_watch("sh", ["-c", "echo early; sleep 30 & sleep 30"], "", {}, 200) or ProcUsage{result: ProcResult{code: -1}}
+    #assert(said.timed_out)
+    assert_eq(said.result.stdout, "early\n")
+    #assert_err(proc_watch("no-such-program-here", [], "", {}, 100))
+}
+
+/// Test the lookup of programs.
+test "proc_which looks through the path" {
+    if host.sys_os_name() == "windows" { return }
+    sh = proc_which("sh", "/nowhere:/usr/bin:/bin") or ""
+    #assert(sh == "/usr/bin/sh" || sh == "/bin/sh")
+    assert_eq(proc_which("sh", "/nowhere"), none)
+    assert_eq(proc_which("", "/bin"), none)
+    assert_eq(proc_which(sh, ""), sh)
+    // A directory and a file without permission are no programs.
+    #assert(!proc_can_run("/") && !proc_can_run("/etc/passwd"))
+}
+
+/// The value of a call that must not fail here.
+t_got[T](v: T!) : T => v or err { panic "{err}" }
+
+/// A shell command with its streams on pipes.
+t_shell(line: str) : ProcCommand => ProcCommand{program: "sh", args: ["-c", line], stdin: ProcStream.Pipe, stdout: ProcStream.Pipe, stderr: ProcStream.Pipe}
+
+/// Test a conversation with a program that is still running.
+test "a program can be written to and read from while it runs" {
+    if host.sys_os_name() == "windows" { return }
+    child = t_got(t_shell("while read x; do echo \"<$x>\"; done; echo end >&2; exit 5").start())
+    #assert(child.pid() > 0)
+    #assert(t_got(child.write("one\n")))
+    assert_eq(t_got(child.read_line()), "<one>")
+    #assert(t_got(child.write("two\nthree\r\n\n")))
+    assert_eq(t_got(child.read_line()), "<two>")
+    assert_eq(t_got(child.read_line()), "<three\r>")
+    assert_eq(t_got(child.wait_within(0)), none)
+    assert_eq(t_got(child.read_line()), "<>")
+    #assert(t_got(child.close_input()))
+    #assert(!t_got(child.close_input()))
+    #assert_err(child.write("late"))
+    assert_eq(t_got(child.read_errors()), "end\n")
+    status = t_got(child.wait())
+    assert_eq(status.code, 5)
+    assert_eq(status.signal, 0)
+    #assert(!status.ok() && status.wall_ns > 0)
+    assert_eq(t_got(child.read_line()), none)
+    assert_eq(len(t_got(child.read(10))), 0)
+    #assert(!t_got(child.kill()))
+}
+
+/// Test limits of time and signals.
+test "a program can be waited for with a limit and be stopped" {
+    if host.sys_os_name() == "windows" { return }
+    child = t_got(t_shell("echo ready; exec sleep 30").start())
+    assert_eq(t_got(child.read_line()), "ready")
+    began = host.sys_mono_ns()
+    assert_eq(t_got(child.wait_within(20)), none)
+    assert_eq(t_got(child.read_within(10, 20)) == none, true)
+    #assert(host.sys_mono_ns() - began >= 40000000)
+    #assert(t_got(child.kill()))
+    status = t_got(child.wait())
+    assert_eq([status.code, status.signal, status.shell_code()], [-1, 9, 137])
+    polite = t_got(t_shell("trap 'echo bye; exit 3' TERM; echo ready; while :; do sleep 0.01; done").start())
+    assert_eq(t_got(polite.read_line()), "ready")
+    #assert(t_got(polite.terminate()))
+    assert_eq(t_got(polite.read_all()), "bye\n")
+    assert_eq(t_got(polite.wait()).code, 3)
+    #assert_err(ProcCommand{program: "no-such-program-here"}.start())
+    #assert_err(ProcCommand{program: "sh", stdin: ProcStream.Stdout}.start())
+    // A missing directory is not a missing program.
+    ProcCommand{program: "sh", dir: "/no/such/dir"}.start() or err { #assert(host.sys_str_find("{err}", "/no/such/dir", 0) >= 0) }
+}
+
+/// Test that a signal to a group reaches what the program started.
+test "a group ends together" {
+    if host.sys_os_name() == "windows" { return }
+    command = t_shell("sleep 30 & echo started; wait")
+    command.group = true
+    child = t_got(command.start())
+    assert_eq(t_got(child.read_line()), "started")
+    began = host.sys_mono_ns()
+    #assert(t_got(child.kill()))
+    // The sleeping program holds the output open for as long as it lives.
+    assert_eq(t_got(child.read_all()), "")
+    #assert(host.sys_mono_ns() - began < 10000000000)
+    // Also when the program itself has ended before.
+    ensure ["linux", "macos"].contains(host.sys_os_name()) else { return }
+    left = t_shell("sleep 30 & echo gone")
+    left.group = true
+    rest = t_got(left.start())
+    assert_eq(t_got(rest.read_line()), "gone")
+    #assert(t_got(rest.wait()).ok())
+    #assert(t_got(rest.kill()))
+    assert_eq(t_got(rest.read_all()), "")
+    #assert(host.sys_mono_ns() - began < 20000000000)
+}
+
+/// Test streams, directory and variables.
+test "a command says where it runs and where its streams lead" {
+    if host.sys_os_name() == "windows" { return }
+    both = ProcCommand{program: "sh", args: ["-c", "echo a; echo b >&2; echo c"], stderr: ProcStream.Stdout}
+    assert_eq(t_got(both.output()), ProcResult{code: 0, stdout: "a\nb\nc\n"})
+    apart = ProcCommand{program: "sh", args: ["-c", "echo a; echo b >&2; exit 2"]}
+    assert_eq(t_got(apart.output()), ProcResult{code: 2, stdout: "a\n", stderr: "b\n"})
+    bare = ProcCommand{program: "/bin/sh", args: ["-c", "echo $HOME-$ONE; pwd; read x; echo $?"], dir: "/", env: {ONE: "1"}, only_env: true}
+    assert_eq(t_got(bare.output()).stdout, "-1\n/\n1\n")
+    quiet = t_got(ProcCommand{program: "sh", args: ["-c", "echo a; echo b >&2"], stdout: ProcStream.Null, stderr: ProcStream.Pipe}.start())
+    #assert_err(quiet.read_all())
+    assert_eq(t_got(quiet.read_error_line()), "b")
+    #assert(t_got(quiet.wait()).ok())
+}
+
+/// Test that no amount of output on either stream blocks both programs.
+test "much output on both streams" {
+    if host.sys_os_name() == "windows" { return }
+    line = "i=0; while [ $i -lt 3 ]; do head -c 1000000 /dev/zero; head -c 1000000 /dev/zero >&2; i=$((i+1)); done"
+    all = t_got(ProcCommand{program: "sh", args: ["-c", line]}.output())
+    assert_eq([all.stdout.len(), all.stderr.len()], [3000000, 3000000])
+    children = (0..20).map(t_got(t_shell("sleep 0.0{it % 5}; head -c 100000 /dev/zero | tr '\\\\0' x").start()))
+    total = 0
+    for children { total += t_got(it.read_all()).len() }
+    assert_eq(total, 2000000)
+    ends = t_got(t_shell("printf 'a\\r\\n\\r\\n\\nlast'").start())
+    assert_eq((0..5).map(t_got(ends.read_line())), ["a", "", "", "last", none])
+    // A line longer than what waits unread by default.
+    long = t_got(t_shell("head -c 3000000 /dev/zero | tr '\\\\0' y; echo; echo z").start())
+    first = t_got(long.read_line()) or ""
+    assert_eq(first.len(), 3000000)
+    assert_eq(t_got(long.read_line()), "z")
+}

@@ -1,0 +1,287 @@
+//! Laws for `std.net.grpc`: every layer reads back what it wrote, refuses input that was cut off,
+//! and stays inside the limits of its wire format.
+
+/// `s` as bytes, every one below 256.
+law_bytes(s: str) : _ => host.sys_str_to_bytes(s)
+
+#law("a frame header reads back, and the reserved bit is ignored")
+h2_header_round(a: i64, b: i64) {
+    length = a & 0xFFFFFF
+    kind = (a >>> 24) & 255
+    flags = (a >>> 32) & 255
+    stream = b & 0x7FFFFFFF
+    raw = h2_header_pack(length, kind, flags, stream) or []
+    #assert(host.sys_arr_len(raw) == 9)
+    h = h2_header_unpack(raw, 0) or H2Header.{}
+    #assert(h.length == length && h.ftype == kind && h.flags == flags && h.stream_id == stream)
+    marked = raw[0..5] + [raw[5] | 128] + raw[6..9]
+    #assert((h2_header_unpack(marked, 0) or H2Header.{stream_id: -1}).stream_id == stream)
+}
+
+#law("a header field that does not fit its bits is refused")
+h2_header_limits(n: i64) {
+    #assert(((h2_header_pack(n, 0, 0, 0) or []) != []) == (n >= 0 && n < 1 << 24))
+    #assert(((h2_header_pack(0, n, 0, 0) or []) != []) == (n >= 0 && n < 256))
+    #assert(((h2_header_pack(0, 0, n, 0) or []) != []) == (n >= 0 && n < 256))
+    #assert(((h2_header_pack(0, 0, 0, n) or []) != []) == (n >= 0 && n < 1 << 31))
+}
+
+#law("frames in a row come apart as they were, and a partial one waits")
+h2_frames_round(a: str, b: str, stream: i64) {
+    s = 1 + (stream & 1023)
+    x = h2_data(s, law_bytes(a), false) or []
+    y = h2_headers(s, law_bytes(b), true, true) or []
+    wire = x + y
+    fs = h2_frames(wire, H2_DEFAULT_MAX_FRAME) or []
+    #assert(host.sys_arr_len(fs) == 2 && fs[0].payload == law_bytes(a) && fs[1].payload == law_bytes(b))
+    #assert(fs[0].ftype == H2_DATA && fs[1].ftype == H2_HEADERS && fs[1].flags == 5 && fs[1].stream_id == s)
+    #assert(h2_complete_len(wire) == host.sys_arr_len(wire))
+    for 0..host.sys_arr_len(y) {
+        cut = x + y[0..it]
+        #assert(h2_complete_len(cut) == host.sys_arr_len(x))
+        #assert(it == 0 || (h2_frames(cut, H2_DEFAULT_MAX_FRAME) or []) == [])
+    }
+}
+
+#law("data and header blocks split into frames of the limit and come together again")
+h2_split_round(s: str, limit: i64, fin: bool) {
+    m = 1 + (limit & 7)
+    raw = law_bytes(s)
+    fs = h2_frames(h2_data_frames(3, raw, fin, m) or [], m) or []
+    got = []
+    for fs {
+        #assert(it.length <= m && it.stream_id == 3 && it.flagged(H2_FLAG_END_STREAM) == (fin && index == host.sys_arr_len(fs) - 1))
+        got = got + it.payload
+    }
+    #assert(got == raw && host.sys_arr_len(fs) > 0)
+    hs = h2_frames(h2_header_frames(3, raw, fin, m) or [], m) or []
+    back = []
+    for hs {
+        last = index == host.sys_arr_len(hs) - 1
+        #assert(it.ftype == if index == 0 { H2_HEADERS } else { H2_CONTINUATION })
+        #assert(it.flagged(H2_FLAG_END_HEADERS) == last)
+        #assert(((it.flags & H2_FLAG_END_STREAM) != 0) == (fin && index == 0))
+        back = back + it.payload
+    }
+    #assert(back == raw && host.sys_arr_len(hs) > 0)
+}
+
+#law("padding and priority are taken off, and padding longer than the frame is refused")
+h2_padding(s: str, pad: i64) {
+    raw = law_bytes(s)
+    n = pad & 15
+    zeros = host.sys_arr_new(n, 0)
+    f = H2Frame.{ftype: H2_DATA, flags: H2_FLAG_PADDED, stream_id: 1, payload: [n] + raw + zeros}
+    #assert((h2_body(f) or [-1]) == raw)
+    g = H2Frame.{ftype: H2_HEADERS, flags: H2_FLAG_PADDED | H2_FLAG_PRIORITY, stream_id: 1, payload: [n, 0, 0, 0, 1, 9] + raw + zeros}
+    #assert((h2_body(g) or [-1]) == raw)
+    long = H2Frame.{ftype: H2_DATA, flags: H2_FLAG_PADDED, stream_id: 1, payload: [host.sys_arr_len(raw) + 1 + n] + raw}
+    #assert(n > 200 || (h2_body(long) or [-1]) == [-1])
+}
+
+#law("settings read back, and values outside their range are refused both ways")
+h2_settings_round(id: i64, value: i64) {
+    k = 1 + (id & 7)
+    v = value & 0xFFFFFFFF
+    allowed = (k != 2 || v <= 1) && (k != 4 || v <= 0x7FFFFFFF) && (k != 5 || v >= 16384 && v <= 0xFFFFFF)
+    raw = h2_settings([k, 3], [v, 7]) or []
+    #assert((raw != []) == allowed)
+    payload = g_be(k, 2) + g_be(v, 4) + [0, 3, 0, 0, 0, 7]
+    #assert((h2_settings_parse(payload) or []) == if allowed { [[k, 3], [v, 7]] } else { [] })
+    if allowed { #assert(raw[9..21] == payload) }
+}
+
+#law("prefix integers read back for every prefix and keep the flag bits")
+hpack_int_round(n: i64, prefix: i64) {
+    v = n & 0x7FFFFFFFFFFFFFFF
+    p = 1 + (prefix & 7)
+    flags = 256 - (1 << p)
+    raw = hpack_int(v, p, flags) or []
+    len = host.sys_arr_len(raw)
+    r = hpack_int_at(raw + [255], 0, p) or HpInt.{}
+    #assert(r.value == v && r.next == len && (raw[0] & flags) == flags)
+    #assert((len == 1) == (v < (1 << p) - 1))
+    #assert((hpack_int_at(raw[0..(len - 1)], 0, p) or HpInt.{next: -1}).next == -1)
+}
+
+#law("a decoded prefix integer is never negative")
+hpack_int_bounds(s: str, n: i64) {
+    raw = [255] + g_be(n | 0x8080808080808080, 8) + law_bytes(s)
+    r = hpack_int_at(raw, 0, 7) or HpInt.{}
+    #assert(r.value >= 0 && r.next <= host.sys_arr_len(raw))
+}
+
+#law("a header list reads back in order")
+hpack_round(a: str, b: str, pick: i64) {
+    ensure g_ctl_free(a + b) else { return }
+    known = [":method", ":path", "content-type", "x-a", "accept", "te"]
+    fixed = ["GET", "/", "", a, "gzip, deflate", b]
+    names = [known[(pick & 0xFF) % 6], known[((pick >>> 8) & 0xFF) % 6], "x-last"]
+    values = [fixed[((pick >>> 16) & 0xFF) % 6], b, a]
+    raw = hpack_encode(names, values) or []
+    d = HpackDecoder.{}
+    h = @d.decode(raw) or HeaderList.{}
+    #assert(h.names == names && h.values == values && d.size == 0)
+    #assert(h.get("x-last", "?") == a && h.has(names[1]) && !h.has("x-none") && h.get("x-none", "?") == "?")
+    #assert((@d.decode(raw[0..(host.sys_arr_len(raw) - 1)]) or HeaderList.{}).names == [])
+}
+
+#law("the dynamic table holds the newest entries that fit")
+hpack_table(a: str, b: str, limit: i64) {
+    max = limit & 255
+    d = HpackDecoder.{max_size: max, limit: max}
+    all = [a, b, a + b, b, a]
+    for all { @d.insert("n", it) }
+    // From the newest back, as many as fit.
+    size = 0
+    count = 0
+    open = true
+    for 0..5 {
+        cost = 33 + host.sys_byte_len(all[4 - it])
+        if size + cost > max { open = false }
+        if open {
+            size += cost
+            count += 1
+        }
+    }
+    #assert(d.size == size && host.sys_arr_len(d.dyn_values) == count)
+    for 0..count { #assert(d.lookup(62 + it).ok && d.lookup(62 + it).value == all[4 - it]) }
+    #assert(!d.lookup(62 + count).ok && !d.lookup(0).ok)
+}
+
+#law("an indexed field added by one block is found by the next")
+hpack_indexing(value: str) {
+    ensure host.sys_byte_len(value) < 4000 else { return }
+    d = HpackDecoder.{}
+    first = [64] + hpack_string("x-k") + hpack_string(value)
+    #assert((@d.decode(first) or HeaderList.{}).values == [value])
+    second = @d.decode([190]) or HeaderList.{}
+    #assert(second.names == ["x-k"] && second.values == [value])
+    // A block may start by emptying the table.
+    #assert((@d.decode([32, 190]) or HeaderList.{names: ["bad"]}).names == ["bad"] && d.size == 0)
+}
+
+#law("varints read back, take one byte for seven bits, and end")
+pb_varint_round(n: i64) {
+    raw = pb_varint(n)
+    len = host.sys_arr_len(raw)
+    r = pb_read_varint(raw + [255], 0) or PbVar.{next: -1}
+    #assert(r.value == n && r.next == len && len <= 10)
+    #assert(len == 10 || n >= 0 && n >>> (7 * len) == 0 && (len == 1 || n >>> (7 * (len - 1)) != 0))
+    #assert((pb_read_varint(raw[0..(len - 1)], 0) or PbVar.{next: -1}).next == -1)
+}
+
+#law("zigzag is its own inverse and keeps small numbers small")
+pb_zigzag_round(n: i64) {
+    z = pb_zigzag(n)
+    #assert(pb_unzigzag(z) == n && pb_zigzag(pb_unzigzag(n)) == n)
+    #assert(n < -1000 || n > 1000 || z == if n >= 0 { 2 * n } else { -2 * n - 1 })
+}
+
+#law("a message of every kind of field reads back in order")
+pb_fields_round(number: i64, v: i64, text: str) {
+    k = 1 + (number & 0x3FFF)
+    m = (pb_varint_field(k, v) or []) + (pb_string_field(k + 1, text) or []) + (pb_fixed32_field(k, v & 0xFFFFFFFF) or []) + (pb_fixed64_field(k, v) or []) + (pb_sint_field(k + 2, v) or [])
+    fs = pb_parse(m) or []
+    #assert(host.sys_arr_len(fs) == 5 && fs[0].number == k && fs[0].ival == v && fs[1].data == law_bytes(text))
+    #assert(fs[2].wire == PB_FIXED32 && fs[2].ival == (v & 0xFFFFFFFF) && fs[3].wire == PB_FIXED64 && fs[3].ival == v)
+    #assert(pb_unzigzag(pb_get_varint(fs, k + 2, 0)) == v && pb_get_string(fs, k + 1, "?") == text && pb_count(fs, k) == 3)
+    #assert(pb_get_varint(fs, k + 1, -7) == -7 && pb_get_string(fs, k, "?") == "?")
+    #assert((pb_parse(m[0..(host.sys_arr_len(m) - 1)]) or []) == [])
+}
+
+#law("the last value of a field wins, and repeated values keep their order")
+pb_last_wins(a: str, b: str, x: i64, y: i64) {
+    fs = pb_parse((pb_string_field(1, a) or []) + (pb_varint_field(2, x) or []) + (pb_string_field(1, b) or []) + (pb_varint_field(2, y) or [])) or []
+    #assert(pb_get_string(fs, 1, "?") == b && pb_get_bytes(fs, 1, []) == law_bytes(b) && pb_get_varint(fs, 2, 0) == y)
+    #assert(pb_get_strings(fs, 1) == [a, b])
+    packed = pb_parse(pb_packed_field(4, [x, y, 0]) or []) or []
+    #assert((pb_unpack_varints(pb_get_bytes(packed, 4, [])) or []) == [x, y, 0])
+}
+
+#law("only field numbers that protobuf allows have a tag")
+pb_tag_limits(n: i64) {
+    ok = n >= 1 && n < 1 << 29 && (n < 19000 || n > 19999)
+    #assert(((pb_tag(n, PB_LEN) or []) != []) == ok)
+}
+
+#law("messages in a row come apart, and a cut or too long one is refused")
+grpc_frames_round(a: str, b: str, packed: bool) {
+    x = law_bytes(a)
+    y = law_bytes(b)
+    first = grpc_frame(x, packed) or []
+    wire = first + (grpc_frame(y, false) or [])
+    ms = grpc_unframe_all(wire, GRPC_MAX_MESSAGE) or []
+    #assert(host.sys_arr_len(ms) == 2 && ms[0].data == x && ms[1].data == y && ms[0].compressed == packed && !ms[1].compressed)
+    #assert(ms[0].next == host.sys_arr_len(x) + 5 && (grpc_unframe_all(wire[0..(host.sys_arr_len(wire) - 1)], GRPC_MAX_MESSAGE) or []) == [])
+    #assert((grpc_unframe(first, 0, host.sys_arr_len(x) - 1) or GrpcMessage.{next: -1}).next == -1)
+    #assert((grpc_unframe([2] + first[1..host.sys_arr_len(first)], 0, GRPC_MAX_MESSAGE) or GrpcMessage.{next: -1}).next == -1)
+}
+
+#law("a timeout never becomes shorter, and by less than one unit longer")
+grpc_timeouts(n: i64) {
+    ms = n & 0xFFFFFFFFFFFF
+    h = grpc_timeout_header(ms) or ""
+    ensure h != "" else {
+        #assert(ms > 99999999 * 3600000)
+        return
+    }
+    len = host.sys_str_len(h)
+    unit = host.sys_str_find("mSMH", h[len - 1])
+    back = grpc_parse_timeout(h) or -1
+    #assert(len <= 9 && back >= ms && back - ms < [1, 1000, 60000, 3600000][unit])
+}
+
+#law("a timeout below a millisecond is one millisecond, not none")
+grpc_small_timeouts(n: i64) {
+    k = n & 0x3FFFFFF
+    u = grpc_parse_timeout("{k}u") or -1
+    #assert(u * 1000 >= k && u * 1000 - k < 1000)
+    ns = grpc_parse_timeout("{k}n") or -1
+    #assert(ns * 1000000 >= k && ns * 1000000 - k < 1000000)
+    for ["m", "1", "", "1x", "-1m", " 1m", "123456789m"] { #assert((grpc_parse_timeout(it) or -1) == -1) }
+}
+
+#law("a status message reads back and is printable on the wire")
+grpc_messages(text: str) {
+    e = grpc_message_encode(text)
+    #assert(g_printable(e) && grpc_message_decode(e) == text)
+}
+
+#law("a request arrives with its path, deadline and message")
+grpc_request_round(msg: str, stream: i64, wait: i64) {
+    s = 2 * (stream & 0xFFFF) + 1
+    t = wait & 0xFFFFFF
+    raw = law_bytes(msg)
+    wire = grpc_unary_request(s, "api.example.com", "/p.S/M", raw, t) or []
+    c = grpc_parse_request(wire) or GrpcCall.{}
+    #assert(c.stream_id == s && c.path == "/p.S/M" && c.authority == "api.example.com" && c.timeout_ms == t && c.message == raw)
+    #assert((grpc_parse_request(wire + wire) or GrpcCall.{}).stream_id == 0)
+    #assert((grpc_unary_request(s + 1, "h", "/p.S/M", raw, t) or []) == [])
+}
+
+#law("a response arrives with its status, and only a whole one is OK")
+grpc_response_round(msg: str, note: str, code: i64) {
+    k = (code & 0xFF) % 17
+    raw = law_bytes(msg)
+    wire = grpc_unary_response(1, raw, k, note) or []
+    r = grpc_parse_response(wire) or GrpcReply.{status: 99}
+    #assert(r.status == k && r.message == raw && r.status_message == note && r.ok() == (k == 0))
+    #assert(r.trailers_only == (k != 0 && raw == []))
+    // Without its last frame the response did not end.
+    fs = h2_frames(wire, H2_DEFAULT_MAX_FRAME) or []
+    last = fs[host.sys_arr_len(fs) - 1]
+    #assert(!(grpc_parse_response(wire[0..(host.sys_arr_len(wire) - 9 - last.length)]) or GrpcReply.{status: 99}).ok())
+}
+
+#law("metadata cannot name a header of the call or carry a line end")
+grpc_metadata(value: str, tail: str) {
+    for [":path", "grpc-status", "content-type", "te", "X-A", "a b", "a\r\nb", ""] {
+        #assert((grpc_request_headers("h", "/s/M", 0, [it], ["v"]) or []) == [])
+    }
+    raw = grpc_request_headers("h", "/s/M", 0, ["x-a"], [value]) or []
+    #assert((raw != []) == g_printable(value))
+    for ["\r", "\n", "\u{e9}", host.sys_chr(0)] {
+        #assert((grpc_request_headers("h", "/s/M", 0, ["x-a"], [value + it + tail]) or []) == [])
+    }
+}

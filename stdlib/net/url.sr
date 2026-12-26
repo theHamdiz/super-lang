@@ -1,0 +1,418 @@
+//! std.net.url — URL / URI parse, build, and query-string helpers (RFC 3986 subset)
+//!
+//! Import with:
+//!   use std.net.url
+//!
+//!   u = Url.parse("https://api.example.com:8443/v1/users?id=7#top") or err { return }
+//!   assert_eq(u.host, "api.example.com")
+//!   assert_eq(u.query_get("id") or "", "7")
+
+use std.core.collections
+use std.core.str
+use std.sec.encoding
+
+/// `Url` is a parsed URL: scheme, host, port, path, query, and fragment.
++Url = {
+    /// URL scheme, without the `://`. Defaults to `""`.
+    scheme: str = ""
+    /// Userinfo before the host. Empty when absent. Defaults to `""`.
+    userinfo: str = ""
+    /// Hostname or address. Defaults to `""`.
+    host: str = ""
+    /// Explicit port, or -1 when the URL omitted it. Defaults to `-1`.
+    port: i64 = -1
+    /// Path, beginning with `/` for absolute URLs. Defaults to `"/"`.
+    path: str = "/"
+    /// Query string without the leading `?`. Defaults to `""`.
+    query: str = ""
+    /// Fragment without the leading `#`. Defaults to `""`.
+    fragment: str = ""
+
+    /// Empty on this `Url`. Returns `Url`.
+    empty() : Url => Url.{scheme: "", userinfo: "", host: "", port: -1, path: "/", query: "", fragment: ""}
+
+    /// Parse an absolute URL (`https://host/path`), a reference with a host (`//host/path`) or a
+    /// relative one (`path?query`), or fail. A colon in the first segment of a path belongs to a
+    /// scheme (RFC 3986 section 4.2), so `mailto:x` and `host:80` are refused, not misread.
+    parse(raw: str) : Url! {
+        ensure raw != "" else { fail "empty url" }
+        for 0..byte_len(raw) {
+            b = byte_at(raw, it)
+            if b <= 32 || b == 127 { fail "space or control character" }
+        }
+        u = Url.{path: ""}
+        s = raw
+        hash = find(s, "#")
+        if hash >= 0 {
+            u.fragment = s[(hash + 1)..char_count(s)]
+            s = s[0..hash]
+        }
+        q = find(s, "?")
+        if q >= 0 {
+            u.query = s[(q + 1)..char_count(s)]
+            s = s[0..q]
+        }
+        colon = find(s, ":")
+        if colon >= 0 && find(s[0..colon], "/") < 0 {
+            ensure url_scheme_ok(s[0..colon]) else { fail "bad scheme" }
+            u.scheme = to_lower(s[0..colon])
+            s = s[(colon + 1)..char_count(s)]
+            ensure starts_with(s, "//") else { fail "no // after the scheme" }
+        }
+        if !starts_with(s, "//") {
+            u.path = s
+            return u
+        }
+        s = s[2..char_count(s)]
+        slash = find(s, "/")
+        if slash < 0 { slash = char_count(s) }
+        authority = s[0..slash]
+        u.path = s[slash..char_count(s)]
+        if u.path == "" { u.path = "/" }
+        // Others read `\` as `/`: they would find a different host.
+        ensure !contains(authority, "\\") else { fail "backslash in host" }
+        at = find(authority, "@")
+        if at >= 0 {
+            u.userinfo = authority[0..at]
+            authority = authority[(at + 1)..char_count(authority)]
+            ensure !contains(authority, "@") else { fail "two @ in host" }
+        }
+        // IPv6 in brackets: [addr]:port
+        end = find(authority, ":")
+        if starts_with(authority, "[") {
+            close = find(authority, "]")
+            ensure close > 1 else { fail "bad ipv6 host" }
+            u.host = authority[1..close]
+            end = close + 1
+        } else {
+            if end < 0 { end = char_count(authority) }
+            u.host = authority[0..end]
+        }
+        tail = authority[end..char_count(authority)]
+        if tail != "" && tail != ":" {
+            ensure starts_with(tail, ":") else { fail "bad host" }
+            port = parse_uint_range(tail, 1, byte_len(tail))
+            ensure port >= 0 && port <= 65535 else { fail "bad port" }
+            u.port = port
+        }
+        // Only schemes like `file` go without a host.
+        ensure u.host != "" || (authority == "" && u.userinfo == "" && u.scheme != "" && url_default_port(u.scheme) < 0) else { fail "missing host" }
+        u
+    }
+
+    /// Default port for common schemes when none was specified.
+    effective_port(self) : i64 {
+        if self.port >= 0 { return self.port }
+        url_default_port(self.scheme)
+    }
+
+    /// Decoded value of the first query pair named `key`, or `none` when there is none.
+    query_get(self, key: str) : str? {
+        pairs = query_parse(self.query)
+        for 0..(len(pairs) / 2) {
+            if pairs[it * 2] == key { return pairs[it * 2 + 1] }
+        }
+        none
+    }
+
+    /// Copy of this URL with query key `key` set to `val`; both are encoded.
+    with_query(self, key: str, val: str) : Url {
+        u = self
+        u.query = query_set(self.query, key, val)
+        u
+    }
+
+    /// Reconstruct a string form (does not re-encode).
+    stringify(self) : str {
+        out = ""
+        if self.scheme != "" { out = self.scheme + ":" }
+        if self.scheme != "" || self.host != "" { out = out + "//" }
+        if self.userinfo != "" { out = out + self.userinfo + "@" }
+        out = out + url_host_text(self.host)
+        if self.port >= 0 { out = out + ":" + "{self.port}" }
+        out = out + self.path
+        if self.query != "" { out = out + "?" + self.query }
+        if self.fragment != "" { out = out + "#" + self.fragment }
+        out
+    }
+
+    /// True when this URL includes a scheme.
+    is_absolute(self) : bool => self.scheme != ""
+
+    /// The host, and the port when it is not the scheme's default: the value of a `Host` header.
+    host_port(self) : str {
+        if self.host == "" { return "" }
+        host = url_host_text(self.host)
+        if self.port >= 0 && self.port != url_default_port(self.scheme) { return host + ":{self.port}" }
+        host
+    }
+
+    /// The URL that the reference `ref` means on a page at this URL (RFC 3986 section 5.2.2).
+    resolve(self, ref: str) : Url! {
+        if ref == "" { ref = "#" }
+        r = Url.parse(ref) or err { fail "{err}" }
+        if r.scheme == "" {
+            r.scheme = self.scheme
+            if r.host != "" { r.path = url_remove_dots(r.path) } else {
+                r.userinfo, r.host, r.port = self.userinfo, self.host, self.port
+                if r.path == "" {
+                    r.path = self.path
+                    if !contains(ref, "?") { r.query = self.query }
+                } else {
+                    r.path = url_resolve_path(self.path, r.path)
+                }
+            }
+        } else {
+            r.path = url_remove_dots(r.path)
+        }
+        r
+    }
+
+    /// Copy of this URL with path `p`.
+    with_path(self, p: str) : Url {
+        u = self
+        u.path = p
+        u
+    }
+}
+
+/// True for a scheme name: a letter, then letters, digits, `+`, `-` or `.`.
+url_scheme_ok(s: str) : bool {
+    ensure s != "" && is_ascii_alpha(s[0]) else { return false }
+    for 0..char_count(s) {
+        if !is_ascii_alnum(s[it]) && find("+-.", s[it]) < 0 { return false }
+    }
+    true
+}
+
+/// Port of the web schemes, or -1.
+url_default_port(scheme: str) : i64 {
+    if scheme == "http" || scheme == "ws" { return 80 }
+    if scheme == "https" || scheme == "wss" { return 443 }
+    -1
+}
+
+/// `host` as it stands in a URL: IPv6 in brackets.
+url_host_text(host: str) : str {
+    if contains(host, ":") { return "[" + host + "]" }
+    host
+}
+
+/// Path that `rel` means next to `base`: it replaces what follows the last `/` of `base`, and
+/// `.` and `..` are applied without ever leaving the root.
++url_resolve_path(base: str, rel: str) : str {
+    if starts_with(rel, "/") { return url_remove_dots(rel) }
+    dir = base[0..(find_last(base, "/") + 1)]
+    if dir == "" { dir = "/" }
+    url_remove_dots(dir + rel)
+}
+
+/// `path` with its `.` and `..` segments applied (RFC 3986 section 5.2.4). Empty segments stay.
+url_remove_dots(path: str) : str {
+    if !starts_with(path, "/") { return path }
+    segs = split(path[1..char_count(path)], "/")
+    out = []
+    for segs {
+        dots = it == "." || it == ".."
+        if it == ".." && len(out) > 0 { out = arr_pop(out) }
+        if !dots { out = arr_push(out, it) }
+        // `a/.` and `a/..` name directories.
+        if dots && index == len(segs) - 1 { out = arr_push(out, "") }
+    }
+    "/" + join(out, "/")
+}
+
+/// Url index of (`s`, `ch`). Returns `i64`.
++url_index_of(s: str, ch: str) : i64 {
+    n = char_count(s)
+    pos = -1
+    for 0..n {
+        if pos < 0 && s[it] == ch { pos = it }
+    }
+    pos
+}
+
+/// Url last index of (`s`, `ch`). Returns `i64`.
++url_last_index_of(s: str, ch: str) : i64 {
+    n = char_count(s)
+    pos = -1
+    for 0..n {
+        if s[it] == ch { pos = it }
+    }
+    pos
+}
+
+/// Url starts with (`s`, `prefix`).
++url_starts_with(s: str, prefix: str) : bool {
+    pn = char_count(prefix)
+    ensure char_count(s) >= pn else { return false }
+    s[0..pn] == prefix
+}
+
+/// The number written in `s`, digits only, or fail.
++url_parse_i64(s: str) : i64! {
+    n = char_count(s)
+    ensure n > 0 else { fail "empty int" }
+    acc = 0
+    for 0..n {
+        c = s[it]
+        d = ord(c) - 48
+        ensure d >= 0 && d <= 9 else { fail "bad digit" }
+        ensure acc <= (9223372036854775807 - d) / 10 else { fail "out of range" }
+        acc = acc * 10 + d
+    }
+    acc
+}
+
+/// Flat [k0, v0, k1, v1, …] from `a=1&b=2`.
++query_pairs(q: str) {
+    out = []
+    ensure char_count(q) > 0 else { return out }
+    start = 0
+    n = char_count(q)
+    for 0..(n + 1) {
+        if it == n || q[it] == "&" {
+            piece = q[start..it]
+            eq = url_index_of(piece, "=")
+            if eq < 0 {
+                out = arr_push(out, piece)
+                out = arr_push(out, "")
+            } else {
+                out = arr_push(out, piece[0..eq])
+                out = arr_push(out, piece[(eq + 1)..char_count(piece)])
+            }
+            start = it + 1
+        }
+    }
+    out
+}
+
+/// Query string `q` with `key` set to `val`, both encoded; the other pairs stay as they are.
++query_set(q: str, key: str, val: str) : str {
+    pairs = query_pairs(q)
+    pair = url_encode(key) + "=" + url_encode(val)
+    found = false
+    out = ""
+    for 0..(len(pairs) / 2) {
+        piece = pairs[it * 2] + "=" + pairs[it * 2 + 1]
+        if (form_decode(pairs[it * 2]) or "") == key {
+            if found { continue }
+            piece = pair
+            found = true
+        }
+        if out != "" { out = out + "&" }
+        out = out + piece
+    }
+    if !found {
+        if out != "" { out = out + "&" }
+        out = out + pair
+    }
+    out
+}
+
+/// Encode keys/values and build a query string (`a=1&b=2`).
++query_build(pairs: _) : str {
+    out = ""
+    n = len(pairs) / 2
+    for 0..n {
+        k = pairs[it * 2]
+        v = pairs[it * 2 + 1]
+        if out != "" { out = out + "&" }
+        out = out + url_encode(k) + "=" + url_encode(v)
+    }
+    out
+}
+
+/// Query parse (`q`).
++query_parse(q: str) {
+    raw = query_pairs(q)
+    out = []
+    n = len(raw) / 2
+    for 0..n {
+        k = form_decode(raw[it * 2]) or ""
+        v = form_decode(raw[it * 2 + 1]) or ""
+        out = arr_push(out, k)
+        out = arr_push(out, v)
+    }
+    out
+}
+
+/// Join path (`base`, `rel`). Returns `str`.
++join_path(base: str, rel: str) : str {
+    if url_starts_with(rel, "/") { return rel }
+    bn = char_count(base)
+    if bn == 0 { return "/" + rel }
+    if base[bn - 1] == "/" { return base + rel }
+    base + "/" + rel
+}
+
+/// Test that parse https with port query fragment.
+test "parse https with port query fragment" {
+    u = Url.parse("https://user:pw@api.example.com:8443/v1/users?id=7&x=1#top") or err { assert_eq(0, 1)
+        return }
+    assert_eq(u.scheme, "https")
+    assert_eq(u.userinfo, "user:pw")
+    assert_eq(u.host, "api.example.com")
+    assert_eq(u.port, 8443)
+    assert_eq(u.effective_port(), 8443)
+    assert_eq(u.path, "/v1/users")
+    assert_eq(u.query_get("id") or "", "7")
+    assert_eq(u.fragment, "top")
+    assert_eq(Url.parse("http://h/") or err { return }.effective_port(), 80)
+}
+
+/// Test that encode decode query.
+test "encode decode query" {
+    assert_eq(url_encode("a b"), "a%20b")
+    assert_eq(url_decode("a%20b") or "", "a b")
+    assert_eq(url_decode("a+b") or "", "a+b")
+    pairs = query_parse("city=S%C3%A3o+Paulo&x=1%2B1")
+    assert_eq(pairs, ["city", "São Paulo", "x", "1+1"])
+    q = query_set("a=1", "b", "2")
+    assert_eq(q, "a=1&b=2")
+    assert_eq(join_path("/api", "v1"), "/api/v1")
+    assert_eq(join_path("/api/", "v1"), "/api/v1")
+}
+
+/// Test that resolve and host_port.
+test "resolve and host_port" {
+    base = Url.parse("https://api.example.com/v1/users/") or err { assert_eq(0, 1)
+        return }
+    assert_eq(base.host_port(), "api.example.com")
+    #assert(base.is_absolute())
+    rel = base.resolve("items?id=3") or err { assert_eq(0, 1)
+        return }
+    assert_eq(rel.path, "/v1/users/items")
+    assert_eq(rel.query_get("id") or "", "3")
+    assert_eq(rel.scheme, "https")
+    built = query_build(["q", "a b", "k", "v"])
+    #assert(char_count(built) > 0)
+    p = query_parse("a%20b=1%2B2")
+    assert_eq(p[0], "a b")
+    assert_eq(p[1], "1+2")
+}
+
+/// Test that a relative reference never becomes a host.
+test "relative references keep the host" {
+    base = Url.parse("https://api.example.com/v1/users?x=1#f") or Url{}
+    assert_eq((base.resolve("img/logo.png") or Url{}).stringify(), "https://api.example.com/v1/img/logo.png")
+    assert_eq((base.resolve("//cdn.example.com/x") or Url{}).stringify(), "https://cdn.example.com/x")
+    assert_eq((Url.parse("img/logo.png") or Url{}).host, "")
+    assert_eq((base.resolve("") or Url{}).stringify(), "https://api.example.com/v1/users?x=1")
+}
+
+/// Test that URLs which two readers could read differently are refused.
+test "ambiguous URLs are refused" {
+    for ["http://a@b@c/", "http://good.com\\@evil.com/", "http://h:80x/", "http://h:99999/", "http://[::1]evil.com/", "http:///p", "http://h/a b", "http://h/\r\nX: y", "://h/", "mailto:x", "http://::1/"] {
+        assert_eq((Url.parse(it) or Url.{host: "refused"}).host, "refused")
+    }
+    assert_eq((Url.parse("HTTP://h:/") or Url{}).effective_port(), 80)
+    assert_eq((Url.parse("http://[::1]:8080/") or Url{}).host_port(), "[::1]:8080")
+}
+
+/// Test that a value cannot add parameters of its own.
+test "with_query encodes" {
+    u = (Url.parse("http://h/?a=1&b=2&a=3") or Url{}).with_query("a", "x&admin=1")
+    assert_eq(u.query, "a=x%26admin%3D1&b=2")
+    assert_eq(u.query_get("a") or "", "x&admin=1")
+}

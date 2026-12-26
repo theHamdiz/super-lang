@@ -1,0 +1,181 @@
+//! Laws for `std.net.jsonrpc`: what is sent is read back as it was, every input gets a proper
+//! answer or none, and a stream gives the same messages however it is cut.
+
+use std.fmt.json
+use std.core.str
+use std.core.collections
+
+/// `n` in 0 to `top`, excluded.
+law_pick(n: i64, top: i64) : i64 => (n & 65535) % top
+
+/// Any kind of identity.
+law_id(kind: i64, n: i64, s: str) : RpcId {
+    when law_pick(kind, 3) {
+        0 => RpcId.Number(n)
+        1 => RpcId.Text(s)
+        else => RpcId.Null
+    }
+}
+
+/// Any kind of message that may be sent.
+law_message(kind: i64, n: i64, s: str) : RpcMessage {
+    id = law_id(kind >> 3, n, s)
+    params = ["", "[]", "[{n}]", "\{\"k\":{json_quote(s)}}"][law_pick(kind >> 5, 4)]
+    when law_pick(kind, 4) {
+        0 => RpcMessage.Request(id, s, params)
+        1 => RpcMessage.Notification(s, params)
+        2 => RpcMessage.Response(id, json_quote(s))
+        else => RpcMessage.Failure(id, RpcError{code: n, message: s, data: params})
+    }
+}
+
+/// Methods that do what their parameter says.
+law_server() : RpcMethods {
+    methods = RpcMethods.new()
+    _ = @methods.on("echo", |params| => RpcReply.Done(params))
+    _ = @methods.on("no", |params| => RpcReply.Fail(RpcError{code: 5, message: params}))
+    methods
+}
+
+#law("a message that was sent is received as it was")
+rpc_round_trip(kind: i64, n: i64, s: str) {
+    sent = law_message(kind, n, s)
+    text = sent.encode() or err { panic "{err}" }
+    got = rpc_parse(text)
+    #assert(json_valid(text) && !contains(text, "\n") && !got.batch && got.messages == [sent])
+    both = rpc_parse(rpc_batch([sent, sent]) or "")
+    #assert(both.batch && both.messages == [sent, sent])
+}
+
+#law("an identity survives its text, and a number that is no whole one has none")
+rpc_id_round_trip(kind: i64, n: i64, s: str) {
+    id = law_id(kind, n, s)
+    #assert(RpcId.parse(id.encode()) == id)
+    #assert(RpcId.parse("{n}.5") == none && RpcId.parse("[{n}]") == none && RpcId.parse("true") == none)
+}
+
+#law("whatever arrives, the answer is a message of the protocol, with one part for each call or fault")
+rpc_always_answers(cut: i64, kind: i64, n: i64, s: str) {
+    whole = law_message(kind, n, s).encode() or ""
+    broken = whole[0..law_pick(cut, char_count(whole) + 1)] + whole[law_pick(cut >> 8, char_count(whole) + 1)..char_count(whole)]
+    for [s, whole, broken, "[{whole},{whole}]", "[{broken}]"] {
+        packet = rpc_parse(it)
+        owed = packet.messages.count(|m| => law_owed(m))
+        answer = law_server().handle(it) or {
+            #assert(owed == 0)
+            continue
+        }
+        back = rpc_parse(answer)
+        #assert(back.batch == packet.batch && len(back.messages) == owed)
+        for back.messages { #assert(law_is_answer(it)) }
+    }
+}
+
+law_owed(m: RpcMessage) : bool {
+    when m {
+        RpcMessage.Request { method } => method == method
+        RpcMessage.Invalid { error } => error.code < 0
+        else => false
+    }
+}
+
+law_is_answer(m: RpcMessage) : bool {
+    when m {
+        RpcMessage.Response { result } => json_valid(result)
+        RpcMessage.Failure { error } => error.data == "" || json_valid(error.data)
+        else => false
+    }
+}
+
+#law("each request gets the answer with its own identity: the result, the error, or that there is no such method")
+rpc_answers_the_call(kind: i64, n: i64, s: str, which: i64) {
+    id = law_id(kind, n, s)
+    method = ["echo", "no", s][law_pick(which, 3)]
+    packet = RpcPacket{messages: [RpcMessage.Request(id, method, "[{n}]")]}
+    back = rpc_parse(law_server().answer(packet) or "")
+    want = when method {
+        "echo" => RpcMessage.Response(id, "[{n}]")
+        "no" => RpcMessage.Failure(id, RpcError{code: 5, message: "[{n}]"})
+        else => RpcMessage.Failure(id, RpcError.method_not_found(s))
+    }
+    #assert(back.messages == [want])
+}
+
+/// The messages and faults that come out when the bytes of `data` arrive in pieces that end at `cuts`.
+law_frames(framing: RpcFraming, data: _, cuts: _) : [RpcFrame] {
+    decoder = RpcDecoder.new(framing, 12)
+    out: [RpcFrame] = []
+    from = 0
+    for step in cuts.map(1 + law_pick(it, 9)) + [len(data)] {
+        to = from + step < len(data) ? from + step : len(data)
+        @decoder.push(host.sys_bytes_slice(data, from, to))
+        from = to
+        while true {
+            frame = @decoder.take()
+            break if frame == RpcFrame.More
+            @out.push(frame)
+            // Nothing more comes after a fault in this framing.
+            if framing == RpcFraming.Headers && !law_is_text(frame) { return out }
+        }
+    }
+    out
+}
+
+law_is_text(frame: RpcFrame) : bool {
+    when frame {
+        RpcFrame.Message { text } => byte_len(text) <= 12
+        else => false
+    }
+}
+
+/// Messages are no longer than the limit, and a fault says what it is.
+law_fits(frame: RpcFrame) : bool {
+    when frame {
+        RpcFrame.Message { text } => byte_len(text) <= 12
+        RpcFrame.Bad { reason } => reason != ""
+        else => false
+    }
+}
+
+#law("messages come out of a stream as they went in, wherever it was cut")
+rpc_frames_round_trip(s: str, t: str, cuts: _, headers: bool) {
+    framing = headers ? RpcFraming.Headers : RpcFraming.Lines
+    all = ""
+    want: [RpcFrame] = []
+    for text in [s, "[1]", t, "\{}"] {
+        clean = replace(replace(text, "\n", ""), "\r", "")
+        ensure byte_len(clean) <= 12 && (headers || clean != "") else { continue }
+        all += framing.wrap(clean) or ""
+        @want.push(RpcFrame.Message(clean))
+    }
+    #assert(law_frames(framing, all, cuts) == want)
+}
+
+#law("any bytes give the same messages and faults in one piece as in many, and none that is too long")
+rpc_frames_any_bytes(xs: _, cuts: _, headers: bool) {
+    framing = headers ? RpcFraming.Headers : RpcFraming.Lines
+    data = host.sys_bytes_concat("", "")
+    for xs { data = host.sys_bytes_concat(data, ["\n", "\r\n", "Content-Length: 3", "abc", "é", "\r\n\r\n", ":", [195], "1234567890"][law_pick(it, 9)]) }
+    one = law_frames(framing, data, [])
+    #assert(one == law_frames(framing, data, cuts))
+    for one { #assert(law_fits(it)) }
+}
+
+#law("an answer settles its call once, in any order, and no other")
+rpc_calls_settle(count: i64, order: _) {
+    calls = RpcCalls.new()
+    made = 1 + law_pick(count, 6)
+    open: [i64] = []
+    for 0..made {
+        message = @calls.call("m", "")
+        #assert(message == RpcMessage.Request(RpcId.Number(it + 1), "m", ""))
+        @open.push(it + 1)
+    }
+    for order {
+        id = law_pick(it, 8)
+        got = @calls.settle(RpcMessage.Response(RpcId.Number(id), "1")) or -1
+        #assert(got == if open.contains(id) { id } else { -1 })
+        open = open.keep(it != id)
+        #assert(calls.waiting() == len(open) && calls.last_id() == made)
+    }
+}

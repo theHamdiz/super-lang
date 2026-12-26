@@ -1,0 +1,144 @@
+// Map-reduce: words and word sequences of a text, counted by parallel tasks
+//
+// Run:  super run examples/10_mapreduce_kv/src/main.sr              (the story in assets/)
+//       super run examples/10_mapreduce_kv/src/main.sr -- FILE
+// Test: super test examples/10_mapreduce_kv/
+
+use std.core.str
+use std.sec.hash
+use std.sys.cli
+use std.sys.fs
+
+Story = embed "assets/lighthouse.txt"
+
+/// The words of a line in lower case: runs of letters, digits and apostrophes.
+/// Whatever is not ASCII counts as a letter.
++words(line: str) : _ {
+    out, word = [], ""
+    for c in line.to_lower() + " " {
+        if is_ascii_alnum(c) || c == "'" || byte_len(c) > 1 {
+            word += c
+        } else if word != "" {
+            @out.push(word)
+            word = ""
+        }
+    }
+    out
+}
+
+/// Every `n` words that follow each other in a line.
++sequences(line: str, n: i64) : _ {
+    all = words(line)
+    (0..len(all) - n + 1).map(all.skip(it).take(n).join(" "))
+}
+
+/// Map: count what is in these lines, and sort the counts into one map per reducer. The hash of
+/// a key decides, so all mappers send a key to the same reducer.
+map_lines(lines: _, n: i64, reducers: i64) : _ {
+    shares = (0..reducers).map({})
+    for line in lines {
+        for key in sequences(line, n) {
+            to = fnv1a32(key) % reducers
+            shares[to][key] = (shares[to][key] or 0) + 1
+        }
+    }
+    shares
+}
+
+/// Reduce: add up what the mappers found for the keys of one reducer.
+add_up(shares: _) : _ {
+    total = {}
+    for share in shares {
+        for key in share.keys() { total[key] = (total[key] or 0) + share[key] }
+    }
+    total
+}
+
+/// How often each sequence of `n` words occurs in `text`.
++count(text: str, n: i64, mappers: i64, reducers: i64) : _ {
+    all = text.lines()
+    size = (len(all) + mappers - 1) / mappers
+    mapping = (0..mappers).map(spawn map_lines(all.skip(it * size).take(size), n, reducers))
+    mapped = mapping.map(await it)
+    // The shuffle: reducer `r` gets share `r` of every mapper.
+    reducing = (0..reducers).map(|r| { spawn add_up(mapped.map(it[r])) })
+    // No key is in two shares, so nothing is left to add.
+    counts = {}
+    for task in reducing {
+        share = await task
+        for key in share.keys() { counts[key] = share[key] }
+    }
+    counts
+}
+
+/// The `k` most frequent, as `[key, count]`; equal counts in alphabetical order.
++top(counts: _, k: i64) : _ {
+    pairs = counts.keys().map([it, counts[it]])
+    @pairs.sort_by(|a, b| { a[1] == b[1] ? a[0] < b[0] : a[1] > b[1] })
+    pairs.take(k)
+}
+
++main() {
+    args = cli_args().skip(1)
+    text = Story
+    if len(args) == 1 { text = fs_read_str(args[0]) or err { return print(err) } }
+    for n in 1..4 {
+        counts = count(text, n, 4, 3)
+        print("sequences of {n}: {counts.values().sum()}, {len(counts.keys())} different")
+        for top(counts, 5) { print("  {it[1]}  {it[0]}") }
+    }
+}
+
+/// The same counts from one loop, one map and no tasks.
+plain_count(text: str, n: i64) : _ {
+    counts = {}
+    for line in text.lines() {
+        for key in sequences(line, n) { counts[key] = (counts[key] or 0) + 1 }
+    }
+    counts
+}
+
+test "words are cut and lowered" {
+    assert_eq(words("  \"It's 9 o'clock,\" SAID the cat--twice.  "), ["it's", "9", "o'clock", "said", "the", "cat", "twice"])
+    assert_eq(words("Déjà vu"), ["déjà", "vu"])
+    assert_eq(words(" ... "), [])
+}
+
+test "sequences stay inside their line" {
+    assert_eq(sequences("a b, c", 2), ["a b", "b c"])
+    assert_eq([sequences("a b c", 3), sequences("a b", 3)], [["a b c"], []])
+    assert_eq(count("a b\nc d", 2, 2, 2), {"a b": 1, "c d": 1})
+}
+
+test "counts of a text put together from known numbers of words" {
+    wanted = {the: 40, lamp: 25, sea: 7, one: 1}
+    pile = []
+    for word in wanted.keys() { for 0..wanted[word] { @pile.push(word) } }
+    // Deal them out over seven lines.
+    text = (0..7).map(|row| { (row..len(pile)).keep((it - row) % 7 == 0).map(pile[it]).join(" ") }).join("\n")
+    assert_eq(count(text, 1, 3, 4), wanted)
+}
+
+test "any number of mappers and reducers counts like one loop" {
+    for n in 1..4 {
+        wanted = plain_count(Story, n)
+        for mappers in [1, 2, 7, 40] {
+            for reducers in [1, 3, 16] { assert_eq(count(Story, n, mappers, reducers), wanted) }
+        }
+    }
+}
+
+test "a key belongs to one reducer" {
+    shares = map_lines(Story.lines(), 1, 5)
+    keys = []
+    for shares { @keys.extend(it.keys()) }
+    different = {}
+    for keys { different[it] = true }
+    assert_eq(len(keys), len(different.keys()))
+    #assert(shares.all(len(it.keys()) > 0))
+}
+
+test "the most frequent come first" {
+    assert_eq(top({b: 2, a: 2, c: 5, d: 1}, 3), [["c", 5], ["a", 2], ["b", 2]])
+    assert_eq(count("", 1, 4, 4), {})
+}

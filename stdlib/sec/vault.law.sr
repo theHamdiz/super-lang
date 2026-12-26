@@ -1,0 +1,223 @@
+//! Laws for `std.sec.vault`: a small model of the KV store, and what tokens, seals and
+//! ciphertexts must never allow.
+
+/// A path of one or two segments from three letters.
+law_path(n: i64) : str {
+    names = ["a", "b", "ab"]
+    k = n & 15
+    if k < 3 { names[k] } else { names[k % 3] + "/" + names[k / 3 % 3] }
+}
+
+#law("the store agrees with a list of its writes, deletes and restores")
+vault_store(ops: _) {
+    v = Vault.new("root")
+    // The value of key `k` in every version of "p"; "" is a deleted version.
+    model = []
+    kept = ""
+    for ops {
+        n = len(model)
+        kind = it & 3
+        if kind < 2 {
+            value = "v{it}"
+            #assert((@v.put("root", "secret", "p", "k", value) or 0) == n + 1)
+            model = arr_push(model, value)
+        }
+        if kind == 2 {
+            #assert((@v.delete("root", "secret", "p") or false) == (n > 0))
+            if n > 0 {
+                if model[n - 1] != "" { kept = model[n - 1] }
+                model = arr_set(model, n - 1, "")
+            }
+        }
+        if kind == 3 {
+            #assert((@v.undelete("root", "secret", "p") or false) == (n > 0))
+            if n > 0 && model[n - 1] == "" { model = arr_set(model, n - 1, kept) }
+        }
+        m = len(model)
+        for 0..m { #assert((v.get("root", "secret", "p", "k", it + 1) or "") == model[it]) }
+        now = if m > 0 { model[m - 1] } else { "" }
+        #assert((v.get("root", "secret", "p", "k", 0) or "") == now)
+        #assert((v.list("root", "secret") or [0]) == if now != "" { ["secret/p"] } else { [] })
+        #assert((v.get("root", "secret", "p", "k", m + 1) or "") == "")
+    }
+}
+
+#law("a write keeps the other keys of the path and every other path")
+vault_merge(a: str, b: str, x: str, y: str, z: str) {
+    ensure a != b else { return }
+    v = Vault.new("root")
+    #assert((@v.put("root", "secret", "p", a, x) or 0) == 1 && (@v.put("root", "secret", "q", a, y) or 0) == 1)
+    #assert((@v.put("root", "secret", "p", b, z) or 0) == 2)
+    #assert((v.get("root", "secret", "p", a, 0) or "?" + x) == x && (v.get("root", "secret", "p", b, 0) or "?" + z) == z)
+    #assert((v.get("root", "secret", "q", a, 0) or "?" + y) == y && (v.get("root", "secret", "q", b, 0) or "none") == "none")
+    #assert((v.get("root", "secret", "p", b, 1) or "none") == "none")
+    #assert(@v.destroy("root", "secret", "p") or false)
+    #assert((v.get("root", "secret", "p", a, 1) or "none") == "none" && (v.get("root", "secret", "q", a, 0) or "?" + y) == y)
+}
+
+#law("each operation needs its capability on its path")
+vault_policy(caps: i64, pattern: i64, wide: bool, at: i64) {
+    names = ["read", "write", "list", "delete"]
+    given = []
+    for names {
+        if (caps & (1 << index)) != 0 { given = arr_push(given, it) }
+    }
+    p = law_path(pattern)
+    path = law_path(at)
+    v = Vault.new("root")
+    #assert((@v.put("root", "secret", path, "k", "v") or 0) == 1)
+    #assert(@v.write_policy("root", "app", ["secret/" + p + if wide { "*" } else { "" }], given) or false)
+    #assert(is_ok(@v.issue_token("root", "t", ["app"])))
+    inside = path == p || wide && starts_with(path, p)
+    #assert((v.get("t", "secret", path, "k", 0) or "") == if inside && va_has(given, "read") { "v" } else { "" })
+    #assert((@v.put("t", "secret", path, "k", "w") or 0) == if inside && va_has(given, "write") { 2 } else { 0 })
+    #assert((@v.undelete("t", "secret", path) or false) == (inside && va_has(given, "write")))
+    // The pattern names paths, not the mount itself.
+    #assert((v.list("t", "secret") or ["refused"]) == ["refused"])
+    #assert((@v.delete("t", "secret", path) or false) == (inside && va_has(given, "delete")))
+    #assert((@v.destroy("t", "secret", path) or false) == (inside && va_has(given, "delete")))
+    #assert(!(@v.write_policy("t", "x", ["*"], given) or false) && !(@v.enable_mount("t", "x") or false) && (v.export_tsv("t") or "no") == "no")
+}
+
+#law("a chain of tokens never gains a capability")
+vault_chain(first: i64, second: i64) {
+    names = ["read", "write", "list", "delete", "root"]
+    a = []
+    b = []
+    for names {
+        if (first & (1 << index)) != 0 { a = arr_push(a, it) }
+        if (second & (1 << index)) != 0 { b = arr_push(b, it) }
+    }
+    v = Vault.new("root")
+    #assert(is_ok(@v.issue_token("root", "parent", a)))
+    subset = va_has(a, "root")
+    if !subset {
+        subset = true
+        for b {
+            if !va_has(a, it) { subset = false }
+        }
+    }
+    #assert(is_ok(@v.issue_token("parent", "child", b)) == subset)
+    // An id in use keeps its policies.
+    for ["parent", "root", ""] { #assert(!is_ok(@v.issue_token("root", it, []))) }
+    for ["read", "write", "list", "delete"] {
+        #assert(!v.allows("child", it, "secret/x") || v.allows("parent", it, "secret/x"))
+        #assert(v.allows("child", it, "secret/x") == (subset && (va_has(b, it) || va_has(b, "root"))))
+    }
+}
+
+#law("a token that the vault did not issue opens nothing")
+vault_stranger(root: str, token: str) {
+    v = Vault.new(root)
+    ensure root != "" else {
+        #assert(!v.auth(token))
+        return
+    }
+    #assert((@v.put(root, "secret", "p", "k", "v") or 0) == 1)
+    #assert(v.auth(token) == (token == root))
+    #assert((v.get(token, "secret", "p", "k", 0) or "no") == if token == root { "v" } else { "no" })
+    #assert((v.export_tsv(token) or "no") == if token == root { "secret/p\tk\tv\n" } else { "no" })
+}
+
+#law("a sealed vault does nothing until the right key")
+vault_seal(root: str, key: str) {
+    ensure root != "" && key != root else { return }
+    v = Vault.new(root)
+    @v.put(root, "secret", "p", "k", "v") or 0
+    @v.transit_create(root, "t") or false
+    @v.seal()
+    #assert(!(@v.unseal(key) or false) && v.sealed)
+    #assert((v.get(root, "secret", "p", "k", 0) or "no") == "no" && (@v.put(root, "secret", "p", "k", "w") or 0) == 0)
+    #assert(!(@v.delete(root, "secret", "p") or false) && !(@v.destroy(root, "secret", "p") or false) && (v.list(root, "secret") or []) == [])
+    #assert(!is_ok(@v.issue_token(root, "x", [])) && (v.transit_encrypt(root, "t", "x") or "no") == "no" && (v.export_tsv(root) or "no") == "no")
+    #assert((@v.approle_login("r", "s") or "no") == "no" && (@v.userpass_login("u", "p") or "no") == "no")
+    #assert(@v.unseal(if char_count(key) % 2 == 0 { root } else { blake3_hex(root) }) or false)
+    #assert((v.get(root, "secret", "p", "k", 0) or "no") == "v")
+}
+
+#law("transit gives back the text, and refuses anything changed or from another key")
+vault_transit(text: str, at: i64, delta: i64) {
+    v = Vault.new("root")
+    #assert((@v.transit_create("root", "a") or false) && (@v.transit_create("root", "b") or false))
+    c = v.transit_encrypt("root", "a", text) or ""
+    #assert((v.transit_decrypt("root", "a", c) or text + "?") == text)
+    // A second creation keeps the key.
+    #assert((@v.transit_create("root", "a") or false) && (v.transit_decrypt("root", "a", c) or text + "?") == text)
+    #assert((v.transit_encrypt("root", "a", text) or "") != c)
+    #assert((v.transit_decrypt("root", "b", c) or "no") == "no")
+    n = char_count(c)
+    k = 9 + ((at & 0xFFFF_FFFF) % (n - 9))
+    digit = "0123456789abcdef"[(hex_val(c[k]) + 1 + ((delta & 0xFFFF) % 15)) % 16]
+    #assert((v.transit_decrypt("root", "a", c[0..k] + digit + c[(k + 1)..n]) or "no") == "no")
+    #assert((v.transit_decrypt("root", "a", c[0..k]) or "no") == "no" && (v.transit_decrypt("root", "a", text) or "no") == "no")
+}
+
+#law("an AppRole opens for its own secret only, with its own policies")
+vault_approle(role: str, secret: str, other: str) {
+    ensure secret != "" && other != secret else { return }
+    v = Vault.new("root")
+    #assert(@v.approle_create("root", role, secret, ["read"]) or false)
+    #assert((@v.approle_login(role, other) or "no") == "no" && (@v.approle_login(role + "x", secret) or "no") == "no")
+    t = @v.approle_login(role, secret) or ""
+    u = @v.approle_login(role, secret) or ""
+    #assert(t != u && v.allows(t, "read", "secret/x") && !v.allows(t, "write", "secret/x"))
+    #assert((@v.approle_create("root", role + "x", other + "y", []) or false) && (@v.approle_login(role, secret) or "") != "")
+    #assert((@v.approle_create("root", role, other + "y", []) or false) && (@v.approle_login(role, secret) or "no") == "no")
+}
+
+#law("a password opens only its own account")
+vault_userpass() {
+    v = Vault.new("root")
+    #assert((@v.userpass_create("root", "a", "one", ["read"]) or false) && (@v.userpass_create("root", "b", "one", []) or false))
+    t = @v.userpass_login("a", "one") or ""
+    #assert(v.allows(t, "read", "secret/x") && !v.allows(t, "write", "secret/x"))
+    for ["", "One", "one ", "on"] { #assert((@v.userpass_login("a", it) or "no") == "no") }
+    #assert((@v.userpass_login("c", "one") or "no") == "no")
+    // Equal passwords do not show.
+    #assert(v.users[0].password_hash != v.users[1].password_hash)
+}
+
+#law("neither a secret nor a token id gets into the audit log")
+vault_audit(value: str, id: str) {
+    marked = "value<" + value + ">"
+    token = "token<" + id + ">"
+    v = Vault.new("root")
+    #assert(is_ok(@v.issue_token("root", token, ["write", "delete"])) && (@v.put(token, "secret", "p", "k", marked) or 0) == 1)
+    #assert(@v.delete(token, "secret", "p") or false)
+    #assert(v.audit_len() == 3)
+    for v.audit { #assert(find(it, marked) < 0 && find(it, token) < 0) }
+}
+
+#law("a URL never leaves the data of its mount")
+vault_url(path: str, c: i64) {
+    v = Vault.new("root")
+    ensure c >= 0 && c < 128 else { return }
+    #assert(va_path_ok("a" + chr(c)) == (c >= 32 && c != 127 && c != 47))
+    base = "http://127.0.0.1:8200/v1/secret/data/"
+    url = v.http_kv_url("secret", path) or ""
+    #assert((url != "") == va_path_ok(path))
+    ensure url != "" else { return }
+    #assert(starts_with(url, base))
+    rest = url[char_count(base)..char_count(url)]
+    for ["?", "#", "\\", " ", "\n", "//", "/../"] { #assert(find(rest, it) < 0) }
+    #assert(rest != ".." && !starts_with(rest, "../") && (url_decode(rest) or path + "?") == path)
+}
+
+#law("an export has three fields on every line")
+vault_export(key: str, value: str) {
+    v = Vault.new("root")
+    #assert((@v.put("root", "secret", "p", key, value) or 0) == 1 && (@v.put("root", "secret", "q", "k", "v") or 0) == 1)
+    lines = split(v.export_tsv("root") or "", "\n")
+    #assert(len(lines) == 3 && lines[1] == "secret/q\tk\tv" && lines[2] == "")
+    #assert(len(split(lines[0], "\t")) == 3)
+}
+
+#law("a policy cannot take the name of a capability")
+vault_policy_names(name: str) {
+    v = Vault.new("root")
+    for ["", "root", "read", "write", "list", "delete"] {
+        #assert(host.__is_err(@v.write_policy("root", it, ["secret/*"], ["read"])))
+    }
+    fine = "app-" + name
+    #assert(!host.__is_err(@v.write_policy("root", fine, ["secret/*"], ["read"])) && host.__is_err(@v.write_policy("root", fine, [], ["fly"])))
+}

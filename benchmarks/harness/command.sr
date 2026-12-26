@@ -1,0 +1,156 @@
+//! Running the programs of the suite, and reading what they print.
+//!
+//! A program prints `CHECKSUM=<value>`; the value may be on the next line. It may print
+//! `ELAPSED_S=<seconds>`, the time that its own work took.
+
+use std.core.str
+use std.sys.cli
+use std.sys.env
+use std.sys.fs
+use std.sys.path
+use std.sys.proc
+
+/// How a program ended.
++Run = {
+    /// The exit code; minus the number of the signal that ended the program; 124 when its time was
+    /// over, 127 when there is no such program.
+    code: i64 = 0
+    out: str = ""
+    err: str = ""
+    /// Wall time in seconds.
+    seconds: f64 = 0.0
+    /// The most memory it used at one time.
+    peak_rss_kb: i64? = none
+}
+
+/// What to run, and how.
++Command = {
+    argv: [str]
+    cwd: str = ""
+    env: {str: str} = {}
+    timeout_s: i64 = 900
+    /// Tools report 124 and `TIMEOUT` when they are stopped, measured programs the signal.
+    measured: bool = false
+}
+
+/// Run a command to its end, or until its time is over.
++run_command(command: Command) : Run {
+    argv = command.argv
+    usage = proc_watch(argv[0], argv.skip(1), command.cwd, command.env, command.timeout_s * 1000) or err {
+        return .{code: 127, err: "[Errno 2] No such file or directory: '{argv[0]}'"}
+    }
+    result = usage.result
+    seconds = usage.wall_ns / 1000000000.0
+    if usage.timed_out && !command.measured { return .{code: 124, out: result.stdout, err: "{result.stderr}\nTIMEOUT", seconds} }
+    // A shell's way to tell a signal: 128 and its number.
+    signaled = result.code > 128 && result.code <= 192
+    code = signaled ? 128 - result.code : result.code
+    .{code, out: result.stdout, err: result.stderr, seconds, peak_rss_kb: command.measured && usage.peak_kib > 0 ? usage.peak_kib : none}
+}
+
+/// Put the places where toolchains are installed before the other directories of `PATH`, for this
+/// program and all that it starts. The `super` built in this repository comes before an installed one,
+/// which can be older than the standard library here.
++extend_path(repo: str) {
+    home = env_get_or("HOME", "")
+    release = path_join(repo, "target/release")
+    dirs: [str] = []
+    if fs_is_dir(release) { @dirs.push(release) }
+    @dirs.extend([".bun/bin", ".cargo/bin", ".juliaup/bin"].map(path_join(home, it)))
+    @dirs.extend([path_join(home, ".local/bin"), "/usr/bin"].keep(fs_is_dir(it)))
+    @dirs.push(env_get_or("PATH", ""))
+    _ = env_set("PATH", dirs.join(":"))
+}
+
+/// The file of the first of these programs that is installed.
++which(names: [str]) : str? {
+    path = env_get_or("PATH", "")
+    for names {
+        file = proc_which(it, path)
+        if file != none { return file }
+    }
+    none
+}
+
+/// The `benchmarks` directory: that of the running program, or the one of the repository around the
+/// current directory.
++suite_dir() : str {
+    here = fs_cwd() or "."
+    program = path_dirname(path_join(here, cli_args().first() or ""))
+    dir = is_suite(program) ? program : here
+    while !is_suite(dir) {
+        if is_suite("{dir}/benchmarks") { return path_normalize("{dir}/benchmarks") }
+        if dir == "/" || dir == "." { panic "no benchmarks directory around {here}" }
+        dir = path_dirname(dir)
+    }
+    path_normalize(dir)
+}
+
+is_suite(dir: str) : bool => fs_is_file("{dir}/harness/protocol.sr")
+
+/// The checksum in the output of a program.
++parse_checksum(output: str) : str? => word_after(output, "CHECKSUM=")
+
+/// The time that a program measured itself, in seconds.
++parse_elapsed_s(output: str) : f64? {
+    word = word_after(output, "ELAPSED_S=") or return none
+    end = 0
+    while end < len(word) && "0123456789.eE+-".contains(word[end]) { end += 1 }
+    seconds = to_f64(word[0..end]) or return none
+    seconds > 0.0 ? seconds : none
+}
+
+/// The text behind the first `label` up to white space, which may also stand before it.
+word_after(text: str, label: str) : str? {
+    at = byte_find(text, label)
+    ensure at >= 0 else { return none }
+    words = fields(byte_slice(text, at + byte_len(label), byte_len(text)))
+    len(words) > 0 ? words[0] : none
+}
+
+/// The last `n` characters of `text`.
++tail(text: str, n: i64) : str {
+    size = char_count(text)
+    size > n ? text[size - n..size] : text
+}
+
+// --- tests ---------------------------------------------------------------------------------------------
+
+test "checksums" {
+    assert_eq(parse_checksum("x\nCHECKSUM=12ab\nCHECKSUM=other\n"), "12ab")
+    assert_eq(parse_checksum("CHECKSUM=\n  77\n"), "77")
+    assert_eq(parse_checksum("CHECKSUM= 5 rest"), "5")
+    assert_eq(parse_checksum("CHECKSUM=\n"), none)
+    assert_eq(parse_checksum("nothing"), none)
+}
+
+test "times of the program itself" {
+    assert_eq(parse_elapsed_s("ELAPSED_S=0.25\n"), 0.25)
+    assert_eq(parse_elapsed_s("ELAPSED_S=1.5e-3s"), 0.0015)
+    assert_eq(parse_elapsed_s("ELAPSED_S=0"), none)
+    assert_eq(parse_elapsed_s("ELAPSED_S=1.2.3"), none)
+    assert_eq(parse_elapsed_s("ELAPSED_S=soon"), none)
+}
+
+test "running programs" {
+    ok = run_command(.{argv: ["sh", "-c", "echo $GREETING; echo bad >&2; exit 3"], env: {GREETING: "hi"}, measured: true})
+    assert_eq([ok.out, ok.err], ["hi\n", "bad\n"])
+    assert_eq(ok.code, 3)
+    #assert(ok.seconds > 0.0)
+    missing = run_command(.{argv: ["/nonexistent/program", "x"]})
+    assert_eq(missing, Run{code: 127, err: "[Errno 2] No such file or directory: '/nonexistent/program'"})
+    assert_eq(run_command(.{argv: ["sh", "-c", "kill -11 $$"]}).code, -11)
+}
+
+test "a program that takes too long" {
+    slow = ["sh", "-c", "echo begun; sleep 30"]
+    tool = run_command(.{argv: slow, timeout_s: 1})
+    assert_eq(tool.code, 124)
+    assert_eq([tool.out, tool.err], ["begun\n", "\nTIMEOUT"])
+    assert_eq(run_command(.{argv: slow, timeout_s: 1, measured: true}).code, -9)
+}
+
+test "the end of a text" {
+    assert_eq(tail("abcdef", 2), "ef")
+    assert_eq([tail("äöü", 2), tail("äb", 5)], ["öü", "äb"])
+}

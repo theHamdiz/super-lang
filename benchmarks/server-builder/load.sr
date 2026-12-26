@@ -1,0 +1,188 @@
+//! A small HTTP/1.1 load probe: requests per second, latencies, and the memory of the server.
+//!
+//!     super run benchmarks/server-builder/load.sr -- --pid PID --port 3021
+//!
+//! Every request opens a connection of its own.
+
+use std.cli.cmd
+use std.core.bytes
+use std.core.str
+use std.io.stdio
+use std.math.stats
+use std.net.tcp
+use std.sys.fs
+use std.sys.time
+
+/// What to load, and how much.
+Probe = {
+    address: str
+    request: str
+    concurrency: i64
+    duration_ns: i64
+    pid: i64
+}
+
+/// What the requests of one task gave.
+Tally = {
+    latencies: [f64] = []
+    errors: i64 = 0
+}
+
+Result = {
+    requests: i64
+    errors: i64
+    rps: f64
+    p50_ms: f64
+    p99_ms: f64
+    peak_rss_kib: i64
+    concurrency: i64
+
+    line(self) : str {
+        counts = "requests={self.requests} errors={self.errors} rps={self.rps.fixed(3)}"
+        "{counts} p50_ms={self.p50_ms.fixed(3)} p99_ms={self.p99_ms.fixed(3)} peak_rss_kib={self.peak_rss_kib} concurrency={self.concurrency}"
+    }
+}
+
++main() : i64 {
+    options = Command.new("load")
+        .about("small dependency-free HTTP/1.1 load probe")
+        .opt("host", "", "HOST", "127.0.0.1", "address of the server", false)
+        .opt("port", "", "PORT", "3021", "port of the server", false).as_int()
+        .opt("path", "", "PATH", "/ping", "path to request", false)
+        .opt("concurrency", "", "N", "32", "requests at the same time", false).as_int()
+        .opt("duration", "", "SECONDS", "5", "length of a run", false).as_float()
+        .opt("runs", "", "N", "3", "number of runs", false).as_int()
+        .opt("pid", "", "PID", "", "process whose memory is measured", true).as_int()
+        .parse_cli() or err { return problem("{err}") }
+    name, path, port = options.get("host"), options.get("path"), options.get_int("port", 3021)
+    probe = Probe{
+        address: "{name}:{port}",
+        request: "GET {path} HTTP/1.1\r\nHost: {name}\r\nConnection: close\r\n\r\n",
+        concurrency: options.get_int("concurrency", 32),
+        duration_ns: (options.get_float("duration", 5.0) * 1000000000.0).to_int(),
+        pid: options.get_int("pid", 0),
+    }
+    results: [Result] = []
+    for 0..options.get_int("runs", 3) {
+        result = run_probe(probe) or err { return problem("{err}") }
+        print("run={it + 1} {result.line()}")
+        @results.push(result)
+    }
+    if len(results) == 0 { return problem("no runs") }
+    rps = median(results.map(it.rps)).fixed(2)
+    p50, p99 = median(results.map(it.p50_ms)).fixed(3), median(results.map(it.p99_ms)).fixed(3)
+    peak = results.map(it.peak_rss_kib).max()
+    print("median rps={rps} p50_ms={p50} p99_ms={p99} peak_rss_kib={peak}")
+    0
+}
+
+problem(text: str) : i64 {
+    _ = eprintln("load: {text}")
+    1
+}
+
+/// Send requests until the time of one run is over.
+run_probe(probe: Probe) : Result! {
+    began = monotonic_ns()
+    deadline = began + probe.duration_ns
+    tallies = chan[Tally](probe.concurrency)
+    all = Tally{}
+    peak = 0
+    scope {
+        for 0..probe.concurrency { spawn { tallies.send(send_requests(probe, deadline)) } }
+        watch = spawn watch_memory(probe.pid, deadline)
+        for 0..probe.concurrency {
+            some = tallies.recv() or Tally{}
+            @all.latencies.extend(some.latencies)
+            all.errors += some.errors
+        }
+        peak = await watch
+    }
+    seconds = (monotonic_ns() - began) / 1000000000.0
+    ensure len(all.latencies) > 0 else { fail "no request to {probe.address} succeeded, {all.errors} failed" }
+    sorted = all.latencies.sorted()
+    requests = len(sorted)
+    .{requests, errors: all.errors, rps: requests / seconds, p50_ms: at_part(sorted, 0.5), p99_ms: at_part(sorted, 0.99), peak_rss_kib: peak, concurrency: probe.concurrency}
+}
+
+/// The value that `part` of the sorted values lie below.
+at_part(sorted: [f64], part: f64) : f64 {
+    at = (len(sorted) * part).to_int()
+    sorted[at < len(sorted) ? at : len(sorted) - 1]
+}
+
+send_requests(probe: Probe, deadline: i64) : Tally {
+    out = Tally{}
+    while monotonic_ns() < deadline {
+        began = monotonic_ns()
+        answer = ask(probe) or ""
+        if answer.contains("200 OK") { @out.latencies.push((monotonic_ns() - began) / 1000000.0) } else { out.errors += 1 }
+    }
+    out
+}
+
+/// The whole answer to one request.
+ask(probe: Probe) : str! {
+    stream = TcpStream.connect_timeout(probe.address, 3000) or err { fail err }
+    _ = @stream.write(probe.request) or err { fail err }
+    answer = ""
+    loop {
+        chunk = bytes_to_str(@stream.read(4096) or err { fail err })
+        if chunk == "" { return answer }
+        answer += chunk
+    }
+}
+
+/// The most memory that the process has in use until `deadline`, looked at every 20 ms.
+watch_memory(pid: i64, deadline: i64) : i64 {
+    peak = 0
+    while monotonic_ns() < deadline {
+        now = resident_kib(fs_read_str("/proc/{pid}/status") or "")
+        if now > peak { peak = now }
+        _ = sleep_ms(20)
+    }
+    peak
+}
+
+/// The memory in use, from the text of `/proc/…/status`.
+resident_kib(status: str) : i64 {
+    line = status.lines().find(it.starts_with("VmRSS:")) or return 0
+    to_i64(fields(line)[1]) or 0
+}
+
+// --- tests ---------------------------------------------------------------------------------------------
+
+test "a part of sorted values" {
+    values = [1.0, 2.0, 3.0, 4.0]
+    assert_eq([0.0, 0.5, 0.99, 1.0].map(at_part(values, it)), [1.0, 3.0, 4.0, 4.0])
+}
+
+test "memory in use" {
+    assert_eq(resident_kib("Name:\tx\nVmRSS:\t  1234 kB\n"), 1234)
+    assert_eq(resident_kib(""), 0)
+}
+
+/// Answer `count` requests on `listener`.
+serve(listener: TcpListener, count: i64) {
+    for 0..count {
+        stream = @listener.accept() or return
+        _ = @stream.read_until("\r\n\r\n", 4096) or ""
+        _ = @stream.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok") or 0
+        _ = @stream.close()
+    }
+}
+
+test "a request to a server" {
+    listener = TcpListener.bind("127.0.0.1:0") or err { panic "{err}" }
+    probe = Probe{address: listener.local_addr(), request: "GET / HTTP/1.1\r\n\r\n", concurrency: 1, duration_ns: 0, pid: 0}
+    scope {
+        spawn serve(listener, 1)
+        answer = ask(probe) or "none"
+        #assert(answer.starts_with("HTTP/1.1 200 OK") && answer.ends_with("ok"))
+    }
+}
+
+test "without a server there is no result" {
+    probe = Probe{address: "127.0.0.1:1", request: "", concurrency: 2, duration_ns: 20000000, pid: 0}
+    #assert_err(run_probe(probe))
+}

@@ -1,0 +1,269 @@
+// A log analyzer: what went wrong in a million lines, and how slow was it?
+//
+// Run:  super run examples/03_log_analyzer/        (makes its own million lines; -- --lines N for another number)
+//       super run examples/03_log_analyzer/ -- --file server.log
+// Test: super test examples/03_log_analyzer/
+//
+// A line looks like `2026-01-01T00:00:07.123Z ERROR api 503 187ms upstream timeout`.
+
+use std.cli.cmd
+use std.core.str
+use std.io.fs
+use std.math.rand
+
+WORKERS = 16
+LINES_PER_CHUNK = 2000
+/// Slower answers count as slow, and latencies from `LONGEST` on share the last place of the histogram.
+SLOW_MS = 500
+LONGEST = 5000
+
+LEVELS = ["INFO", "WARN", "ERROR"]
+SERVICES = ["api", "auth", "billing", "search"]
+REASONS = ["upstream timeout", "connection reset", "out of memory"]
+
+/// Twelve requests, a broken line and an empty one: few enough to count by hand.
+Sample = embed "assets/sample.log"
+
+/// What became of a request.
+Status = {
+    Fine
+    Slow(ms: i64)
+    Failed(code: i64, reason: str)
+
+    failed(self) : bool {
+        when self {
+            Status.Failed => true
+            else => false
+        }
+    }
+}
+
+Record = {
+    level: str
+    service: str
+    ms: i64
+    status: Status
+}
+
+parse(line: str) : Record! {
+    parts = split(line, " ")
+    ensure len(parts) >= 5 && LEVELS.contains(parts[1]) && ends_with(parts[4], "ms") else { fail "not a log line: {line}" }
+    code = parse_int(parts[3]) or err { fail err }
+    ms = parse_int(strip_suffix(parts[4], "ms")) or err { fail err }
+    status = Status.Fine
+    if ms > SLOW_MS { status = Status.Slow(ms) }
+    if code >= 500 { status = Status.Failed(code, join(parts[5..len(parts)], " ")) }
+    Record.{level: parts[1], service: parts[2], ms, status}
+}
+
+/// The counts of some part of a log. Those of two parts add up to those of both.
+Tally = {
+    lines: i64 = 0
+    malformed: i64 = 0
+    slow: i64 = 0
+    levels: _ = {}
+    services: _ = {}
+    reasons: _ = {}
+    /// How many answers took that many milliseconds.
+    latency: _ = [0; LONGEST + 1]
+
+    of(text: str) : Tally {
+        rows = lines(text).keep(it != "")
+        records = rows.map(parse(it) or none).keep(it != none)
+        tally = Tally{lines: len(rows), malformed: len(rows) - len(records)}
+        by_level, by_service = records.group_by(it.level), records.group_by(it.service)
+        for by_level.keys() { tally.levels[it] = len(by_level[it]) }
+        for by_service.keys() { tally.services[it] = len(by_service[it]) }
+        for records {
+            tally.latency[it.ms < LONGEST ? it.ms : LONGEST] += 1
+            when it.status {
+                Status.Fine => {}
+                Status.Slow => tally.slow += 1
+                Status.Failed { reason } => @add(@tally.reasons, reason, 1)
+            }
+        }
+        tally
+    }
+
+    join(@self, other: Tally) {
+        self.lines += other.lines
+        self.malformed += other.malformed
+        self.slow += other.slow
+        for other.levels.keys() { @add(@self.levels, it, other.levels[it]) }
+        for other.services.keys() { @add(@self.services, it, other.services[it]) }
+        for other.reasons.keys() { @add(@self.reasons, it, other.reasons[it]) }
+        for other.latency { self.latency[index] += it }
+    }
+
+    /// The time that `percent` of the answers did not exceed.
+    percentile(self, percent: f64) : i64 {
+        left = (self.latency.sum() * percent / 100.0).ceil()
+        for self.latency {
+            left -= it
+            if left <= 0 { return index }
+        }
+        LONGEST
+    }
+
+    report(self) {
+        print("{self.lines} lines, {self.malformed} malformed")
+        table("by level", self.levels)
+        table("by service", self.services)
+        table("why requests failed", self.reasons)
+        print("{self.slow} answers took longer than {SLOW_MS} ms")
+        print("latency: p50 {self.percentile(50.0)} ms, p95 {self.percentile(95.0)} ms, p99 {self.percentile(99.0)} ms")
+    }
+}
+
+/// Add `n` to `counts[key]`.
+add(@counts: _, key: str, n: i64) { counts[key] = (counts[key] or 0) + n }
+
+table(title: str, counts: _) {
+    print(title)
+    names = counts.keys()
+    @names.sort()
+    for names { print("  " + pad_right(it, 20, " ") + pad_left("{counts[it]}", 9, " ")) }
+}
+
+// --- the log ---
+
+/// `count` lines from line `start` on. They depend on nothing else, so it does not matter which
+/// worker makes them.
+make_lines(start: i64, count: i64) : str {
+    rng = Rng.new(start)
+    rows = []
+    for at in start..start + count {
+        seconds = at / 1000
+        clock = [seconds / 3600 % 24, seconds / 60 % 60, seconds % 60].map(pad_left("{it}", 2, "0"))
+        time = "2026-01-01T" + join(clock, ":") + "." + pad_left("{at % 1000}", 3, "0") + "Z"
+        // Most answers are fast, and few take very long.
+        ms = (15.0 / @rng.float_range(0.004, 1.0)).to_int()
+        level, code, why = ms > SLOW_MS ? "WARN" : "INFO", 200, ""
+        if @rng.chance(0.02) { level, code, why = "ERROR", 503, " " + REASONS[@rng.range(0, len(REASONS))] }
+        row = "{time} {level} {SERVICES[@rng.range(0, len(SERVICES))]} {code} {ms}ms{why}"
+        // Now and then the writer was interrupted.
+        @rows.push(@rng.chance(0.001) ? row[0..30] : row)
+    }
+    join(rows, "\n")
+}
+
+// --- the workers ---
+
+/// Work for one worker: lines that it makes, or that came from a file.
+Chunk = {
+    Made(start: i64, count: i64)
+    Read(text: str)
+}
+
+count_chunks(chunks: chan[Chunk]) : Tally {
+    tally = Tally{}
+    for chunk in chunks {
+        when chunk {
+            Chunk.Made { start, count } => @tally.join(Tally.of(make_lines(start, count)))
+            Chunk.Read { text } => @tally.join(Tally.of(text))
+        }
+    }
+    tally
+}
+
+/// Add up what the workers count in the chunks that `feed` sends.
+analyze(feed: _) : Tally {
+    // Few chunks wait at a time, so memory does not grow with the number of lines.
+    chunks = chan[Chunk](WORKERS)
+    total = Tally{}
+    scope {
+        workers = []
+        for 0..WORKERS { @workers.push(spawn count_chunks(chunks)) }
+        feed(chunks)
+        chunks.close()
+        for workers { @total.join(await it) }
+    }
+    total
+}
+
+analyze_made(count: i64) : Tally {
+    analyze(|chunks| {
+        for 0..(count + LINES_PER_CHUNK - 1) / LINES_PER_CHUNK {
+            start = it * LINES_PER_CHUNK
+            chunks.send(Chunk.Made(start, i_min(LINES_PER_CHUNK, count - start)))
+        }
+    })
+}
+
+/// `text` in pieces of at most `size` bytes that end where a line does; a longer line stays whole.
+pieces(text: str, size: i64) : _ {
+    ensure byte_len(text) > size else { return [text] }
+    // Halves of halves: so a long text is copied a few times, not once for every piece.
+    newline = byte_find_from(text, "\n", byte_len(text) / 2)
+    if newline < 0 || newline + 1 == byte_len(text) { newline = byte_find(text, "\n") }
+    ensure newline >= 0 && newline + 1 < byte_len(text) else { return [text] }
+    pieces(byte_slice(text, 0, newline + 1), size) + pieces(byte_slice(text, newline + 1, byte_len(text)), size)
+}
+
+analyze_text(text: str, size: i64) : Tally {
+    analyze(|chunks| { for pieces(text, size) { chunks.send(Chunk.Read(it)) } })
+}
+
++main() {
+    command = Command.new("log_analyzer")
+        .opt("file", "f", "FILE", "", "the log to read; without it the program makes one", false)
+        .opt("lines", "n", "N", "1000000", "how many lines to make", false).as_int()
+    options = command.parse_cli() or err { return print("{err}") }
+    if options.help { return print(command.help()) }
+    path = options.get("file")
+    if path == "" { return analyze_made(options.get_int("lines", 1000000)).report() }
+    text = io_read_file(path) or err { return print("cannot read {path}: {err}") }
+    analyze_text(text, 100000).report()
+}
+
+// --- tests ---
+
+test "a line is parsed into what became of the request" {
+    fine = parse("2026-01-01T00:00:00.001Z INFO api 200 500ms") or err { panic "{err}" }
+    assert_eq(fine, Record{level: "INFO", service: "api", ms: 500, status: Status.Fine})
+    slow = parse("2026-01-01T00:00:00.001Z WARN api 200 501ms") or err { panic "{err}" }
+    assert_eq(slow.status, Status.Slow(501))
+    failed = parse("2026-01-01T00:00:00.001Z ERROR auth 503 9000ms out of memory") or err { panic "{err}" }
+    assert_eq(failed.status, Status.Failed(503, "out of memory"))
+    for ["", "INFO api 200 5ms", "T DEBUG api 200 5ms", "T INFO api two 5ms", "T INFO api 200 5s", "T INFO api 200 ms"] {
+        #assert_err(parse(it))
+    }
+}
+
+test "the sample has the counts that one gets by hand" {
+    for size in [1, 100, 100000] {
+        tally = analyze_text(Sample, size)
+        assert_eq([tally.lines, tally.malformed, tally.slow], [13, 1, 2])
+        assert_eq(tally.levels, {INFO: 7, ERROR: 3, WARN: 2})
+        assert_eq(tally.services, {api: 7, auth: 2, billing: 1, search: 2})
+        assert_eq(tally.reasons, {"upstream timeout": 2, "out of memory": 1})
+        // 10 20 30 40 50 60 | 70 80 500 501 700 and 9000, which counts as 5000.
+        assert_eq([tally.percentile(50.0), tally.percentile(75.0), tally.percentile(100.0)], [60, 500, 5000])
+    }
+}
+
+test "a made log has the counts that searching its text gives" {
+    text = join((0..7).map(make_lines(it * LINES_PER_CHUNK, it < 6 ? LINES_PER_CHUNK : 345)), "\n")
+    tally = analyze_made(12345)
+    assert_eq(tally.lines, 12345)
+    #assert(tally.malformed > 0)
+    assert_eq(tally.levels["ERROR"], REASONS.map(count(text, it)).sum())
+    for name in SERVICES { assert_eq(tally.services[name], count(text, " {name} 200 ") + count(text, " {name} 503 ")) }
+    for why in REASONS { assert_eq(tally.reasons[why], count(text, why)) }
+    // The same log from a text, in chunks of other sizes.
+    assert_eq(analyze_text(text, 50000), tally)
+}
+
+test "percentiles are those of the sorted latencies" {
+    text = make_lines(0, 10000)
+    tally = Tally.of(text)
+    all = []
+    for line in lines(text) {
+        record = parse(line) or { continue }
+        @all.push(i_min(record.ms, LONGEST))
+    }
+    @all.sort()
+    for percent in [1, 50, 95, 99, 100] {
+        assert_eq(tally.percentile(percent * 1.0), all[(len(all) * percent + 99) / 100 - 1])
+    }
+}

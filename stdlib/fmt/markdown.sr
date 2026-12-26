@@ -1,0 +1,2520 @@
+//! std.fmt.markdown — Markdown to a document tree, to safe HTML, and to plain text
+//!
+//! Import with:
+//!   use std.fmt.markdown
+//!
+//!   doc = Markdown.parse("# Hello\n\nSome *text* with a [link](/a).")
+//!   page = doc.to_html()                                  // raw HTML escaped, unsafe URLs dropped
+//!   page = doc.to_html_with(HtmlOptions.{raw_html: true}) // for text that you trust
+//!   words = doc.to_text()                                 // without any marks
+//!   for doc.blocks { when it { MdBlock.Heading { level, inlines } => … else => {} } }
+//!
+//! Every text is a document, so parsing never fails. The rules are those of CommonMark 0.31, and from
+//! GitHub Flavored Markdown those for tables, strikethrough and task lists. The differences are:
+//! - Of the named entities only those of HTML 4 and `&apos;` are known. All numeric ones are.
+//! - Bare addresses such as `www.example.com` are no links; `<https://example.com>` is one.
+//! - Block quotes and lists nest to a depth of `MD_MAX_DEPTH`, lists counting twice; deeper marks are
+//!   ordinary text. Emphasis, links and images that lie deeper lose their marks and keep their text.
+//! - Labels of references are compared without regard to case for the Latin, Greek, Cyrillic and
+//!   Armenian alphabets.
+//!
+//! The time to parse is about proportional to the length of the text, for hostile texts too.
+
+/// How deeply blocks, and in them emphasis, links and images, may be nested.
++MD_MAX_DEPTH = 100
+
+/// Empty cells that a table may get because rows are too short; afterwards it ends.
+MAX_PADDING = 100000
+/// Longest label of a reference, in bytes.
+MAX_LABEL = 999
+/// Parentheses that may be nested in the address of a link.
+MAX_PARENS = 32
+
+TAB = 9
+LF = 10
+CR = 13
+SPACE = 32
+BANG = 33
+QUOTE = 34
+HASH = 35
+AMP = 38
+APOSTROPHE = 39
+PAREN = 40
+PAREN_END = 41
+STAR = 42
+PLUS = 43
+DASH = 45
+DOT = 46
+SLASH = 47
+COLON = 58
+LESS = 60
+EQUALS = 61
+GREATER = 62
+QUESTION = 63
+BRACKET = 91
+BACKSLASH = 92
+BRACKET_END = 93
+UNDERSCORE = 95
+BACKTICK = 96
+PIPE = 124
+TILDE = 126
+
+// --- the document -------------------------------------------------------------------------
+
+/// Where the text of a table column stands.
++MdAlign = {
+    Unset
+    Left
+    Center
+    Right
+}
+
+/// An entry of a list.
++MdItem = {
+    /// What the entry holds.
+    blocks: [MdBlock]
+    /// For an entry of a task list, whether it is ticked.
+    done: bool?
+}
+
+/// A block of a document.
++MdBlock = {
+    /// A heading with a level from 1 to 6.
+    Heading(level: i64, inlines: [MdInline])
+    /// A paragraph.
+    Paragraph(inlines: [MdInline])
+    /// A block quote.
+    Quote(blocks: [MdBlock])
+    /// A list with bullets. The entries of a tight one have no blank lines between them.
+    Bullets(items: [MdItem], tight: bool)
+    /// A numbered list, and the number of its first entry.
+    Numbered(start: i64, items: [MdItem], tight: bool)
+    /// A code block. The first word of `info` usually names the language.
+    CodeBlock(info: str, text: str)
+    /// Raw HTML as it stands in the text.
+    HtmlBlock(text: str)
+    /// A thematic break.
+    Rule
+    /// A table. Every row has as many cells as `head`.
+    Table(aligns: [MdAlign], head: [[MdInline]], rows: [[[MdInline]]])
+}
+
+/// A part of a line.
++MdInline = {
+    /// Ordinary text.
+    Text(text: str)
+    /// A code span.
+    Code(text: str)
+    /// Emphasis, usually italic.
+    Emphasis(inlines: [MdInline])
+    /// Strong emphasis, usually bold.
+    Strong(inlines: [MdInline])
+    /// Text that is struck out.
+    Strike(inlines: [MdInline])
+    /// A link. `title` is "" when there is none.
+    Link(url: str, title: str, inlines: [MdInline])
+    /// An image, and in `inlines` the text that stands for it.
+    Image(url: str, title: str, inlines: [MdInline])
+    /// A raw HTML tag as it stands in the text.
+    HtmlTag(text: str)
+    /// The end of a line inside a paragraph.
+    SoftBreak
+    /// A line break that was asked for.
+    HardBreak
+}
+
+/// How to write HTML.
++HtmlOptions = {
+    /// Raw HTML is written as it is, not escaped. Only for texts that you trust, since it may hold
+    /// scripts. Defaults to `false`.
+    raw_html: bool = false
+}
+
+/// `Markdown` is a parsed document.
++Markdown = {
+    /// The blocks from the first to the last.
+    blocks: [MdBlock]
+
+    /// Reads a document. Any text is one.
+    parse(text: str) : Markdown {
+        clean = without_nul(text)
+        p = BlockParser.{text: clean, src: host.sys_str_to_bytes(clean)}
+        @p.run()
+        builder = Builder.{steps: p.steps, loose: p.loose, links: p.links}
+        Markdown.{blocks: @builder.blocks()}
+    }
+
+    /// The document as HTML that is safe to put into a page: raw HTML is escaped, and links and
+    /// images lose addresses that begin with `javascript:`, `vbscript:` or `data:`.
+    to_html(self) : str => self.to_html_with(HtmlOptions.{})
+
+    /// Like `to_html`, with options.
+    to_html_with(self, options: HtmlOptions) : str {
+        out: [str] = []
+        put_blocks(@out, self.blocks, options)
+        joined(out)
+    }
+
+    /// The text of the document without marks, for example for a search index. Blocks are divided by
+    /// a blank line, entries of tight lists by a line feed, and cells of tables by a tab. List entries
+    /// keep `-` or their number. An image is its text, and raw HTML is left out.
+    to_text(self) : str => blocks_text(self.blocks, false)
+}
+
+joined(parts: [str]) : str {
+    out = ""
+    for parts { out += it }
+    out
+}
+
+/// `text` with U+FFFD for the character U+0000, as the specification asks.
+without_nul(text: str) : str {
+    nul = host.sys_chr(0)
+    at = host.sys_byte_find(text, nul, 0)
+    if at < 0 { return text }
+    out = ""
+    from = 0
+    while at >= 0 {
+        out += host.sys_byte_slice(text, from, at) + "\u{fffd}"
+        from = at + 1
+        at = host.sys_byte_find(text, nul, from)
+    }
+    out + host.sys_byte_slice(text, from, len(text))
+}
+
+// --- characters ---------------------------------------------------------------------------
+
+is_digit(c: i64) : bool => c >= 48 && c <= 57
+
+is_letter(c: i64) : bool => (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+
+is_ascii_punct(c: i64) : bool => (c >= 33 && c <= 47) || (c >= 58 && c <= 64) || (c >= 91 && c <= 96) || (c >= 123 && c <= 126)
+
+is_blank_byte(c: i64) : bool => c == SPACE || (c >= TAB && c <= CR)
+
+/// The first place from `at` on that holds neither a space nor a tab.
+skip_spaces(src: [i64], at: i64, end: i64) : i64 {
+    i = at
+    while i < end && (src[i] == 32 || src[i] == 9) { i += 1 }
+    i
+}
+
+/// Like `skip_spaces`, over the ends of lines, too.
+skip_white(src: [i64], at: i64, end: i64) : i64 {
+    i = at
+    while i < end && (src[i] == 32 || (src[i] >= 9 && src[i] <= 13)) { i += 1 }
+    i
+}
+
+/// The place behind the last character before `end` that is neither a space nor a tab.
+trimmed_end(src: [i64], at: i64, end: i64) : i64 {
+    i = end
+    while i > at && (src[i - 1] == 32 || (src[i - 1] >= 9 && src[i - 1] <= 13)) { i -= 1 }
+    i
+}
+
+/// The place behind the bytes equal to `mark` that begin at `at`.
+run_end(src: [i64], at: i64, end: i64, mark: i64) : i64 {
+    i = at
+    while i < end && src[i] == mark { i += 1 }
+    i
+}
+
+/// The place of the end of the line.
+line_end(src: [i64], at: i64) : i64 {
+    n = len(src)
+    i = at
+    while i < n && src[i] != 10 && src[i] != 13 { i += 1 }
+    i
+}
+
+/// The code point that ends before `at`, or a line feed at the beginning.
+char_before(text: str, src: [i64], at: i64) : i64 {
+    if at == 0 { return LF }
+    from = at - 1
+    while from > 0 && (src[from] & 0xC0) == 0x80 { from -= 1 }
+    host.sys_ord(host.sys_byte_slice(text, from, at))
+}
+
+/// The code point that begins at `at`, or a line feed at the end.
+char_after(text: str, src: [i64], at: i64) : i64 {
+    if at >= len(src) { return LF }
+    if src[at] < 128 { return src[at] }
+    end = at + 1
+    while end < len(src) && (src[end] & 0xC0) == 0x80 { end += 1 }
+    host.sys_ord(host.sys_byte_slice(text, at, end))
+}
+
+is_space_char(c: i64) : bool => is_blank_byte(c) || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x202F || c == 0x205F || c == 0x3000
+
+/// Is `c` punctuation or a symbol, general category P or S?
+is_punct_char(c: i64) : bool {
+    if c < 128 { return is_ascii_punct(c) }
+    low = 0
+    high = len(PUNCTUATION) / 2
+    while low < high {
+        middle = (low + high) / 2
+        if PUNCTUATION[2 * middle + 1] < c { low = middle + 1 } else { high = middle }
+    }
+    2 * low < len(PUNCTUATION) && PUNCTUATION[2 * low] <= c
+}
+
+/// `text` in lower case, as far as its letters are ASCII.
+ascii_lower(text: str) : str {
+    data = host.sys_str_to_bytes(text)
+    for data {
+        if it >= 65 && it <= 90 { data[index] = it + 32 }
+    }
+    host.sys_bytes_to_str(data)
+}
+
+/// The label of a reference in the form in which labels are compared.
+label_key(label: str) : str {
+    out = ""
+    gap = false
+    for label {
+        c = host.sys_ord(it)
+        if is_blank_byte(c) {
+            gap = true
+            continue
+        }
+        if gap && out != "" { out += " " }
+        gap = false
+        out += c < 65 ? it : folded(c, it)
+    }
+    out
+}
+
+/// The letter `c`, which is `text`, without its case.
+folded(c: i64, text: str) : str {
+    if c == 0xDF || c == 0x1E9E { return "ss" }
+    even = (c & 1) == 0
+    to = c
+    if c <= 90 || (c >= 0xC0 && c <= 0xDE && c != 0xD7) || (c >= 0x391 && c <= 0x3AB) || (c >= 0x410 && c <= 0x42F) {
+        to = c + 32
+    } else if (c >= 0x100 && c <= 0x137 && c != 0x130 && c != 0x131) || (c >= 0x14A && c <= 0x177) || (c >= 0x460 && c <= 0x481) || (c >= 0x48A && c <= 0x4BF) || (c >= 0x4D0 && c <= 0x52F) || (c >= 0x1E00 && c <= 0x1E95) || (c >= 0x1EA0 && c <= 0x1EFF) {
+        if even { to = c + 1 }
+    } else if (c >= 0x139 && c <= 0x148) || (c >= 0x179 && c <= 0x17E) || (c >= 0x4C1 && c <= 0x4CE) {
+        if !even { to = c + 1 }
+    } else if c == 0x178 {
+        to = 0xFF
+    } else if c == 0x3C2 {
+        to = 0x3C3
+    } else if c == 0x386 {
+        to = 0x3AC
+    } else if c >= 0x388 && c <= 0x38A {
+        to = c + 37
+    } else if c == 0x38C {
+        to = 0x3CC
+    } else if c == 0x38E || c == 0x38F {
+        to = c + 63
+    } else if c >= 0x400 && c <= 0x40F {
+        to = c + 80
+    } else if c >= 0x531 && c <= 0x556 {
+        to = c + 48
+    }
+    to == c ? text : host.sys_chr(to)
+}
+
+// --- escapes and entities -----------------------------------------------------------------
+
+/// Something read from a text, and the place behind it.
+Taken = {
+    text: str
+    end: i64
+}
+
+/// The entity at `at`, where `&` stands, or none.
+entity_at(text: str, src: [i64], at: i64) : Taken? {
+    n = len(src)
+    i = at + 1
+    if i < n && src[i] == HASH {
+        i += 1
+        hex = i < n && (src[i] == 120 || src[i] == 88)
+        if hex { i += 1 }
+        from = i
+        code = 0
+        while i < n && i - from < (hex ? 6 : 7) {
+            c = src[i]
+            digit = is_digit(c) ? c - 48 : (hex && c >= 97 && c <= 102 ? c - 87 : (hex && c >= 65 && c <= 70 ? c - 55 : -1))
+            if digit < 0 { break }
+            code = code * (hex ? 16 : 10) + digit
+            i += 1
+        }
+        if i == from || i >= n || src[i] != 59 { return none }
+        if code == 0 || code > 0x10FFFF || (code >= 0xD800 && code < 0xE000) { code = 0xFFFD }
+        return Taken.{text: host.sys_chr(code), end: i + 1}
+    }
+    while i < n && i - at < 10 && (is_letter(src[i]) || is_digit(src[i])) { i += 1 }
+    if i >= n || src[i] != 59 { return none }
+    code = ENTITIES[host.sys_byte_slice(text, at + 1, i)] or return none
+    Taken.{text: host.sys_chr(code), end: i + 1}
+}
+
+/// `text` with its entities and backslash escapes replaced.
+unescaped(text: str) : str {
+    if host.sys_byte_find(text, "\\", 0) < 0 && host.sys_byte_find(text, "&", 0) < 0 { return text }
+    src = host.sys_str_to_bytes(text)
+    n = len(src)
+    out = ""
+    from = 0
+    i = 0
+    while i < n {
+        if src[i] == BACKSLASH && i + 1 < n && is_ascii_punct(src[i + 1]) {
+            out += host.sys_byte_slice(text, from, i)
+            from = i + 1
+            i += 2
+            continue
+        }
+        if src[i] == AMP {
+            found = entity_at(text, src, i)
+            if found != none {
+                out += host.sys_byte_slice(text, from, i) + found.text
+                i = found.end
+                from = i
+                continue
+            }
+        }
+        i += 1
+    }
+    out + host.sys_byte_slice(text, from, n)
+}
+
+// --- parts of links -----------------------------------------------------------------------
+
+/// Where a link leads.
+Target = {
+    url: str
+    title: str
+}
+
+/// The place behind the `]` that ends the label whose `[` stands at `at`, or -1.
+label_end(src: [i64], at: i64) : i64 {
+    n = len(src)
+    i = at + 1
+    empty = true
+    while i < n && i - at <= MAX_LABEL + 1 {
+        c = src[i]
+        if c == 93 { return empty ? -1 : i + 1 }
+        if c == 91 { return -1 }
+        if c != 32 && (c < 9 || c > 13) { empty = false }
+        i += c == 92 && i + 1 < n && is_ascii_punct(src[i + 1]) ? 2 : 1
+    }
+    -1
+}
+
+/// The address that begins at `at`, or none. It may be empty.
+address_at(text: str, src: [i64], at: i64) : Taken? {
+    n = len(src)
+    i = at
+    if i < n && src[i] == LESS {
+        i += 1
+        while i < n && src[i] != 62 {
+            if src[i] == 10 || src[i] == 13 || src[i] == 60 { return none }
+            i += src[i] == 92 && i + 1 < n && is_ascii_punct(src[i + 1]) ? 2 : 1
+        }
+        if i >= n { return none }
+        return Taken.{text: unescaped(host.sys_byte_slice(text, at + 1, i)), end: i + 1}
+    }
+    depth = 0
+    while i < n {
+        c = src[i]
+        if c <= 32 || c == 127 { break }
+        if c == 92 && i + 1 < n && is_ascii_punct(src[i + 1]) {
+            i += 2
+            continue
+        }
+        if c == 40 {
+            depth += 1
+            if depth > MAX_PARENS { return none }
+        }
+        if c == 41 {
+            if depth == 0 { break }
+            depth -= 1
+        }
+        i += 1
+    }
+    if depth > 0 { return none }
+    Taken.{text: unescaped(host.sys_byte_slice(text, at, i)), end: i}
+}
+
+/// The title that begins at `at`, or none.
+title_at(text: str, src: [i64], at: i64) : Taken? {
+    n = len(src)
+    if at >= n { return none }
+    open = src[at]
+    if open != QUOTE && open != APOSTROPHE && open != PAREN { return none }
+    close = open == PAREN ? PAREN_END : open
+    i = at + 1
+    while i < n && src[i] != close {
+        if src[i] == open { return none }
+        i += src[i] == 92 && i + 1 < n && is_ascii_punct(src[i + 1]) ? 2 : 1
+    }
+    if i >= n { return none }
+    Taken.{text: unescaped(host.sys_byte_slice(text, at + 1, i)), end: i + 1}
+}
+
+/// A definition of a reference.
+Definition = {
+    label: str
+    target: Target
+    end: i64
+}
+
+/// The definition `[label]: address "title"` that begins at `at`, or none.
+definition_at(text: str, src: [i64], at: i64) : Definition? {
+    n = len(src)
+    if at >= n || src[at] != BRACKET { return none }
+    after = label_end(src, at)
+    if after < 0 || after >= n || src[after] != COLON { return none }
+    label = host.sys_byte_slice(text, at + 1, after - 1)
+    from = skip_white(src, after + 1, n)
+    if from >= n { return none }
+    address = address_at(text, src, from) or return none
+    if address.end == from { return none }
+    // The title needs space before it and nothing behind it; else a line may end here instead.
+    begin = skip_white(src, address.end, n)
+    title = begin > address.end ? title_at(text, src, begin) : none
+    if title != none {
+        end = skip_spaces(src, title.end, n)
+        if end >= n || src[end] == LF {
+            return Definition.{label, target: Target.{url: address.text, title: title.text}, end: end < n ? end + 1 : n}
+        }
+    }
+    end = skip_spaces(src, address.end, n)
+    if end < n && src[end] != LF { return none }
+    Definition.{label, target: Target.{url: address.text, title: ""}, end: end < n ? end + 1 : n}
+}
+
+// --- raw HTML -----------------------------------------------------------------------------
+
+/// The place behind the tag `<a …>` or `</a>` that begins at `at` and ends before `end`, or -1.
+tag_end(src: [i64], at: i64, end: i64) : i64 {
+    i = at + 1
+    closing = i < end && src[i] == 47
+    if closing { i += 1 }
+    if i >= end || !is_letter(src[i]) { return -1 }
+    while i < end && (is_letter(src[i]) || is_digit(src[i]) || src[i] == 45) { i += 1 }
+    if closing {
+        i = skip_white(src, i, end)
+        return i < end && src[i] == 62 ? i + 1 : -1
+    }
+    while i < end {
+        from = i
+        i = skip_white(src, i, end)
+        if i >= end { return -1 }
+        c = src[i]
+        if c == 62 { return i + 1 }
+        if c == 47 { return i + 1 < end && src[i + 1] == 62 ? i + 2 : -1 }
+        // An attribute, with space before it.
+        if i == from || !(is_letter(c) || c == 95 || c == 58) { return -1 }
+        while i < end && (is_letter(src[i]) || is_digit(src[i]) || src[i] == 95 || src[i] == 58 || src[i] == 46 || src[i] == 45) { i += 1 }
+        value = skip_white(src, i, end)
+        if value >= end || src[value] != 61 { continue }
+        i = skip_white(src, value + 1, end)
+        if i >= end { return -1 }
+        quote = src[i]
+        if quote == 34 || quote == 39 {
+            i += 1
+            while i < end && src[i] != quote { i += 1 }
+            if i >= end { return -1 }
+            i += 1
+            continue
+        }
+        from = i
+        while i < end && src[i] > 32 && src[i] != 34 && src[i] != 39 && src[i] != 60 && src[i] != 61 && src[i] != 62 && src[i] != 96 { i += 1 }
+        if i == from { return -1 }
+    }
+    -1
+}
+
+/// The seven ways in which an HTML block may begin at `at`, by their numbers in the specification,
+/// or 0. `whole_tag` allows the last one, which cannot follow the text of a paragraph.
+html_start(text: str, src: [i64], at: i64, end: i64, whole_tag: bool) : i64 {
+    i = at + 1
+    if i >= end { return 0 }
+    if src[i] == QUESTION { return 3 }
+    if src[i] == BANG {
+        if host.sys_byte_match_at(text, "<!--", at) { return 2 }
+        if host.sys_byte_match_at(text, "<![CDATA[", at) { return 5 }
+        return i + 1 < end && is_letter(src[i + 1]) ? 4 : 0
+    }
+    closing = src[i] == SLASH
+    if closing { i += 1 }
+    from = i
+    while i < end && i - from < 12 && (is_letter(src[i]) || is_digit(src[i])) { i += 1 }
+    name = ascii_lower(host.sys_byte_slice(text, from, i))
+    ends = i >= end || src[i] == SPACE || src[i] == TAB || src[i] == GREATER
+    verbatim = name == "pre" || name == "script" || name == "style" || name == "textarea"
+    if verbatim && ends && !closing { return 1 }
+    if ends || (src[i] == SLASH && i + 1 < end && src[i + 1] == GREATER) {
+        if (HTML_BLOCKS[name] or 0) == 1 { return 6 }
+    }
+    if !whole_tag { return 0 }
+    after = tag_end(src, at, end)
+    after > 0 && !(verbatim && !closing) && skip_spaces(src, after, end) == end ? 7 : 0
+}
+
+/// Does a line end the HTML block that began in the way `kind`?
+html_stops(kind: i64, line: str) : bool {
+    if kind == 2 { return host.sys_byte_find(line, "-->", 0) >= 0 }
+    if kind == 3 { return host.sys_byte_find(line, "?>", 0) >= 0 }
+    if kind == 4 { return host.sys_byte_find(line, ">", 0) >= 0 }
+    if kind == 5 { return host.sys_byte_find(line, "]]>", 0) >= 0 }
+    if kind != 1 || host.sys_byte_find(line, "</", 0) < 0 { return false }
+    low = ascii_lower(line)
+    for ["</pre>", "</script>", "</style>", "</textarea>"] {
+        if host.sys_byte_find(low, it, 0) >= 0 { return true }
+    }
+    false
+}
+
+// --- lines of blocks ----------------------------------------------------------------------
+
+/// The mark that begins an entry of a list.
+ListMark = {
+    /// `-`, `+` or `*`, and for numbers the character behind them.
+    mark: i64
+    /// The number, or -1.
+    number: i64
+    /// Length in bytes.
+    width: i64
+}
+
+list_mark(src: [i64], at: i64, end: i64) : ListMark? {
+    i = at
+    number = -1
+    if is_digit(src[i]) {
+        number = 0
+        while i < end && is_digit(src[i]) && i - at < 10 {
+            number = number * 10 + src[i] - 48
+            i += 1
+        }
+        if i - at > 9 || i >= end || (src[i] != DOT && src[i] != PAREN_END) { return none }
+    } else if src[i] != DASH && src[i] != PLUS && src[i] != STAR {
+        return none
+    }
+    if i + 1 < end && src[i + 1] != SPACE && src[i + 1] != TAB { return none }
+    ListMark.{mark: src[i], number, width: i + 1 - at}
+}
+
+/// Is the line from `at` on a thematic break?
+is_rule(src: [i64], at: i64, end: i64) : bool {
+    mark = src[at]
+    if mark != 42 && mark != 45 && mark != 95 { return false }
+    count = 0
+    i = at
+    while i < end {
+        c = src[i]
+        if c == mark { count += 1 } else if c != 32 && c != 9 { return false }
+        i += 1
+    }
+    count >= 3
+}
+
+/// The columns that the line `|---|:-:|` declares, or none.
+delimiter_row(text: str) : [MdAlign]? {
+    aligns: [MdAlign] = []
+    for split_cells(text) {
+        src = host.sys_str_to_bytes(it)
+        n = len(src)
+        if n == 0 { return none }
+        left = src[0] == COLON
+        right = n > 1 && src[n - 1] == COLON
+        from = left ? 1 : 0
+        to = right ? n - 1 : n
+        if from >= to || run_end(src, from, to, DASH) != to { return none }
+        @aligns.push(left && right ? MdAlign.Center : (left ? MdAlign.Left : (right ? MdAlign.Right : MdAlign.Unset)))
+    }
+    if len(aligns) == 0 { return none }
+    aligns
+}
+
+/// The cells of a row, trimmed, with `|` for `\|`.
+split_cells(line: str) : [str] {
+    src = host.sys_str_to_bytes(line)
+    end = trimmed_end(src, 0, len(src))
+    at = skip_spaces(src, 0, end)
+    if at < end && src[at] == PIPE { at += 1 }
+    cells: [str] = []
+    cell = ""
+    from = at
+    while at < end {
+        // Whatever stands before the backslash, even another one.
+        if src[at] == BACKSLASH && at + 1 < end && src[at + 1] == PIPE {
+            cell += host.sys_byte_slice(line, from, at)
+            from = at + 1
+            at += 2
+            continue
+        }
+        if src[at] == PIPE {
+            @cells.push(trimmed(cell + host.sys_byte_slice(line, from, at)))
+            cell = ""
+            from = at + 1
+        }
+        at += 1
+    }
+    if from < end { @cells.push(trimmed(cell + host.sys_byte_slice(line, from, end))) }
+    cells
+}
+
+trimmed(text: str) : str {
+    src = host.sys_str_to_bytes(text)
+    from = skip_white(src, 0, len(src))
+    host.sys_byte_slice(text, from, trimmed_end(src, from, len(src)))
+}
+
+// --- blocks -------------------------------------------------------------------------------
+
+/// What the lines say, in the order of the document. `Quote`, `List` and `Item` reach to their
+/// `End`. Paragraphs and headings are read further when all definitions are known.
+Step = {
+    Quote
+    List(number: i64, start: i64)
+    Item
+    End
+    Heading(level: i64, text: str)
+    Paragraph(text: str)
+    Code(info: str, text: str)
+    Html(text: str)
+    Rule
+    Table(aligns: [MdAlign], lines: [str])
+}
+
+IN_QUOTE = 1
+IN_LIST = 2
+IN_ITEM = 3
+
+/// A quote, list or entry that is not ended yet.
+Open = {
+    kind: i64
+    /// Columns before the text of an entry.
+    indent: i64 = 0
+    /// Mark of a list, as in `ListMark`.
+    mark: i64 = 0
+    /// Number of a list.
+    number: i64 = 0
+    /// Does an entry have a block already, or a list an entry?
+    filled: bool = false
+}
+
+NO_LEAF = 0
+PARAGRAPH = 1
+INDENTED = 2
+FENCED = 3
+HTML = 4
+TABLE = 5
+
+BlockParser = {
+    text: str
+    src: [i64]
+    steps: [Step] = []
+    /// For each list whether blank lines divide it.
+    loose: [bool] = []
+    links: {str: Target} = {}
+    stack: [Open] = []
+
+    /// The block without inner blocks that takes further lines.
+    leaf: i64 = 0
+    lines: [str] = []
+    /// Character and length of a fence, and the columns before it.
+    fence: i64 = 0
+    fence_len: i64 = 0
+    fence_indent: i64 = 0
+    info: str = ""
+    html: i64 = 0
+    aligns: [MdAlign] = []
+    padding: i64 = 0
+
+    /// The place in the line, its column, and the columns left of a tab that was used in part.
+    at: i64 = 0
+    column: i64 = 0
+    spare: i64 = 0
+    end: i64 = 0
+    /// The next place that holds no space, and the columns up to it.
+    first: i64 = 0
+    indent: i64 = 0
+
+    /// Was the line before blank, and behind how many opened blocks stood its last quote?
+    blank: bool = false
+    blank_quote: i64 = 0
+    /// Open blocks to which the line belongs, and whether the others are ended.
+    matched: i64 = 0
+    begun: bool = false
+
+    run(@self) {
+        src = self.src
+        n = len(src)
+        at = 0
+        while at < n {
+            end = line_end(src, at)
+            self.at = at
+            self.end = end
+            self.blank = @self.line()
+            self.blank_quote = self.quote_depth()
+            at = end + 1 < n && src[end] == CR && src[end + 1] == LF ? end + 2 : end + 1
+        }
+        @self.close_to(0)
+    }
+
+    /// How many of the matched blocks reach to the last quote among them.
+    quote_depth(self) : i64 {
+        n = self.matched < len(self.stack) ? self.matched : len(self.stack)
+        while n > 0 && self.stack[n - 1].kind != IN_QUOTE { n -= 1 }
+        n
+    }
+
+    /// Finds the next place without a space.
+    look(@self) {
+        src = self.src
+        end = self.end
+        i = self.at
+        column = self.column + self.spare
+        while i < end && (src[i] == 32 || src[i] == 9) {
+            column += src[i] == 32 ? 1 : 4 - column % 4
+            i += 1
+        }
+        self.first = i
+        self.indent = column - self.column
+    }
+
+    /// Goes to the place that `look` found.
+    skip(@self) {
+        self.at = self.first
+        self.column += self.indent
+        self.spare = 0
+        self.indent = 0
+    }
+
+    /// Goes over `count` columns of spaces and tabs.
+    advance(@self, count: i64) {
+        left = count
+        while left > 0 {
+            if self.spare > 0 {
+                step = self.spare < left ? self.spare : left
+                self.spare -= step
+                self.column += step
+                left -= step
+            } else if self.at >= self.end {
+                break
+            } else if self.src[self.at] == TAB {
+                self.spare = 4 - self.column % 4
+                self.at += 1
+            } else {
+                self.at += 1
+                self.column += 1
+                left -= 1
+            }
+        }
+        @self.look()
+    }
+
+    /// The rest of the line.
+    rest(self) : str {
+        out = ""
+        for 0..self.spare { out += " " }
+        out + host.sys_byte_slice(self.text, self.at, self.end)
+    }
+
+    /// The rest of the line without spaces before it.
+    words(self) : str => host.sys_byte_slice(self.text, self.first, self.end)
+
+    /// Reads one line, and says whether it is blank.
+    line(@self) : bool {
+        self.column = 0
+        self.spare = 0
+        self.matched = 0
+        self.begun = false
+        @self.look()
+        @self.match_open()
+        all = self.matched == len(self.stack)
+        if all && self.leaf > PARAGRAPH && self.leaf < TABLE {
+            // Blank lines in a fence say nothing about the list around it.
+            fenced = self.leaf == FENCED
+            if @self.leaf_line() { return !fenced && self.first >= self.end }
+        }
+        if self.first >= self.end {
+            @self.close_to(self.matched)
+            return true
+        }
+        in_text = all && self.leaf == PARAGRAPH
+        lazy = !all && self.leaf == PARAGRAPH
+        while self.first < self.end {
+            if self.indent > 3 {
+                if in_text || lazy { break }
+                @self.begin_leaf(INDENTED)
+                @self.advance(4)
+                self.lines = [self.rest()]
+                return false
+            }
+            if @self.begin_container(in_text) {
+                in_text = false
+                lazy = false
+                continue
+            }
+            if @self.begin_block(in_text, lazy) { return false }
+            break
+        }
+        if self.first >= self.end { return false }
+        if in_text || lazy || (all && !self.begun && self.leaf == TABLE && @self.has_room()) {
+            @self.lines.push(self.words())
+            return false
+        }
+        @self.begin_leaf(PARAGRAPH)
+        self.lines = [self.words()]
+        false
+    }
+
+    /// Finds the open blocks that go on in this line.
+    match_open(@self) {
+        while self.matched < len(self.stack) {
+            open = self.stack[self.matched]
+            if open.kind == IN_QUOTE {
+                if self.indent > 3 || self.first >= self.end || self.src[self.first] != GREATER { return }
+                @self.skip_quote_mark()
+            } else if open.kind == IN_ITEM {
+                if self.first >= self.end {
+                    // An entry may begin with one blank line, not with two.
+                    if !open.filled { return }
+                    if self.indent >= open.indent { @self.advance(open.indent) } else { @self.skip() }
+                } else if self.indent >= open.indent {
+                    @self.advance(open.indent)
+                } else {
+                    return
+                }
+            }
+            self.matched += 1
+        }
+    }
+
+    /// Goes behind `>` and the space that may follow it.
+    skip_quote_mark(@self) {
+        @self.skip()
+        self.at += 1
+        self.column += 1
+        @self.look()
+        if self.indent > 0 { @self.advance(1) }
+    }
+
+    /// Gives the line to the open code or HTML. False when that has ended before it.
+    leaf_line(@self) : bool {
+        blank = self.first >= self.end
+        if self.leaf == FENCED {
+            if !blank && self.indent <= 3 && self.src[self.first] == self.fence {
+                after = run_end(self.src, self.first, self.end, self.fence)
+                if after - self.first >= self.fence_len && skip_spaces(self.src, after, self.end) == self.end {
+                    @self.close_leaf()
+                    return true
+                }
+            }
+            @self.advance(self.indent < self.fence_indent ? self.indent : self.fence_indent)
+            @self.lines.push(self.rest())
+            return true
+        }
+        if self.leaf == INDENTED {
+            if !blank && self.indent < 4 {
+                @self.close_leaf()
+                return false
+            }
+            @self.advance(self.indent < 4 ? self.indent : 4)
+            @self.lines.push(self.rest())
+            return true
+        }
+        if blank && self.html >= 6 {
+            @self.close_leaf()
+            return false
+        }
+        @self.html_line()
+        true
+    }
+
+    html_line(@self) {
+        line = self.rest()
+        @self.lines.push(line)
+        if html_stops(self.html, line) { @self.close_leaf() }
+    }
+
+    /// Ends the blocks to which the line does not belong, before the first new one in it.
+    begin(@self) {
+        if self.begun { return }
+        self.begun = true
+        @self.close_to(self.matched)
+    }
+
+    /// Notes that a block begins in the innermost open one.
+    begin_child(@self) {
+        n = len(self.stack)
+        if n == 0 { return }
+        inner = self.stack[n - 1]
+        if inner.kind == IN_QUOTE { return }
+        // A blank line that stood in a quote further inside says nothing about this list.
+        if inner.filled && self.blank && self.blank_quote < n {
+            list = inner.kind == IN_LIST ? inner : self.stack[n - 2]
+            self.loose[list.number] = true
+        }
+        self.stack[n - 1].filled = true
+    }
+
+    /// Prepares for a block other than an entry.
+    begin_other(@self) {
+        @self.begin()
+        n = len(self.stack)
+        if n > 0 && self.stack[n - 1].kind == IN_LIST { @self.close_to(n - 1) }
+        @self.begin_child()
+    }
+
+    begin_leaf(@self, leaf: i64) {
+        @self.begin_other()
+        self.leaf = leaf
+        self.lines = []
+    }
+
+    /// Begins a quote or an entry of a list, if one stands here.
+    begin_container(@self, in_text: bool) : bool {
+        if len(self.stack) >= MD_MAX_DEPTH { return false }
+        c = self.src[self.first]
+        if c == GREATER {
+            @self.begin_other()
+            @self.steps.push(Step.Quote)
+            @self.stack.push(Open.{kind: IN_QUOTE})
+            @self.skip_quote_mark()
+            return true
+        }
+        if c != DASH && c != STAR && c != PLUS && !is_digit(c) { return false }
+        if is_rule(self.src, self.first, self.end) { return false }
+        // The line below a paragraph that consists of `-` makes it a heading.
+        if in_text && c == DASH && skip_spaces(self.src, self.first + 1, self.end) == self.end { return false }
+        found = list_mark(self.src, self.first, self.end) or return false
+        after = skip_spaces(self.src, self.first + found.width, self.end)
+        if in_text && (after == self.end || found.number > 1 || found.number == 0) { return false }
+        @self.begin_entry(found, after == self.end)
+        true
+    }
+
+    begin_entry(@self, found: ListMark, empty: bool) {
+        @self.begin()
+        n = len(self.stack)
+        // `close_to` leaves the list of an entry that has ended just now.
+        same = n > 0 && self.stack[n - 1].kind == IN_LIST && self.stack[n - 1].mark == found.mark
+        if !same {
+            @self.begin_other()
+            @self.steps.push(Step.List(len(self.loose), found.number))
+            @self.stack.push(Open.{kind: IN_LIST, mark: found.mark, number: len(self.loose)})
+            @self.loose.push(false)
+        }
+        @self.begin_child()
+        before = self.indent
+        @self.skip()
+        self.at += found.width
+        self.column += found.width
+        @self.look()
+        space = empty || self.indent > 4 ? 1 : self.indent
+        if !empty { @self.advance(space) }
+        @self.steps.push(Step.Item)
+        @self.stack.push(Open.{kind: IN_ITEM, indent: before + found.width + space})
+    }
+
+    /// Begins a block other than a quote, a list and a paragraph, if one stands here.
+    begin_block(@self, in_text: bool, lazy: bool) : bool {
+        src = self.src
+        at = self.first
+        end = self.end
+        c = src[at]
+        if c == HASH {
+            after = run_end(src, at, end, HASH)
+            if after - at < 7 && (after == end || src[after] == SPACE || src[after] == TAB) {
+                @self.begin_other()
+                @self.steps.push(Step.Heading(after - at, heading_text(self.text, src, after, end)))
+                return true
+            }
+        }
+        if c == BACKTICK || c == TILDE {
+            after = run_end(src, at, end, c)
+            if after - at > 2 && (c == TILDE || run_free(src, after, end, BACKTICK)) {
+                @self.begin_leaf(FENCED)
+                self.fence = c
+                self.fence_len = after - at
+                self.fence_indent = self.indent
+                self.info = unescaped(trimmed(host.sys_byte_slice(self.text, after, end)))
+                return true
+            }
+        }
+        if c == LESS {
+            kind = html_start(self.text, src, at, end, !in_text && !lazy)
+            if kind > 0 {
+                @self.begin_leaf(HTML)
+                self.html = kind
+                @self.html_line()
+                return true
+            }
+        }
+        if in_text && (c == EQUALS || c == DASH) && skip_spaces(src, run_end(src, at, end, c), end) == end {
+            text = @self.take_definitions()
+            if text != "" {
+                @self.steps.push(Step.Heading(c == EQUALS ? 1 : 2, text))
+                self.leaf = NO_LEAF
+                self.lines = []
+                return true
+            }
+            self.lines = []
+            self.leaf = PARAGRAPH
+        }
+        if is_rule(src, at, end) {
+            @self.begin_other()
+            @self.steps.push(Step.Rule)
+            return true
+        }
+        if in_text && (c == PIPE || c == COLON || c == DASH) { return @self.begin_table() }
+        false
+    }
+
+    /// Makes the last line of the paragraph the head of a table, if this line says so.
+    begin_table(@self) : bool {
+        n = len(self.lines)
+        if n == 0 { return false }
+        aligns = delimiter_row(self.words()) or return false
+        head = self.lines[n - 1]
+        if len(split_cells(head)) != len(aligns) { return false }
+        // A line without any `|` is text, also when the next one looks like this.
+        if host.sys_byte_find(head, "|", 0) < 0 { return false }
+        self.lines = self.lines[0..(n - 1)]
+        if n > 1 {
+            @self.close_leaf()
+            @self.begin_child()
+        }
+        self.leaf = TABLE
+        self.lines = [head]
+        self.aligns = aligns
+        self.padding = 0
+        true
+    }
+
+    /// Counts the cells that this row of the table lacks.
+    has_room(@self) : bool {
+        missing = len(self.aligns) - len(split_cells(self.words()))
+        if missing > 0 { self.padding += missing }
+        self.padding <= MAX_PADDING
+    }
+
+    /// Takes the definitions from the beginning of the paragraph, and returns what is left.
+    take_definitions(@self) : str {
+        text = joined_lines(self.lines)
+        if len(text) == 0 || host.sys_byte_at(text, 0) != BRACKET { return text }
+        src = host.sys_str_to_bytes(text)
+        at = 0
+        while true {
+            found = definition_at(text, src, at) or break
+            key = label_key(found.label)
+            if !self.links.has(key) { self.links[key] = found.target }
+            at = found.end
+        }
+        host.sys_byte_slice(text, at, len(text))
+    }
+
+    close_leaf(@self) {
+        leaf = self.leaf
+        self.leaf = NO_LEAF
+        if leaf == NO_LEAF { return }
+        if leaf == PARAGRAPH {
+            text = @self.take_definitions()
+            if text != "" { @self.steps.push(Step.Paragraph(text)) }
+        } else if leaf == TABLE {
+            @self.steps.push(Step.Table(self.aligns, self.lines))
+        } else {
+            n = len(self.lines)
+            if leaf == INDENTED {
+                while n > 0 && trimmed(self.lines[n - 1]) == "" { n -= 1 }
+            }
+            body = ""
+            for 0..n { body += self.lines[it] + "\n" }
+            @self.steps.push(leaf == HTML ? Step.Html(body) : Step.Code(leaf == FENCED ? self.info : "", body))
+        }
+        self.lines = []
+    }
+
+    close_to(@self, count: i64) {
+        @self.close_leaf()
+        while len(self.stack) > count {
+            _ = @self.stack.pop()
+            @self.steps.push(Step.End)
+        }
+    }
+}
+
+/// The lines of a paragraph, without spaces at its end.
+joined_lines(lines: [str]) : str {
+    out = ""
+    for lines { out += index == 0 ? it : "\n" + it }
+    src = host.sys_str_to_bytes(out)
+    host.sys_byte_slice(out, 0, trimmed_end(src, 0, len(src)))
+}
+
+/// Is `mark` nowhere from `at` to `end`?
+run_free(src: [i64], at: i64, end: i64, mark: i64) : bool {
+    i = at
+    while i < end {
+        if src[i] == mark { return false }
+        i += 1
+    }
+    true
+}
+
+/// The text of a heading, without the `#` that may close it.
+heading_text(text: str, src: [i64], at: i64, end: i64) : str {
+    from = skip_spaces(src, at, end)
+    to = trimmed_end(src, from, end)
+    close = to
+    while close > from && src[close - 1] == HASH { close -= 1 }
+    if close == from { return "" }
+    if close < to && (src[close - 1] == SPACE || src[close - 1] == TAB) { to = trimmed_end(src, from, close) }
+    host.sys_byte_slice(text, from, to)
+}
+
+// --- parts of lines -----------------------------------------------------------------------
+
+/// A piece of a line. `Run` is a run of delimiters by its index, `Begin` a link or an image by the
+/// index of its target; it reaches to its `End`.
+Piece = {
+    Text(text: str)
+    Code(text: str)
+    Html(text: str)
+    Soft
+    Hard
+    Run(index: i64)
+    Begin(index: i64, image: bool)
+    End
+}
+
+/// A run of `*`, `_` or `~`.
+Run = {
+    mark: i64
+    /// How many characters it has, and how many of them are not used yet.
+    size: i64
+    left: i64
+    opens: bool
+    closes: bool
+    /// The neighbours that can still find a partner, or -1.
+    before: i64
+    after: i64
+    /// Sizes of the pairs that begin and end here, in the order in which they were found.
+    begins: [i64] = []
+    ends: [i64] = []
+}
+
+/// A `[` or `![` without its partner.
+Bracket = {
+    /// Its piece, and the place behind it.
+    piece: i64
+    at: i64
+    image: bool
+    /// The last run before it.
+    run: i64
+    /// Does another one follow?
+    outer: bool = false
+}
+
+/// What may end a piece of ordinary text: 1 for these characters.
+SPECIAL = #for c in 0..256 { c == 10 || c == 33 || c == 38 || c == 42 || c == 60 || c == 91 || c == 92 || c == 93 || c == 95 || c == 96 || c == 126 ? 1 : 0 }
+
+next_special(src: [i64], at: i64, table: [i64]) : i64 {
+    n = len(src)
+    i = at
+    while i < n && table[src[i]] == 0 { i += 1 }
+    i
+}
+
+InlineParser = {
+    text: str
+    src: [i64]
+    links: {str: Target}
+    pieces: [Piece] = []
+    targets: [Target] = []
+    runs: [Run] = []
+    /// The last run that can still find a partner, or -1.
+    last_run: i64 = -1
+    brackets: [Bracket] = []
+    /// Brackets below this one hold a link already and can only become images.
+    dead: i64 = 0
+    /// For each length the place of the last run of backticks.
+    ticks: {str: i64} = {}
+    ticks_known: bool = false
+    /// Ways to begin raw HTML whose end is not in the rest of the text, as bits.
+    missing: i64 = 0
+
+    run(@self) {
+        src = self.src
+        n = len(src)
+        table = SPECIAL
+        at = 0
+        while at < n {
+            next = next_special(src, at, table)
+            if next > at {
+                to = next
+                // Spaces before the end of the line are no text.
+                if next < n && src[next] == LF {
+                    while to > at && src[to - 1] == SPACE { to -= 1 }
+                }
+                if to > at { @self.pieces.push(Piece.Text(host.sys_byte_slice(self.text, at, to))) }
+            }
+            if next >= n { break }
+            at = @self.special(next)
+        }
+        @self.match_runs(-1)
+    }
+
+    /// Reads what begins with the special character at `at`, and returns the place behind it.
+    special(@self, at: i64) : i64 {
+        src = self.src
+        n = len(src)
+        c = src[at]
+        if c == LF {
+            hard = at > 1 && src[at - 1] == SPACE && src[at - 2] == SPACE
+            @self.pieces.push(hard ? Piece.Hard : Piece.Soft)
+            return skip_spaces(src, at + 1, n)
+        }
+        if c == STAR || c == UNDERSCORE || c == TILDE { return @self.delimiters(at) }
+        if c == BACKSLASH && at + 1 < n {
+            if src[at + 1] == LF {
+                @self.pieces.push(Piece.Hard)
+                return skip_spaces(src, at + 2, n)
+            }
+            if is_ascii_punct(src[at + 1]) { return @self.plain(at + 1, at + 2) }
+        }
+        if c == BACKTICK { return @self.code(at) }
+        if c == AMP {
+            found = entity_at(self.text, src, at)
+            if found != none {
+                @self.pieces.push(Piece.Text(found.text))
+                return found.end
+            }
+        }
+        if c == LESS { return @self.angle(at) }
+        if c == BRACKET { return @self.bracket(at, at + 1, false) }
+        if c == BANG && at + 1 < n && src[at + 1] == BRACKET { return @self.bracket(at, at + 2, true) }
+        if c == BRACKET_END && len(self.brackets) > 0 { return @self.close_bracket(at) }
+        @self.plain(at, at + 1)
+    }
+
+    /// Ordinary text.
+    plain(@self, from: i64, to: i64) : i64 {
+        @self.pieces.push(Piece.Text(host.sys_byte_slice(self.text, from, to)))
+        to
+    }
+
+    /// A code span, or backticks without partners.
+    code(@self, at: i64) : i64 {
+        src = self.src
+        n = len(src)
+        if !self.ticks_known {
+            self.ticks_known = true
+            i = at
+            while i < n {
+                if src[i] != BACKTICK {
+                    i += 1
+                    continue
+                }
+                end = run_end(src, i, n, BACKTICK)
+                self.ticks["{end - i}"] = i
+                i = end
+            }
+        }
+        from = run_end(src, at, n, BACKTICK)
+        size = from - at
+        if (self.ticks["{size}"] or -1) < from { return @self.plain(at, from) }
+        i = from
+        while i < n {
+            if src[i] != BACKTICK {
+                i += 1
+                continue
+            }
+            end = run_end(src, i, n, BACKTICK)
+            if end - i == size { break }
+            i = end
+        }
+        data = src[from..i]
+        for data {
+            if it == LF { data[index] = SPACE }
+        }
+        m = len(data)
+        // One space on both sides is no part of the code, unless there is nothing else.
+        if m > 2 && data[0] == SPACE && data[m - 1] == SPACE && run_end(data, 0, m, SPACE) < m { data = data[1..(m - 1)] }
+        @self.pieces.push(Piece.Code(host.sys_bytes_to_str(data)))
+        i + size
+    }
+
+    /// An address or a tag in `<` and `>`.
+    angle(@self, at: i64) : i64 {
+        src = self.src
+        n = len(src)
+        end = address_end(src, at)
+        if end > 0 {
+            words = host.sys_byte_slice(self.text, at + 1, end - 1)
+            @self.pieces.push(Piece.Begin(len(self.targets), false))
+            @self.targets.push(Target.{url: has_scheme(src, at + 1) ? words : "mailto:" + words, title: ""})
+            @self.pieces.push(Piece.Text(words))
+            @self.pieces.push(Piece.End)
+            return end
+        }
+        end = tag_end(src, at, n)
+        if end < 0 { end = @self.other_html(at) }
+        if end < 0 { return @self.plain(at, at + 1) }
+        @self.pieces.push(Piece.Html(host.sys_byte_slice(self.text, at, end)))
+        end
+    }
+
+    /// The place behind the comment, instruction, declaration or CDATA section at `at`, or -1.
+    other_html(@self, at: i64) : i64 {
+        src = self.src
+        if at + 2 >= len(src) { return -1 }
+        text = self.text
+        if src[at + 1] == QUESTION { return @self.find_end("?>", at + 2, 1) }
+        if src[at + 1] != BANG { return -1 }
+        if host.sys_byte_match_at(text, "<!--", at) {
+            if host.sys_byte_match_at(text, ">", at + 4) { return at + 5 }
+            if host.sys_byte_match_at(text, "->", at + 4) { return at + 6 }
+            return @self.find_end("-->", at + 4, 2)
+        }
+        if host.sys_byte_match_at(text, "<![CDATA[", at) { return @self.find_end("]]>", at + 9, 4) }
+        is_letter(src[at + 2]) ? @self.find_end(">", at + 2, 8) : -1
+    }
+
+    find_end(@self, mark: str, from: i64, bit: i64) : i64 {
+        if (self.missing & bit) != 0 { return -1 }
+        found = host.sys_byte_find(self.text, mark, from)
+        if found < 0 {
+            self.missing = self.missing | bit
+            return -1
+        }
+        found + len(mark)
+    }
+
+    bracket(@self, at: i64, end: i64, image: bool) : i64 {
+        n = len(self.brackets)
+        if n > 0 { self.brackets[n - 1].outer = true }
+        @self.brackets.push(Bracket.{piece: len(self.pieces), at: end, image, run: self.last_run})
+        @self.plain(at, end)
+    }
+
+    /// The `]` at `at`, with what follows when it ends a link or an image.
+    close_bracket(@self, at: i64) : i64 {
+        last = len(self.brackets) - 1
+        open = @self.brackets.pop() or return at + 1
+        found = open.image || last >= self.dead ? self.target_after(open, at) : none
+        if self.dead > last { self.dead = last }
+        if found == none { return @self.plain(at, at + 1) }
+        @self.match_runs(open.run)
+        self.pieces[open.piece] = Piece.Begin(len(self.targets), open.image)
+        @self.targets.push(found.target)
+        @self.pieces.push(Piece.End)
+        // A link holds no other links.
+        if !open.image { self.dead = last }
+        found.end
+    }
+
+    /// The target of the link whose text ends at `at`, and where it ends itself.
+    target_after(self, open: Bracket, at: i64) : Definition? {
+        src = self.src
+        n = len(src)
+        if at + 1 < n && src[at + 1] == PAREN {
+            i = skip_white(src, at + 2, n)
+            address = address_at(self.text, src, i)
+            if address != none {
+                url = address.text
+                title = ""
+                i = skip_white(src, address.end, n)
+                if i > address.end {
+                    named = title_at(self.text, src, i)
+                    if named != none {
+                        title = named.text
+                        i = skip_white(src, named.end, n)
+                    }
+                }
+                if i < n && src[i] == PAREN_END { return Definition.{label: "", target: Target.{url, title}, end: i + 1} }
+            }
+        }
+        if len(self.links) == 0 { return none }
+        end = at + 1
+        label = ""
+        if at + 1 < n && src[at + 1] == BRACKET {
+            after = label_end(src, at + 1)
+            if after > 0 {
+                end = after
+                label = host.sys_byte_slice(self.text, at + 2, after - 1)
+            } else if at + 2 < n && src[at + 2] == BRACKET_END {
+                end = at + 3
+            }
+        }
+        if label == "" {
+            if open.outer || at - open.at > MAX_LABEL { return none }
+            label = host.sys_byte_slice(self.text, open.at, at)
+        }
+        key = label_key(label)
+        if key == "" { return none }
+        target = self.links[key] or return none
+        Definition.{label, target, end}
+    }
+
+    /// A run of `*`, `_` or `~`.
+    delimiters(@self, at: i64) : i64 {
+        src = self.src
+        n = len(src)
+        mark = src[at]
+        end = run_end(src, at, n, mark)
+        size = end - at
+        if mark == TILDE && size > 2 { return @self.plain(at, end) }
+        before = char_before(self.text, src, at)
+        after = char_after(self.text, src, end)
+        before_space = is_space_char(before)
+        after_space = is_space_char(after)
+        before_punct = is_punct_char(before)
+        after_punct = is_punct_char(after)
+        left = !after_space && (!after_punct || before_space || before_punct)
+        right = !before_space && (!before_punct || after_space || after_punct)
+        opens = mark == UNDERSCORE ? left && (!right || before_punct) : left
+        closes = mark == UNDERSCORE ? right && (!left || after_punct) : right
+        if !opens && !closes { return @self.plain(at, end) }
+        number = len(self.runs)
+        if self.last_run >= 0 { self.runs[self.last_run].after = number }
+        @self.pieces.push(Piece.Run(number))
+        @self.runs.push(Run.{mark, size, left: size, opens, closes, before: self.last_run, after: -1})
+        self.last_run = number
+        end
+    }
+
+    /// Takes a run out of those that can find a partner.
+    drop_run(@self, number: i64) {
+        before = self.runs[number].before
+        after = self.runs[number].after
+        if before >= 0 { self.runs[before].after = after }
+        if after >= 0 { self.runs[after].before = before } else { self.last_run = before }
+    }
+
+    /// Finds the partners among the runs behind `bottom`, and takes all of those out.
+    match_runs(@self, bottom: i64) {
+        closer = self.last_run
+        while closer > bottom && self.runs[closer].before > bottom { closer = self.runs[closer].before }
+        if closer <= bottom { closer = -1 }
+        // For each kind of run the last one that was searched in vain.
+        floors = [bottom; 14]
+        while closer >= 0 {
+            c = self.runs[closer]
+            next = c.after
+            if !c.closes {
+                closer = next
+                continue
+            }
+            kind = c.mark == TILDE ? 11 + c.size : (c.mark == STAR ? 0 : 6) + (c.opens ? 3 : 0) + c.size % 3
+            opener = c.before
+            while opener > floors[kind] && !self.fits(opener, c) { opener = self.runs[opener].before }
+            if opener <= floors[kind] {
+                floors[kind] = c.before > bottom ? c.before : bottom
+                if !c.opens { @self.drop_run(closer) }
+                closer = next
+                continue
+            }
+            used = c.mark == TILDE ? c.left : (c.left > 1 && self.runs[opener].left > 1 ? 2 : 1)
+            // What stands between them stays without a partner.
+            self.runs[opener].after = closer
+            self.runs[closer].before = opener
+            self.runs[opener].left -= used
+            self.runs[closer].left -= used
+            @self.runs[opener].begins.push(used)
+            @self.runs[closer].ends.push(used)
+            if self.runs[opener].left == 0 { @self.drop_run(opener) }
+            if self.runs[closer].left == 0 {
+                @self.drop_run(closer)
+                closer = next
+            }
+        }
+        self.last_run = bottom
+        if bottom >= 0 { self.runs[bottom].after = -1 }
+    }
+
+    /// Can the run `opener` begin what `c` ends?
+    fits(self, opener: i64, c: Run) : bool {
+        o = self.runs[opener]
+        if o.mark != c.mark || !o.opens { return false }
+        if c.mark == TILDE { return o.size == c.size }
+        !(o.closes || c.opens) || (o.size + c.size) % 3 != 0 || (o.size % 3 == 0 && c.size % 3 == 0)
+    }
+}
+
+/// Does an address with a scheme, such as `https:`, begin at `at`?
+has_scheme(src: [i64], at: i64) : bool {
+    n = len(src)
+    if at >= n || !is_letter(src[at]) { return false }
+    i = at + 1
+    while i < n && i - at < 33 && (is_letter(src[i]) || is_digit(src[i]) || src[i] == PLUS || src[i] == DOT || src[i] == DASH) { i += 1 }
+    i < n && src[i] == COLON && i - at > 1 && i - at < 33
+}
+
+/// The place behind the web or mail address in `<` and `>` that begins at `at`, or -1.
+address_end(src: [i64], at: i64) : i64 {
+    n = len(src)
+    from = at + 1
+    if has_scheme(src, from) {
+        i = from
+        while i < n && src[i] > 32 && src[i] != 60 && src[i] != 62 && src[i] != 127 { i += 1 }
+        return i < n && src[i] == 62 ? i + 1 : -1
+    }
+    i = from
+    while i < n && (is_letter(src[i]) || is_digit(src[i]) || (src[i] > 32 && src[i] < 127 && is_mail_punct(src[i]))) { i += 1 }
+    if i == from || i >= n || src[i] != 64 { return -1 }
+    // Names of up to 63 characters, divided by dots, that neither begin nor end with a dash.
+    while true {
+        i += 1
+        name = i
+        while i < n && (is_letter(src[i]) || is_digit(src[i]) || src[i] == DASH) { i += 1 }
+        if i >= n || i == name || i - name > 63 || src[name] == DASH || src[i - 1] == DASH { return -1 }
+        if src[i] == GREATER { return i + 1 }
+        if src[i] != DOT { return -1 }
+    }
+    -1
+}
+
+/// The punctuation before the `@` of a mail address.
+is_mail_punct(c: i64) : bool => host.sys_byte_find(".!#$%&'*+/=?^_`\{|\}~-", host.sys_chr(c), 0) >= 0
+
+/// The parts of the lines `text`.
+inlines_of(text: str, links: {str: Target}) : [MdInline] {
+    p = InlineParser.{text, src: host.sys_str_to_bytes(text), links}
+    @p.run()
+    tree = InlineTree.{}
+    for piece in p.pieces {
+        when piece {
+            Piece.Text { text: words } => @tree.add_text(words)
+            Piece.Code { text: code } => @tree.add(MdInline.Code(code))
+            Piece.Html { text: tag } => @tree.add(MdInline.HtmlTag(tag))
+            Piece.Soft => @tree.add(MdInline.SoftBreak)
+            Piece.Hard => @tree.add(MdInline.HardBreak)
+            Piece.Begin { index: number, image } => {
+                target = p.targets[number]
+                @tree.begin(image ? MdInline.Image(target.url, target.title, []) : MdInline.Link(target.url, target.title, []))
+            }
+            Piece.End => @tree.end()
+            Piece.Run { index: number } => {
+                run = p.runs[number]
+                for run.ends { @tree.end() }
+                if run.left > 0 {
+                    mark = host.sys_chr(run.mark)
+                    words = ""
+                    for 0..run.left { words += mark }
+                    @tree.add_text(words)
+                }
+                // The pair that was found last is the outer one.
+                n = len(run.begins)
+                for 0..n {
+                    @tree.begin(run.mark == TILDE ? MdInline.Strike([]) : (run.begins[n - 1 - it] == 2 ? MdInline.Strong([]) : MdInline.Emphasis([])))
+                }
+            }
+        }
+    }
+    @tree.settle()
+    tree.nodes
+}
+
+/// Builds nested parts from their beginnings and ends.
+InlineTree = {
+    nodes: [MdInline] = []
+    /// Text behind the nodes that may go on. It grows in place, however many pieces it has.
+    tail: str = ""
+    /// What stood before each part that is not ended, and the part.
+    outer: [[MdInline]] = []
+    parts: [MdInline] = []
+    /// Parts that lie too deep and are left out.
+    skipped: i64 = 0
+
+    begin(@self, part: MdInline) {
+        if len(self.parts) >= MD_MAX_DEPTH {
+            self.skipped += 1
+            return
+        }
+        @self.settle()
+        @self.outer.push(self.nodes)
+        @self.parts.push(part)
+        self.nodes = []
+    }
+
+    end(@self) {
+        if self.skipped > 0 {
+            self.skipped -= 1
+            return
+        }
+        @self.settle()
+        inlines = self.nodes
+        part = @self.parts.pop() or return
+        self.nodes = @self.outer.pop() or []
+        @self.nodes.push(when part {
+            MdInline.Link { url, title } => MdInline.Link(url, title, inlines)
+            MdInline.Image { url, title } => MdInline.Image(url, title, inlines)
+            MdInline.Strike => MdInline.Strike(inlines)
+            MdInline.Strong => MdInline.Strong(inlines)
+            else => MdInline.Emphasis(inlines)
+        })
+    }
+
+    /// Adds text, to the text before it if there is one.
+    add_text(@self, text: str) { self.tail += text }
+
+    /// Adds a part that holds no others.
+    add(@self, part: MdInline) {
+        @self.settle()
+        @self.nodes.push(part)
+    }
+
+    /// Ends the text behind the nodes.
+    settle(@self) {
+        if self.tail == "" { return }
+        @self.nodes.push(MdInline.Text(self.tail))
+        self.tail = ""
+    }
+}
+
+// --- from steps to blocks -----------------------------------------------------------------
+
+Builder = {
+    steps: [Step]
+    loose: [bool]
+    links: {str: Target}
+    at: i64 = 0
+
+    /// The blocks up to the end of the one that holds them.
+    blocks(@self) : [MdBlock] {
+        out: [MdBlock] = []
+        while self.at < len(self.steps) {
+            step = self.steps[self.at]
+            self.at += 1
+            when step {
+                Step.End => return out
+                Step.Quote => @out.push(MdBlock.Quote(@self.blocks()))
+                Step.List { number, start } => {
+                    items = @self.items()
+                    tight = !self.loose[number]
+                    @out.push(start < 0 ? MdBlock.Bullets(items, tight) : MdBlock.Numbered(start, items, tight))
+                }
+                Step.Heading { level, text } => @out.push(MdBlock.Heading(level, inlines_of(text, self.links)))
+                Step.Paragraph { text } => @out.push(MdBlock.Paragraph(inlines_of(text, self.links)))
+                Step.Code { info, text } => @out.push(MdBlock.CodeBlock(info, text))
+                Step.Html { text } => @out.push(MdBlock.HtmlBlock(text))
+                Step.Table { aligns, lines } => @out.push(self.table(aligns, lines))
+                Step.Rule => @out.push(MdBlock.Rule)
+                Step.Item => {}
+            }
+        }
+        out
+    }
+
+    items(@self) : [MdItem] {
+        out: [MdItem] = []
+        while self.at < len(self.steps) {
+            step = self.steps[self.at]
+            self.at += 1
+            when step {
+                Step.Item => {
+                    done = @self.task()
+                    @out.push(MdItem.{blocks: @self.blocks(), done})
+                }
+                else => return out
+            }
+        }
+        out
+    }
+
+    /// Takes `[ ]` or `[x]` from the beginning of an entry.
+    task(@self) : bool? {
+        if self.at >= len(self.steps) { return none }
+        when self.steps[self.at] {
+            Step.Paragraph { text } => {
+                if len(text) < 5 || !is_blank_byte(host.sys_byte_at(text, 3)) { return none }
+                mark = host.sys_byte_slice(text, 0, 3)
+                if mark != "[ ]" && mark != "[x]" && mark != "[X]" { return none }
+                self.steps[self.at] = Step.Paragraph(trimmed(host.sys_byte_slice(text, 4, len(text))))
+                mark != "[ ]"
+            }
+            else => none
+        }
+    }
+
+    table(self, aligns: [MdAlign], lines: [str]) : MdBlock {
+        width = len(aligns)
+        rows: [[[MdInline]]] = []
+        for line in lines {
+            row: [[MdInline]] = []
+            for split_cells(line) {
+                if index < width { @row.push(inlines_of(it, self.links)) }
+            }
+            while len(row) < width { @row.push([]) }
+            @rows.push(row)
+        }
+        MdBlock.Table(aligns, rows[0], rows[1..len(rows)])
+    }
+}
+
+// --- HTML ---------------------------------------------------------------------------------
+
+/// `text` with entities for the characters that mean something in HTML.
+escaped(text: str) : str {
+    src = host.sys_str_to_bytes(text)
+    n = len(src)
+    out = ""
+    from = 0
+    i = 0
+    while i < n {
+        c = src[i]
+        if c == 38 || c == 60 || c == 62 || c == 34 {
+            out += host.sys_byte_slice(text, from, i) + (c == AMP ? "&amp;" : (c == LESS ? "&lt;" : (c == GREATER ? "&gt;" : "&quot;")))
+            from = i + 1
+        }
+        i += 1
+    }
+    from == 0 ? text : out + host.sys_byte_slice(text, from, n)
+}
+
+/// An address for an attribute: what cannot stand in one is written with `%`.
+address_text(url: str) : str {
+    digits = "0123456789ABCDEF"
+    out = ""
+    for host.sys_str_to_bytes(url) {
+        if it == AMP {
+            out += "&amp;"
+        } else if it == APOSTROPHE {
+            out += "&#39;"
+        } else if it > 32 && it < 127 && it != QUOTE && it != LESS && it != GREATER && it != BACKSLASH && it != BACKTICK && it != BRACKET && it != BRACKET_END && it != 94 && it < 123 || it == TILDE {
+            out += host.sys_chr(it)
+        } else {
+            out += "%" + host.sys_byte_slice(digits, it >> 4, (it >> 4) + 1) + host.sys_byte_slice(digits, it & 15, (it & 15) + 1)
+        }
+    }
+    out
+}
+
+/// May the address be followed? Browsers pass over control characters and spaces in a scheme, so
+/// they are left out before the comparison.
+is_safe(url: str) : bool {
+    head: [i64] = []
+    for host.sys_str_to_bytes(url) {
+        if it > 32 && it != 127 { @head.push(it) }
+        if it == COLON || len(head) > 11 { break }
+    }
+    scheme = ascii_lower(host.sys_bytes_to_str(head))
+    scheme != "javascript:" && scheme != "vbscript:" && scheme != "data:"
+}
+
+put_inlines(@out: [str], inlines: [MdInline], options: HtmlOptions) {
+    for part in inlines {
+        when part {
+            MdInline.Text { text } => @out.push(escaped(text))
+            MdInline.Code { text } => @out.push("<code>" + escaped(text) + "</code>")
+            MdInline.HtmlTag { text } => @out.push(options.raw_html ? text : escaped(text))
+            MdInline.SoftBreak => @out.push("\n")
+            MdInline.HardBreak => @out.push("<br />\n")
+            MdInline.Emphasis { inlines: inner } => put_wrapped(@out, "em", inner, options)
+            MdInline.Strong { inlines: inner } => put_wrapped(@out, "strong", inner, options)
+            MdInline.Strike { inlines: inner } => put_wrapped(@out, "del", inner, options)
+            MdInline.Link { url, title, inlines: inner } => {
+                safe = is_safe(url)
+                if safe { @out.push("<a href=\"" + address_text(url) + title_text(title) + "\">") }
+                put_inlines(@out, inner, options)
+                if safe { @out.push("</a>") }
+            }
+            MdInline.Image { url, title, inlines: inner } => {
+                words = escaped(one_line(inlines_text(inner)))
+                if is_safe(url) {
+                    @out.push("<img src=\"" + address_text(url) + "\" alt=\"" + words + title_text(title) + "\" />")
+                } else {
+                    @out.push(words)
+                }
+            }
+        }
+    }
+}
+
+/// `text` with a space for each end of a line.
+one_line(text: str) : str {
+    if host.sys_byte_find(text, "\n", 0) < 0 { return text }
+    out = ""
+    for text { out += it == "\n" ? " " : it }
+    out
+}
+
+put_wrapped(@out: [str], tag: str, inlines: [MdInline], options: HtmlOptions) {
+    @out.push("<" + tag + ">")
+    put_inlines(@out, inlines, options)
+    @out.push("</" + tag + ">")
+}
+
+/// The attribute for a title, without the quote that ends it.
+title_text(title: str) : str => title == "" ? "" : "\" title=\"" + escaped(title)
+
+put_blocks(@out: [str], blocks: [MdBlock], options: HtmlOptions) {
+    for block in blocks {
+        when block {
+            MdBlock.Heading { level, inlines } => {
+                @out.push("<h{level}>")
+                put_inlines(@out, inlines, options)
+                @out.push("</h{level}>\n")
+            }
+            MdBlock.Paragraph { inlines } => {
+                @out.push("<p>")
+                put_inlines(@out, inlines, options)
+                @out.push("</p>\n")
+            }
+            MdBlock.Quote { blocks: inner } => {
+                @out.push("<blockquote>\n")
+                put_blocks(@out, inner, options)
+                @out.push("</blockquote>\n")
+            }
+            MdBlock.Bullets { items, tight } => {
+                @out.push("<ul>\n")
+                put_items(@out, items, tight, options)
+                @out.push("</ul>\n")
+            }
+            MdBlock.Numbered { start, items, tight } => {
+                @out.push(start == 1 ? "<ol>\n" : "<ol start=\"{start}\">\n")
+                put_items(@out, items, tight, options)
+                @out.push("</ol>\n")
+            }
+            MdBlock.CodeBlock { info, text } => {
+                language = first_word(info)
+                @out.push(language == "" ? "<pre><code>" : "<pre><code class=\"language-" + escaped(language) + "\">")
+                @out.push(escaped(text) + "</code></pre>\n")
+            }
+            MdBlock.HtmlBlock { text } => @out.push(options.raw_html ? text : "<p>" + escaped(trimmed(text)) + "</p>\n")
+            MdBlock.Rule => @out.push("<hr />\n")
+            MdBlock.Table { aligns, head, rows } => {
+                @out.push("<table>\n<thead>\n")
+                put_row(@out, aligns, head, "th", options)
+                @out.push("</thead>\n")
+                if len(rows) > 0 {
+                    @out.push("<tbody>\n")
+                    for rows { put_row(@out, aligns, it, "td", options) }
+                    @out.push("</tbody>\n")
+                }
+                @out.push("</table>\n")
+            }
+        }
+    }
+}
+
+first_word(text: str) : str {
+    src = host.sys_str_to_bytes(text)
+    i = 0
+    while i < len(src) && !is_blank_byte(src[i]) { i += 1 }
+    host.sys_byte_slice(text, 0, i)
+}
+
+put_items(@out: [str], items: [MdItem], tight: bool, options: HtmlOptions) {
+    for item in items {
+        @out.push("<li>")
+        box = item.done == none ? "" : ((item.done or false) ? "<input type=\"checkbox\" checked=\"\" disabled=\"\" /> " : "<input type=\"checkbox\" disabled=\"\" /> ")
+        // The paragraphs of a tight list have no tags. Other blocks begin a line.
+        fresh = false
+        for block in item.blocks {
+            first = index == 0
+            when block {
+                MdBlock.Paragraph { inlines } => {
+                    if !tight && !fresh || tight && !first && !fresh { @out.push("\n") }
+                    if !tight { @out.push("<p>") }
+                    if first { @out.push(box) }
+                    put_inlines(@out, inlines, options)
+                    if !tight { @out.push("</p>\n") }
+                    fresh = !tight
+                }
+                else => {
+                    if !fresh { @out.push("\n") }
+                    put_blocks(@out, [block], options)
+                    fresh = true
+                }
+            }
+        }
+        @out.push("</li>\n")
+    }
+}
+
+put_row(@out: [str], aligns: [MdAlign], cells: [[MdInline]], tag: str, options: HtmlOptions) {
+    @out.push("<tr>\n")
+    for cell in cells {
+        side = when aligns[index] {
+            MdAlign.Unset => ""
+            MdAlign.Left => " align=\"left\""
+            MdAlign.Center => " align=\"center\""
+            MdAlign.Right => " align=\"right\""
+        }
+        @out.push("<" + tag + side + ">")
+        put_inlines(@out, cell, options)
+        @out.push("</" + tag + ">\n")
+    }
+    @out.push("</tr>\n")
+}
+
+// --- plain text ---------------------------------------------------------------------------
+
+inlines_text(inlines: [MdInline]) : str {
+    out = ""
+    for inlines {
+        out += when it {
+            MdInline.Text { text } => text
+            MdInline.Code { text } => text
+            MdInline.HtmlTag => ""
+            MdInline.SoftBreak => "\n"
+            MdInline.HardBreak => "\n"
+            MdInline.Emphasis { inlines: inner } => inlines_text(inner)
+            MdInline.Strong { inlines: inner } => inlines_text(inner)
+            MdInline.Strike { inlines: inner } => inlines_text(inner)
+            MdInline.Link { inlines: inner } => inlines_text(inner)
+            MdInline.Image { inlines: inner } => inlines_text(inner)
+        }
+    }
+    out
+}
+
+/// The text of blocks, divided by a line feed when they are `tight` and by a blank line otherwise.
+blocks_text(blocks: [MdBlock], tight: bool) : str {
+    out = ""
+    for blocks {
+        text = block_text(it)
+        if text == "" { continue }
+        if out != "" { out += tight ? "\n" : "\n\n" }
+        out += text
+    }
+    out
+}
+
+block_text(block: MdBlock) : str {
+    when block {
+        MdBlock.Heading { inlines } => inlines_text(inlines)
+        MdBlock.Paragraph { inlines } => inlines_text(inlines)
+        MdBlock.Quote { blocks } => blocks_text(blocks, false)
+        MdBlock.Bullets { items, tight } => items_text(items, tight, -1)
+        MdBlock.Numbered { start, items, tight } => items_text(items, tight, start)
+        MdBlock.CodeBlock { text } => host.sys_byte_match_at(text, "\n", len(text) - 1) ? host.sys_byte_slice(text, 0, len(text) - 1) : text
+        MdBlock.HtmlBlock => ""
+        MdBlock.Rule => ""
+        MdBlock.Table { head, rows } => {
+            out = row_text(head)
+            for rows { out += "\n" + row_text(it) }
+            out
+        }
+    }
+}
+
+row_text(cells: [[MdInline]]) : str {
+    out = ""
+    for cells { out += (index == 0 ? "" : "\t") + inlines_text(it) }
+    out
+}
+
+/// The entries with `-`, or with numbers from `start` on. Further lines are indented as deep.
+items_text(items: [MdItem], tight: bool, start: i64) : str {
+    out = ""
+    for item in items {
+        mark = start < 0 ? "- " : "{start + index}. "
+        if index > 0 { out += tight ? "\n" : "\n\n" }
+        out += mark + indented(blocks_text(item.blocks, tight), len(mark))
+    }
+    out
+}
+
+/// `text` with `width` spaces before each line but the first, unless it is empty.
+indented(text: str, width: i64) : str {
+    space = ""
+    for 0..width { space += " " }
+    out = ""
+    from = 0
+    while true {
+        end = host.sys_byte_find(text, "\n", from)
+        if end < 0 { break }
+        out += host.sys_byte_slice(text, from, end + 1)
+        if !host.sys_byte_match_at(text, "\n", end + 1) { out += space }
+        from = end + 1
+    }
+    out + host.sys_byte_slice(text, from, len(text))
+}
+
+// --- tables -------------------------------------------------------------------------------
+
+/// Ranges of the characters beyond ASCII whose general category is P or S: first, last, first, …
+PUNCTUATION: [i64] = [
+    161, 169, 171, 172, 174, 177, 180, 180, 182, 184, 187, 187, 191, 191, 215, 215,
+    247, 247, 706, 709, 722, 735, 741, 747, 749, 749, 751, 767, 885, 885, 894, 894,
+    900, 901, 903, 903, 1014, 1014, 1154, 1154, 1370, 1375, 1417, 1423, 1470, 1470, 1472, 1472,
+    1475, 1475, 1478, 1478, 1523, 1524, 1542, 1551, 1563, 1563, 1565, 1567, 1642, 1645, 1748, 1748,
+    1758, 1758, 1769, 1769, 1789, 1790, 1792, 1805, 2038, 2041, 2046, 2047, 2096, 2110, 2142, 2142,
+    2184, 2184, 2404, 2405, 2416, 2416, 2546, 2547, 2554, 2555, 2557, 2557, 2678, 2678, 2800, 2801,
+    2928, 2928, 3059, 3066, 3191, 3191, 3199, 3199, 3204, 3204, 3407, 3407, 3449, 3449, 3572, 3572,
+    3647, 3647, 3663, 3663, 3674, 3675, 3841, 3863, 3866, 3871, 3892, 3892, 3894, 3894, 3896, 3896,
+    3898, 3901, 3973, 3973, 4030, 4037, 4039, 4058, 4170, 4175, 4254, 4255, 4347, 4347, 4960, 4968,
+    5008, 5017, 5120, 5120, 5741, 5742, 5787, 5788, 5867, 5869, 5941, 5942, 6100, 6102, 6104, 6107,
+    6144, 6154, 6464, 6469, 6622, 6655, 6686, 6687, 6816, 6822, 6824, 6829, 6990, 6991, 7002, 7018,
+    7028, 7039, 7164, 7167, 7227, 7231, 7294, 7295, 7360, 7367, 7379, 7379, 8125, 8125, 8127, 8129,
+    8141, 8143, 8157, 8159, 8173, 8175, 8189, 8190, 8208, 8231, 8240, 8286, 8314, 8318, 8330, 8334,
+    8352, 8384, 8448, 8449, 8451, 8454, 8456, 8457, 8468, 8468, 8470, 8472, 8478, 8483, 8485, 8485,
+    8487, 8487, 8489, 8489, 8494, 8494, 8506, 8507, 8512, 8516, 8522, 8525, 8527, 8527, 8586, 9290,
+    9372, 9449, 9472, 10101, 10132, 11263, 11493, 11498, 11513, 11516, 11518, 11519, 11632, 11632, 11776, 11822,
+    11824, 12287, 12289, 12292, 12296, 12320, 12336, 12336, 12342, 12343, 12349, 12351, 12443, 12444, 12448, 12448,
+    12539, 12539, 12688, 12689, 12694, 12703, 12736, 12783, 12800, 12830, 12842, 12871, 12880, 12880, 12896, 12927,
+    12938, 12976, 12992, 13311, 19904, 19967, 42128, 42182, 42238, 42239, 42509, 42511, 42611, 42611, 42622, 42622,
+    42738, 42774, 42784, 42785, 42889, 42890, 43048, 43051, 43062, 43065, 43124, 43127, 43214, 43215, 43256, 43258,
+    43260, 43260, 43310, 43311, 43359, 43359, 43457, 43469, 43486, 43487, 43612, 43615, 43639, 43641, 43742, 43743,
+    43760, 43761, 43867, 43867, 43882, 43883, 44011, 44011, 64297, 64297, 64434, 64450, 64830, 64847, 64975, 64975,
+    65020, 65023, 65040, 65049, 65072, 65131, 65281, 65295, 65306, 65312, 65339, 65344, 65371, 65381, 65504, 65518,
+    65532, 65533, 65792, 65794, 65847, 65855, 65913, 65929, 65932, 66044, 66463, 66463, 66512, 66512, 66927, 66927,
+    67671, 67671, 67703, 67704, 67871, 67871, 67903, 67903, 68176, 68184, 68223, 68223, 68296, 68296, 68336, 68342,
+    68409, 68415, 68505, 68508, 68974, 68974, 69006, 69007, 69293, 69293, 69461, 69465, 69510, 69513, 69703, 69709,
+    69819, 69820, 69822, 69825, 69952, 69955, 70004, 70005, 70085, 70088, 70093, 70093, 70107, 70107, 70109, 70111,
+    70200, 70205, 70313, 70313, 70612, 70616, 70731, 70735, 70746, 70749, 70854, 70854, 71105, 71127, 71233, 71235,
+    71264, 71276, 71353, 71353, 71484, 71487, 71739, 71739, 72004, 72006, 72162, 72162, 72255, 72262, 72346, 72348,
+    72350, 72354, 72448, 72457, 72673, 72673, 72769, 72773, 72816, 72817, 73463, 73464, 73539, 73551, 73685, 73727,
+    74864, 74868, 77809, 77810, 92782, 92783, 92917, 92917, 92983, 92991, 92996, 92997, 93549, 93551, 93847, 93850,
+    94178, 94178, 113820, 113820, 113823, 113823, 117760, 117999, 118016, 118451, 118608, 119140, 119146, 119148, 119171, 119172,
+    119180, 119209, 119214, 119361, 119365, 119365, 119552, 119638, 120513, 120513, 120539, 120539, 120571, 120571, 120597, 120597,
+    120629, 120629, 120655, 120655, 120687, 120687, 120713, 120713, 120745, 120745, 120771, 120771, 120832, 121343, 121399, 121402,
+    121453, 121460, 121462, 121475, 121477, 121483, 123215, 123215, 123647, 123647, 124415, 124415, 125278, 125279, 126124, 126124,
+    126128, 126128, 126254, 126254, 126704, 127221, 127245, 130031,
+]
+
+/// The named entities of HTML 4, `&apos;`, and their characters.
+ENTITIES: {str: i64} = {
+    "quot": 34, "amp": 38, "apos": 39, "lt": 60, "gt": 62, "nbsp": 160, "iexcl": 161, "cent": 162,
+    "pound": 163, "curren": 164, "yen": 165, "brvbar": 166, "sect": 167, "uml": 168, "copy": 169, "ordf": 170,
+    "laquo": 171, "not": 172, "shy": 173, "reg": 174, "macr": 175, "deg": 176, "plusmn": 177, "sup2": 178,
+    "sup3": 179, "acute": 180, "micro": 181, "para": 182, "middot": 183, "cedil": 184, "sup1": 185, "ordm": 186,
+    "raquo": 187, "frac14": 188, "frac12": 189, "frac34": 190, "iquest": 191, "Agrave": 192, "Aacute": 193, "Acirc": 194,
+    "Atilde": 195, "Auml": 196, "Aring": 197, "AElig": 198, "Ccedil": 199, "Egrave": 200, "Eacute": 201, "Ecirc": 202,
+    "Euml": 203, "Igrave": 204, "Iacute": 205, "Icirc": 206, "Iuml": 207, "ETH": 208, "Ntilde": 209, "Ograve": 210,
+    "Oacute": 211, "Ocirc": 212, "Otilde": 213, "Ouml": 214, "times": 215, "Oslash": 216, "Ugrave": 217, "Uacute": 218,
+    "Ucirc": 219, "Uuml": 220, "Yacute": 221, "THORN": 222, "szlig": 223, "agrave": 224, "aacute": 225, "acirc": 226,
+    "atilde": 227, "auml": 228, "aring": 229, "aelig": 230, "ccedil": 231, "egrave": 232, "eacute": 233, "ecirc": 234,
+    "euml": 235, "igrave": 236, "iacute": 237, "icirc": 238, "iuml": 239, "eth": 240, "ntilde": 241, "ograve": 242,
+    "oacute": 243, "ocirc": 244, "otilde": 245, "ouml": 246, "divide": 247, "oslash": 248, "ugrave": 249, "uacute": 250,
+    "ucirc": 251, "uuml": 252, "yacute": 253, "thorn": 254, "yuml": 255, "OElig": 338, "oelig": 339, "Scaron": 352,
+    "scaron": 353, "Yuml": 376, "fnof": 402, "circ": 710, "tilde": 732, "Alpha": 913, "Beta": 914, "Gamma": 915,
+    "Delta": 916, "Epsilon": 917, "Zeta": 918, "Eta": 919, "Theta": 920, "Iota": 921, "Kappa": 922, "Lambda": 923,
+    "Mu": 924, "Nu": 925, "Xi": 926, "Omicron": 927, "Pi": 928, "Rho": 929, "Sigma": 931, "Tau": 932,
+    "Upsilon": 933, "Phi": 934, "Chi": 935, "Psi": 936, "Omega": 937, "alpha": 945, "beta": 946, "gamma": 947,
+    "delta": 948, "epsilon": 949, "zeta": 950, "eta": 951, "theta": 952, "iota": 953, "kappa": 954, "lambda": 955,
+    "mu": 956, "nu": 957, "xi": 958, "omicron": 959, "pi": 960, "rho": 961, "sigmaf": 962, "sigma": 963,
+    "tau": 964, "upsilon": 965, "phi": 966, "chi": 967, "psi": 968, "omega": 969, "thetasym": 977, "upsih": 978,
+    "piv": 982, "ensp": 8194, "emsp": 8195, "thinsp": 8201, "zwnj": 8204, "zwj": 8205, "lrm": 8206, "rlm": 8207,
+    "ndash": 8211, "mdash": 8212, "lsquo": 8216, "rsquo": 8217, "sbquo": 8218, "ldquo": 8220, "rdquo": 8221, "bdquo": 8222,
+    "dagger": 8224, "Dagger": 8225, "bull": 8226, "hellip": 8230, "permil": 8240, "prime": 8242, "Prime": 8243, "lsaquo": 8249,
+    "rsaquo": 8250, "oline": 8254, "frasl": 8260, "euro": 8364, "image": 8465, "weierp": 8472, "real": 8476, "trade": 8482,
+    "alefsym": 8501, "larr": 8592, "uarr": 8593, "rarr": 8594, "darr": 8595, "harr": 8596, "crarr": 8629, "lArr": 8656,
+    "uArr": 8657, "rArr": 8658, "dArr": 8659, "hArr": 8660, "forall": 8704, "part": 8706, "exist": 8707, "empty": 8709,
+    "nabla": 8711, "isin": 8712, "notin": 8713, "ni": 8715, "prod": 8719, "sum": 8721, "minus": 8722, "lowast": 8727,
+    "radic": 8730, "prop": 8733, "infin": 8734, "ang": 8736, "and": 8743, "or": 8744, "cap": 8745, "cup": 8746,
+    "int": 8747, "there4": 8756, "sim": 8764, "cong": 8773, "asymp": 8776, "ne": 8800, "equiv": 8801, "le": 8804,
+    "ge": 8805, "sub": 8834, "sup": 8835, "nsub": 8836, "sube": 8838, "supe": 8839, "oplus": 8853, "otimes": 8855,
+    "perp": 8869, "sdot": 8901, "lceil": 8968, "rceil": 8969, "lfloor": 8970, "rfloor": 8971, "lang": 9001, "rang": 9002,
+    "loz": 9674, "spades": 9824, "clubs": 9827, "hearts": 9829, "diams": 9830,
+}
+
+/// Tags that begin an HTML block of the sixth kind.
+HTML_BLOCKS: {str: i64} = {
+    "address": 1, "article": 1, "aside": 1, "base": 1, "basefont": 1, "blockquote": 1, "body": 1, "caption": 1, "center": 1, "col": 1,
+    "colgroup": 1, "dd": 1, "details": 1, "dialog": 1, "dir": 1, "div": 1, "dl": 1, "dt": 1, "fieldset": 1, "figcaption": 1,
+    "figure": 1, "footer": 1, "form": 1, "frame": 1, "frameset": 1, "h1": 1, "h2": 1, "h3": 1, "h4": 1, "h5": 1,
+    "h6": 1, "head": 1, "header": 1, "hr": 1, "html": 1, "iframe": 1, "legend": 1, "li": 1, "link": 1, "main": 1,
+    "menu": 1, "menuitem": 1, "nav": 1, "noframes": 1, "ol": 1, "optgroup": 1, "option": 1, "p": 1, "param": 1, "search": 1,
+    "section": 1, "summary": 1, "table": 1, "tbody": 1, "td": 1, "tfoot": 1, "th": 1, "thead": 1, "title": 1, "tr": 1,
+    "track": 1, "ul": 1,
+}
+
+// --- tests --------------------------------------------------------------------------------
+
+/// Compares the HTML of `text`, with raw HTML allowed.
+check(text: str, html: str) {
+    assert_eq(Markdown.parse(text).to_html_with(HtmlOptions.{raw_html: true}), html)
+}
+
+/// Test headings of both kinds.
+test "headings" {
+    check("# One\n### Three ###\n###### Six", "<h1>One</h1>\n<h3>Three</h3>\n<h6>Six</h6>\n")
+    check("####### seven", "<p>####### seven</p>\n")
+    check("#none", "<p>#none</p>\n")
+    check("#\n##  \n# #", "<h1></h1>\n<h2></h2>\n<h1></h1>\n")
+    check("# a \\#\n# b#\n# c #  ", "<h1>a #</h1>\n<h1>b#</h1>\n<h1>c</h1>\n")
+    check("   # in\n    # code", "<h1>in</h1>\n<pre><code># code\n</code></pre>\n")
+    check("Title\n=====\n\nPart *two*\nof it\n---", "<h1>Title</h1>\n<h2>Part <em>two</em>\nof it</h2>\n")
+    check("a\n  -  \nb", "<h2>a</h2>\n<p>b</p>\n")
+    check("===\n", "<p>===</p>\n")
+    check("\\# no", "<p># no</p>\n")
+}
+
+/// Test paragraphs and line breaks.
+test "paragraphs" {
+    check("one\ntwo\n\n\nthree", "<p>one\ntwo</p>\n<p>three</p>\n")
+    check("  a\n      b", "<p>a\nb</p>\n")
+    check("a  \nb\\\nc", "<p>a<br />\nb<br />\nc</p>\n")
+    check("a  ", "<p>a</p>\n")
+    check("a\\", "<p>a\\</p>\n")
+    check("a\r\nb\rc", "<p>a\nb\nc</p>\n")
+    check("tab\there", "<p>tab\there</p>\n")
+    check("", "")
+}
+
+/// Test block quotes.
+test "quotes" {
+    check("> a\n> b\n\n> c", "<blockquote>\n<p>a\nb</p>\n</blockquote>\n<blockquote>\n<p>c</p>\n</blockquote>\n")
+    check(">a\nb\n>c", "<blockquote>\n<p>a\nb\nc</p>\n</blockquote>\n")
+    check("> # h\n> - x\n>\n> y", "<blockquote>\n<h1>h</h1>\n<ul>\n<li>x</li>\n</ul>\n<p>y</p>\n</blockquote>\n")
+    check("> > a\n> b", "<blockquote>\n<blockquote>\n<p>a\nb</p>\n</blockquote>\n</blockquote>\n")
+    check(">     code\n\n>    text", "<blockquote>\n<pre><code>code\n</code></pre>\n</blockquote>\n<blockquote>\n<p>text</p>\n</blockquote>\n")
+    check("> a\n---", "<blockquote>\n<p>a</p>\n</blockquote>\n<hr />\n")
+    check("> ```\nx", "<blockquote>\n<pre><code></code></pre>\n</blockquote>\n<p>x</p>\n")
+    check(">\n> a\n>", "<blockquote>\n<p>a</p>\n</blockquote>\n")
+    check("a\n> b", "<p>a</p>\n<blockquote>\n<p>b</p>\n</blockquote>\n")
+    check("   > a\n    > b", "<blockquote>\n<p>a\n&gt; b</p>\n</blockquote>\n")
+}
+
+/// Test lists, their numbers and marks.
+test "lists" {
+    check("- a\n- b\n+ c\n* d", "<ul>\n<li>a</li>\n<li>b</li>\n</ul>\n<ul>\n<li>c</li>\n</ul>\n<ul>\n<li>d</li>\n</ul>\n")
+    check("1. a\n2. b\n1) c", "<ol>\n<li>a</li>\n<li>b</li>\n</ol>\n<ol>\n<li>c</li>\n</ol>\n")
+    check("7. a\n8. b", "<ol start=\"7\">\n<li>a</li>\n<li>b</li>\n</ol>\n")
+    check("0. a", "<ol start=\"0\">\n<li>a</li>\n</ol>\n")
+    check("1234567890. a", "<p>1234567890. a</p>\n")
+    check("-a\n1.b", "<p>-a\n1.b</p>\n")
+    check("- a\n\n  b\n\n      code", "<ul>\n<li>\n<p>a</p>\n<p>b</p>\n<pre><code>code\n</code></pre>\n</li>\n</ul>\n")
+    check("-    a\n\n     b", "<ul>\n<li>\n<p>a</p>\n<p>b</p>\n</li>\n</ul>\n")
+    check("-     code", "<ul>\n<li>\n<pre><code>code\n</code></pre>\n</li>\n</ul>\n")
+    check("-\n  a\n-\n- c", "<ul>\n<li>a</li>\n<li></li>\n<li>c</li>\n</ul>\n")
+    check("-\n\n  a", "<ul>\n<li></li>\n</ul>\n<p>a</p>\n")
+    check("a\n- b", "<p>a</p>\n<ul>\n<li>b</li>\n</ul>\n")
+    check("a\n2. b", "<p>a\n2. b</p>\n")
+    check("a\n1. b", "<p>a</p>\n<ol>\n<li>b</li>\n</ol>\n")
+    check("a\n*\nb", "<p>a\n*\nb</p>\n")
+    check("1. a\n   - b\n     - c\n2. d", "<ol>\n<li>a\n<ul>\n<li>b\n<ul>\n<li>c</li>\n</ul>\n</li>\n</ul>\n</li>\n<li>d</li>\n</ol>\n")
+    check("- a\nlazy\n- b", "<ul>\n<li>a\nlazy</li>\n<li>b</li>\n</ul>\n")
+    check("- a\n - b\n  - c\n   - d\n    - e", "<ul>\n<li>a</li>\n<li>b</li>\n<li>c</li>\n<li>d\n- e</li>\n</ul>\n")
+    check("10) a\n    b", "<ol start=\"10\">\n<li>a\nb</li>\n</ol>\n")
+    check("- - a\n- 1. b", "<ul>\n<li>\n<ul>\n<li>a</li>\n</ul>\n</li>\n<li>\n<ol>\n<li>b</li>\n</ol>\n</li>\n</ul>\n")
+    check("- # a\n- ***\n- > q", "<ul>\n<li>\n<h1>a</h1>\n</li>\n<li>\n<hr />\n</li>\n<li>\n<blockquote>\n<p>q</p>\n</blockquote>\n</li>\n</ul>\n")
+    check("- a\n-\tb\n\n\tc", "<ul>\n<li>\n<p>a</p>\n</li>\n<li>\n<p>b</p>\n<p>c</p>\n</li>\n</ul>\n")
+}
+
+/// Test which lists are loose.
+test "tight and loose lists" {
+    check("- a\n- b\n\n- c", "<ul>\n<li>\n<p>a</p>\n</li>\n<li>\n<p>b</p>\n</li>\n<li>\n<p>c</p>\n</li>\n</ul>\n")
+    check("- a\n  - b\n\n    c\n- d", "<ul>\n<li>a\n<ul>\n<li>\n<p>b</p>\n<p>c</p>\n</li>\n</ul>\n</li>\n<li>d</li>\n</ul>\n")
+    check("- a\n  - b\n\n  c", "<ul>\n<li>\n<p>a</p>\n<ul>\n<li>b</li>\n</ul>\n<p>c</p>\n</li>\n</ul>\n")
+    check("- a\n  > b\n  >\n- c", "<ul>\n<li>a\n<blockquote>\n<p>b</p>\n</blockquote>\n</li>\n<li>c</li>\n</ul>\n")
+    check("- a\n  ```\n  b\n\n\n  ```\n- c", "<ul>\n<li>a\n<pre><code>b\n\n\n</code></pre>\n</li>\n<li>c</li>\n</ul>\n")
+    check("- a\n- b\n\n  [x]: /y\n- d", "<ul>\n<li>\n<p>a</p>\n</li>\n<li>\n<p>b</p>\n</li>\n<li>\n<p>d</p>\n</li>\n</ul>\n")
+    check("1. a\n\n\n2. b", "<ol>\n<li>\n<p>a</p>\n</li>\n<li>\n<p>b</p>\n</li>\n</ol>\n")
+    check("- a\n\nb", "<ul>\n<li>a</li>\n</ul>\n<p>b</p>\n")
+    check("- a\n\n<!-- end -->\n\n- b", "<ul>\n<li>a</li>\n</ul>\n<!-- end -->\n<ul>\n<li>b</li>\n</ul>\n")
+}
+
+/// Test code blocks.
+test "code blocks" {
+    check("    a\n      b\n\n    c\n\n", "<pre><code>a\n  b\n\nc\n</code></pre>\n")
+    check("\tx\ty", "<pre><code>x\ty\n</code></pre>\n")
+    check("```\n<a>\n  b\n```", "<pre><code>&lt;a&gt;\n  b\n</code></pre>\n")
+    check("```sr ignore\nx\n```", "<pre><code class=\"language-sr\">x\n</code></pre>\n")
+    check("~~~ a`b\nx\n~~~~", "<pre><code class=\"language-a`b\">x\n</code></pre>\n")
+    check("````\n```\n````", "<pre><code>```\n</code></pre>\n")
+    check("```\nopen\n", "<pre><code>open\n</code></pre>\n")
+    check("```\n\n  \n```", "<pre><code>\n  \n</code></pre>\n")
+    check("``` a`b\nx", "<p>``` a`b\nx</p>\n")
+    check("  ```\n  a\n b\n   c\n  ```", "<pre><code>a\nb\n c\n</code></pre>\n")
+    check("a\n```\nb\n```\nc", "<p>a</p>\n<pre><code>b\n</code></pre>\n<p>c</p>\n")
+    check("```\n``` x\n```", "<pre><code>``` x\n</code></pre>\n")
+    check("~~~\n```\n~~~", "<pre><code>```\n</code></pre>\n")
+    check("```\\*&amp;\n```", "<pre><code class=\"language-*&amp;\"></code></pre>\n")
+    check("a\n    b", "<p>a\nb</p>\n")
+}
+
+/// Test thematic breaks.
+test "thematic breaks" {
+    check("***\n---\n___", "<hr />\n<hr />\n<hr />\n")
+    check("- - -\n **  * ** * **", "<hr />\n<hr />\n")
+    check("--\n+++", "<p>--\n+++</p>\n")
+    check("-  -  - a", "<ul>\n<li>\n<ul>\n<li>\n<ul>\n<li>a</li>\n</ul>\n</li>\n</ul>\n</li>\n</ul>\n")
+    check("- a\n***\n- b", "<ul>\n<li>a</li>\n</ul>\n<hr />\n<ul>\n<li>b</li>\n</ul>\n")
+    check("_____\t", "<hr />\n")
+    check("*-*", "<p><em>-</em></p>\n")
+}
+
+/// Test definitions of references.
+test "references" {
+    check("[a]: /u 'T'\n\n[a] [A][] [text][a]", "<p><a href=\"/u\" title=\"T\">a</a> <a href=\"/u\" title=\"T\">A</a> <a href=\"/u\" title=\"T\">text</a></p>\n")
+    check("[a b]: </x y>\n\n[A\n  B]", "<p><a href=\"/x%20y\">A\nB</a></p>\n")
+    check("[a]: /1\n[a]: /2\n\n[a]", "<p><a href=\"/1\">a</a></p>\n")
+    check("[a]", "<p>[a]</p>\n")
+    check("[x]\n\n[x]: /late", "<p><a href=\"/late\">x</a></p>\n")
+    check("[a]: /u \"t\" no\n\n[a]", "<p>[a]: /u &quot;t&quot; no</p>\n<p>[a]</p>\n")
+    check("[a]: /u\n\"t\" no\n\n[a]", "<p>&quot;t&quot; no</p>\n<p><a href=\"/u\">a</a></p>\n")
+    check("[a]:\n\n[a]", "<p>[a]:</p>\n<p>[a]</p>\n")
+    check("[a]: <>\n\n[a]", "<p><a href=\"\">a</a></p>\n")
+    check("text\n[a]: /u", "<p>text\n[a]: /u</p>\n")
+    check("[a]: /u\n===\n[a]", "<p>===\n<a href=\"/u\">a</a></p>\n")
+    check("[a]: /u\n# [a]", "<h1><a href=\"/u\">a</a></h1>\n")
+    check("[\\]x]: /u\n\n[\\]x]", "<p><a href=\"/u\">]x</a></p>\n")
+    check("[]: /u\n\n[]", "<p>[]: /u</p>\n<p>[]</p>\n")
+    check("[ ]: /u\n\n[ ]", "<p>[ ]: /u</p>\n<p>[ ]</p>\n")
+    check("> [a]: /u\n\n[a]", "<blockquote>\n</blockquote>\n<p><a href=\"/u\">a</a></p>\n")
+    check("[a][b]\n\n[a]: /1", "<p>[a][b]</p>\n")
+    check("[a][b][c]\n\n[c]: /3\n[a]: /1", "<p>[a]<a href=\"/3\">b</a></p>\n")
+    check("[a](no more\n\n[a]: /1", "<p><a href=\"/1\">a</a>(no more</p>\n")
+    check("![a][]\n\n[a]: /1 (T)", "<p><img src=\"/1\" alt=\"a\" title=\"T\" /></p>\n")
+    check("[\u{424}\u{451}\u{1e9e}]: /u\n\n[\u{444}\u{401}SS]", "<p><a href=\"/u\">\u{444}\u{401}SS</a></p>\n")
+    check("[a]: /u\\*\\a%20b \"x\\\"y&copy;\"\n\n[a]", "<p><a href=\"/u*%5Ca%20b\" title=\"x&quot;y\u{a9}\">a</a></p>\n")
+}
+
+/// Test links.
+test "links" {
+    check("[a](/u)", "<p><a href=\"/u\">a</a></p>\n")
+    check("[a](/u \"T\")[b](/v 'T')[c](/w (T))", "<p><a href=\"/u\" title=\"T\">a</a><a href=\"/v\" title=\"T\">b</a><a href=\"/w\" title=\"T\">c</a></p>\n")
+    check("[a]()", "<p><a href=\"\">a</a></p>\n")
+    check("[a](<>)", "<p><a href=\"\">a</a></p>\n")
+    check("[a](<b c>)", "<p><a href=\"b%20c\">a</a></p>\n")
+    check("[a](b c)", "<p>[a](b c)</p>\n")
+    check("[a](b(c)d)", "<p><a href=\"b(c)d\">a</a></p>\n")
+    check("[a](b(c)", "<p>[a](b(c)</p>\n")
+    check("[a](b\\(c)", "<p><a href=\"b(c\">a</a></p>\n")
+    check("[a](/u\"T\")", "<p><a href=\"/u%22T%22\">a</a></p>\n")
+    check("[a](\n  /u\n  'x\ny'\n)", "<p><a href=\"/u\" title=\"x\ny\">a</a></p>\n")
+    check("[a] (/u)", "<p>[a] (/u)</p>\n")
+    check("[a [b] c](/u)", "<p><a href=\"/u\">a [b] c</a></p>\n")
+    check("[a](/u)](/v)", "<p><a href=\"/u\">a</a>](/v)</p>\n")
+    check("[a [b](/1) c](/2)", "<p>[a <a href=\"/1\">b</a> c](/2)</p>\n")
+    check("[*a](/u)*", "<p><a href=\"/u\">*a</a>*</p>\n")
+    check("*[a*](/u)", "<p>*<a href=\"/u\">a*</a></p>\n")
+    check("[`a](/u)`", "<p>[<code>a](/u)</code></p>\n")
+    check("[a](/u?x=1&amp;y=2&z)", "<p><a href=\"/u?x=1&amp;y=2&amp;z\">a</a></p>\n")
+    check("[a](\u{e4} b)", "<p>[a](\u{e4} b)</p>\n")
+    check("[a](/\u{e4}\")", "<p><a href=\"/%C3%A4%22\">a</a></p>\n")
+    check("\\[a](/u)", "<p>[a](/u)</p>\n")
+    check("[a\\](/u)", "<p>[a](/u)</p>\n")
+    check("[a](#f)", "<p><a href=\"#f\">a</a></p>\n")
+    check("[a](<b)c>)", "<p><a href=\"b)c\">a</a></p>\n")
+    check("[a](<b\nc>)", "<p>[a](<b\nc>)</p>\n")
+    check("[<b x=\"](/u)\">", "<p>[<b x=\"](/u)\"></p>\n")
+    check("[a](/u \"a \"b\" c\")", "<p>[a](/u &quot;a &quot;b&quot; c&quot;)</p>\n")
+}
+
+/// Test images, whose text loses its marks.
+test "images" {
+    check("![a *b* `c`](/i.png \"T\")", "<p><img src=\"/i.png\" alt=\"a b c\" title=\"T\" /></p>\n")
+    check("![a [b](/1)](/2)", "<p><img src=\"/2\" alt=\"a b\" /></p>\n")
+    check("![a ![b](/1)](/2)", "<p><img src=\"/2\" alt=\"a b\" /></p>\n")
+    check("[![a](/1)](/2)", "<p><a href=\"/2\"><img src=\"/1\" alt=\"a\" /></a></p>\n")
+    check("\\![a](/u)", "<p>!<a href=\"/u\">a</a></p>\n")
+    check("!\\[a]", "<p>![a]</p>\n")
+    check("![](/u)", "<p><img src=\"/u\" alt=\"\" /></p>\n")
+    check("! [a](/u)", "<p>! <a href=\"/u\">a</a></p>\n")
+}
+
+/// Test emphasis.
+test "emphasis" {
+    check("*a* _b_ **c** __d__", "<p><em>a</em> <em>b</em> <strong>c</strong> <strong>d</strong></p>\n")
+    check("a * b * c", "<p>a * b * c</p>\n")
+    check("a*b*c a_b_c", "<p>a<em>b</em>c a_b_c</p>\n")
+    check("*(a)*b _(a)_b", "<p>*(a)*b _(a)_b</p>\n")
+    check("a*\"b\"*", "<p>a*&quot;b&quot;*</p>\n")
+    check("_a_b_c_", "<p><em>a_b_c</em></p>\n")
+    check("***a***", "<p><em><strong>a</strong></em></p>\n")
+    check("***a** b*", "<p><em><strong>a</strong> b</em></p>\n")
+    check("***a* b**", "<p><strong><em>a</em> b</strong></p>\n")
+    check("**a*b*c**", "<p><strong>a<em>b</em>c</strong></p>\n")
+    check("*a **b***", "<p><em>a <strong>b</strong></em></p>\n")
+    check("**a **b** c**", "<p><strong>a <strong>b</strong> c</strong></p>\n")
+    check("*a**b*", "<p><em>a**b</em></p>\n")
+    check("**a*", "<p>*<em>a</em></p>\n")
+    check("*a**", "<p><em>a</em>*</p>\n")
+    check("****a****", "<p><strong><strong>a</strong></strong></p>\n")
+    check("*****a*****", "<p><em><strong><strong>a</strong></strong></em></p>\n")
+    check("*a _b* c_", "<p><em>a _b</em> c_</p>\n")
+    check("**a _b** c_", "<p><strong>a _b</strong> c_</p>\n")
+    check("* a*", "<ul>\n<li>a*</li>\n</ul>\n")
+    check("*a\nb*", "<p><em>a\nb</em></p>\n")
+    check("**", "<p>**</p>\n")
+    check("*a \\* b*", "<p><em>a * b</em></p>\n")
+    check("foo***bar***baz", "<p>foo<em><strong>bar</strong></em>baz</p>\n")
+    check("a**b**c__d__", "<p>a<strong>b</strong>c__d__</p>\n")
+    check("*\u{20ac}a*x", "<p><em>\u{20ac}a</em>x</p>\n")
+    check("a*\u{a0}b*", "<p>a*\u{a0}b*</p>\n")
+    check("\u{ab}*a*\u{bb}", "<p>\u{ab}<em>a</em>\u{bb}</p>\n")
+    check("**foo\"*bar*\"foo**", "<p><strong>foo&quot;<em>bar</em>&quot;foo</strong></p>\n")
+    check("_foo_bar", "<p>_foo_bar</p>\n")
+    check("*foo**bar**baz*", "<p><em>foo<strong>bar</strong>baz</em></p>\n")
+}
+
+/// Test code spans.
+test "code spans" {
+    check("`a`", "<p><code>a</code></p>\n")
+    check("`` a`b ``", "<p><code>a`b</code></p>\n")
+    check("` a `  `  `", "<p><code>a</code>  <code>  </code></p>\n")
+    check("`a\nb`", "<p><code>a b</code></p>\n")
+    check("`a", "<p>`a</p>\n")
+    check("``a`", "<p>``a`</p>\n")
+    check("`a\\`b`", "<p><code>a\\</code>b`</p>\n")
+    check("*a`*`", "<p>*a<code>*</code></p>\n")
+    check("\\`a`", "<p>`a`</p>\n")
+    check("`<b>&amp;`", "<p><code>&lt;b&gt;&amp;amp;</code></p>\n")
+    check("`a  b`", "<p><code>a  b</code></p>\n")
+    check("`[a`](/u)", "<p><code>[a</code>](/u)</p>\n")
+    check("a``b`c```d``", "<p>a<code>b`c```d</code></p>\n")
+}
+
+/// Test escapes and entities.
+test "escapes and entities" {
+    check("\\!\\\"\\#\\$\\%\\&\\'\\(\\)\\*\\+\\,\\-\\.\\/\\:\\;\\<\\=\\>\\?\\@\\[\\\\\\]\\^\\_\\`\\\{\\|\\\}\\~", "<p>!&quot;#$%&amp;'()*+,-./:;&lt;=&gt;?@[\\]^_`\{|\}~</p>\n")
+    check("\\a\\ \\1", "<p>\\a\\ \\1</p>\n")
+    check("&amp;&lt;&copy;&nbsp;&auml;&apos;&infin;", "<p>&amp;&lt;\u{a9}\u{a0}\u{e4}'\u{221e}</p>\n")
+    check("&#65;&#x42;&#X43;&#0;&#x110000;&#xD800;", "<p>ABC\u{fffd}\u{fffd}\u{fffd}</p>\n")
+    check("&#12345678;&#x1234567;&#;&#x;&amp &nope; &;", "<p>&amp;#12345678;&amp;#x1234567;&amp;#;&amp;#x;&amp;amp &amp;nope; &amp;;</p>\n")
+    check("&#42;a&#42;", "<p>*a*</p>\n")
+    check("&#35; a", "<p># a</p>\n")
+    check("< > \" &", "<p>&lt; &gt; &quot; &amp;</p>\n")
+    check("\\&amp;", "<p>&amp;amp;</p>\n")
+}
+
+/// Test autolinks.
+test "autolinks" {
+    check("<https://a.b/c?d=e&f>", "<p><a href=\"https://a.b/c?d=e&amp;f\">https://a.b/c?d=e&amp;f</a></p>\n")
+    check("<MAILTO:a@b.c>", "<p><a href=\"MAILTO:a@b.c\">MAILTO:a@b.c</a></p>\n")
+    check("<made-up+x.1:x>", "<p><a href=\"made-up+x.1:x\">made-up+x.1:x</a></p>\n")
+    check("<a.b@c-d.e>", "<p><a href=\"mailto:a.b@c-d.e\">a.b@c-d.e</a></p>\n")
+    check("<a:b>", "<p>&lt;a:b&gt;</p>\n")
+    check("<https://a b>", "<p>&lt;https://a b&gt;</p>\n")
+    check("<https://a.b/\\[\\>", "<p><a href=\"https://a.b/%5C%5B%5C\">https://a.b/\\[\\</a></p>\n")
+    check("<a@b..c>", "<p>&lt;a@b..c&gt;</p>\n")
+    check("<a@-b>", "<p>&lt;a@-b&gt;</p>\n")
+    check("<>", "<p>&lt;&gt;</p>\n")
+    check("< https://a.b >", "<p>&lt; https://a.b &gt;</p>\n")
+    check("https://a.b", "<p>https://a.b</p>\n")
+}
+
+/// Test raw HTML in lines and blocks, when it is allowed.
+test "raw HTML" {
+    check("a <b c=\"d\" e='f' g=h i j = k/> </b >", "<p>a <b c=\"d\" e='f' g=h i j = k/> </b ></p>\n")
+    check("a <b c='d\ne'>", "<p>a <b c='d\ne'></p>\n")
+    check("a <1> <b c==d> <b c=\"d\"e> </b c>", "<p>a &lt;1&gt; &lt;b c==d&gt; &lt;b c=&quot;d&quot;e&gt; &lt;/b c&gt;</p>\n")
+    check("a <!-- b\nc --> <!--> x --> <?d?> <!E f> <![CDATA[g]]>", "<p>a <!-- b\nc --> <!--> x --&gt; <?d?> <!E f> <![CDATA[g]]></p>\n")
+    check("a <!-- b", "<p>a &lt;!-- b</p>\n")
+    check("<div>\n*a*\n\n*b*\n</div>", "<div>\n*a*\n<p><em>b</em></p>\n</div>\n")
+    check("<pre>\n\n*a*\n</pre> b\nc", "<pre>\n\n*a*\n</pre> b\n<p>c</p>\n")
+    check("<!-- a\n\nb --> c\nd", "<!-- a\n\nb --> c\n<p>d</p>\n")
+    check("<x-y a=b>\n*a*\n\n</x-y>\nb", "<x-y a=b>\n*a*\n</x-y>\nb\n")
+    check("a\n<x-y>\n<div>\n*b*", "<p>a\n<x-y></p>\n<div>\n*b*\n")
+    check("<b> a", "<p><b> a</p>\n")
+    check("  <div>\n    </div>", "  <div>\n    </div>\n")
+    check("    <div>", "<pre><code>&lt;div&gt;\n</code></pre>\n")
+    check("<?a\n\n?>\nb", "<?a\n\n?>\n<p>b</p>\n")
+    check("<!A\n\n>\nb", "<!A\n\n>\n<p>b</p>\n")
+    check("<![CDATA[\n\n]]>\nb", "<![CDATA[\n\n]]>\n<p>b</p>\n")
+    check("<script>\n\nx</STYLE>\ny", "<script>\n\nx</STYLE>\n<p>y</p>\n")
+    check("> <div>\na", "<blockquote>\n<div>\n</blockquote>\n<p>a</p>\n")
+    check("<divx>a", "<p><divx>a</p>\n")
+    check("</section  >a", "</section  >a\n")
+}
+
+/// Test tables.
+test "tables" {
+    check("| a | b |\n|---|:-:|\n| 1 | 2 |\n| 3 |\n| 4 | 5 | 6 |", "<table>\n<thead>\n<tr>\n<th>a</th>\n<th align=\"center\">b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>1</td>\n<td align=\"center\">2</td>\n</tr>\n<tr>\n<td>3</td>\n<td align=\"center\"></td>\n</tr>\n<tr>\n<td>4</td>\n<td align=\"center\">5</td>\n</tr>\n</tbody>\n</table>\n")
+    check("a|b|c\n:-|-:|---\n*x*|`y`|z\n\nd", "<table>\n<thead>\n<tr>\n<th align=\"left\">a</th>\n<th align=\"right\">b</th>\n<th>c</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td align=\"left\"><em>x</em></td>\n<td align=\"right\"><code>y</code></td>\n<td>z</td>\n</tr>\n</tbody>\n</table>\n<p>d</p>\n")
+    check("a|b\n-|-", "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n</table>\n")
+    check("| a |\n| - |\n| b |", "<table>\n<thead>\n<tr>\n<th>a</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>b</td>\n</tr>\n</tbody>\n</table>\n")
+    check("a|b\n-|-|-", "<p>a|b\n-|-|-</p>\n")
+    check("a\n-|", "<p>a\n-|</p>\n")
+    check("a \\| b | c\n--|--\n`\\|` | \\\\ d", "<table>\n<thead>\n<tr>\n<th>a | b</th>\n<th>c</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td><code>|</code></td>\n<td>\\ d</td>\n</tr>\n</tbody>\n</table>\n")
+    // A backslash right before a `|` counts, though another one stands before it.
+    check("a|b\n-|-\nx\\\\|y", "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>x|y</td>\n<td></td>\n</tr>\n</tbody>\n</table>\n")
+    check("a|b\n-|-\nc\n> d", "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>c</td>\n<td></td>\n</tr>\n</tbody>\n</table>\n<blockquote>\n<p>d</p>\n</blockquote>\n")
+    check("text\na|b\n-|-\n1|2", "<p>text</p>\n<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>1</td>\n<td>2</td>\n</tr>\n</tbody>\n</table>\n")
+    check("a|b\n-|x", "<p>a|b\n-|x</p>\n")
+}
+
+/// Test text that is struck out.
+test "strikethrough" {
+    check("~~a~~ b", "<p><del>a</del> b</p>\n")
+    check("~~a ~~b", "<p>~~a ~~b</p>\n")
+    check("**~~a~~**", "<p><strong><del>a</del></strong></p>\n")
+    check("~~*a~~*", "<p><del>*a</del>*</p>\n")
+    check("~~~a~~~ b", "<pre><code class=\"language-a~~~\"></code></pre>\n")
+    check("~~a\n\nb~~", "<p>~~a</p>\n<p>b~~</p>\n")
+}
+
+/// `text` as HTML in the ordinary way.
+safe(text: str) : str => Markdown.parse(text).to_html()
+
+/// Test that HTML from the text and addresses that run scripts do not get through.
+test "safe output" {
+    assert_eq(safe("a <b onclick=\"x\">c</b>"), "<p>a &lt;b onclick=&quot;x&quot;&gt;c&lt;/b&gt;</p>\n")
+    assert_eq(safe("<script>\nalert(1)\n</script>"), "<p>&lt;script&gt;\nalert(1)\n&lt;/script&gt;</p>\n")
+    for url in ["javascript:x", "JavaScript:x", "vbscript:x", "data:text/html,x", "java&#10;script:x", "&#1;javascript:x", "java&Tab;script:x", "&#106;avascript:x", "javascript&#58;x", "\\javascript:x"] {
+        html = safe("[a *b*](" + url + ")")
+        #assert(host.sys_byte_find(html, "=\"javascript", 0) < 0 && host.sys_byte_find(html, "=\"data", 0) < 0)
+        // Unknown entities and backslashes remain, so these are paths of the same site.
+        kept = url == "java&Tab;script:x" || url == "\\javascript:x"
+        assert_eq(html == "<p>a <em>b</em></p>\n", !kept)
+    }
+    assert_eq(safe("<javascript:x> ![a *b*](data:x) [c]\n\n[c]: < javascript:x>"), "<p>javascript:x a b c</p>\n")
+    assert_eq(safe("[a](javascripts:x) [b](/javascript:x) [c](?data:)"), "<p><a href=\"javascripts:x\">a</a> <a href=\"/javascript:x\">b</a> <a href=\"?data:\">c</a></p>\n")
+    // Options allow HTML, not such addresses.
+    check("<i>[a](javascript:x)</i>", "<p><i>a</i></p>\n")
+    assert_eq(safe("[a](</u\"onclick=\"x> \"\\\" y=\\\"<\")"), "<p><a href=\"/u%22onclick=%22x\" title=\"&quot; y=&quot;&lt;\">a</a></p>\n")
+    assert_eq(safe("![\"><b>](/u)"), "<p><img src=\"/u\" alt=\"&quot;&gt;\" /></p>\n")
+    assert_eq(safe("``` \"><b>\n```"), "<pre><code class=\"language-&quot;&gt;&lt;b&gt;\"></code></pre>\n")
+    check("a\u{0}b", "<p>a\u{fffd}b</p>\n")
+}
+
+/// Test the boxes of task lists.
+test "task lists" {
+    html = Markdown.parse("- [ ] a\n- [x] *b*\n- [X]  c\n- [y] d\n- [ ]\n- [x]e\n- # [x] f\n").to_html()
+    assert_eq(html, "<ul>\n<li><input type=\"checkbox\" disabled=\"\" /> a</li>\n<li><input type=\"checkbox\" checked=\"\" disabled=\"\" /> <em>b</em></li>\n<li><input type=\"checkbox\" checked=\"\" disabled=\"\" /> c</li>\n<li>[y] d</li>\n<li>[ ]</li>\n<li>[x]e</li>\n<li>\n<h1>[x] f</h1>\n</li>\n</ul>\n")
+    check("1. [ ] a\n\n   b\n", "<ol>\n<li>\n<p><input type=\"checkbox\" disabled=\"\" /> a</p>\n<p>b</p>\n</li>\n</ol>\n")
+    check("[x] a", "<p>[x] a</p>\n")
+}
+
+/// Test the document as values.
+test "tree" {
+    doc = Markdown.parse("# A *b*\n\n3. [x] c\n\n---\n\n```sr x\nd\n```\n\n[e](/f 'g')  \n<h>")
+    want = [
+        MdBlock.Heading(1, [MdInline.Text("A "), MdInline.Emphasis([MdInline.Text("b")])]),
+        MdBlock.Numbered(3, [MdItem.{blocks: [MdBlock.Paragraph([MdInline.Text("c")])], done: true}], true),
+        MdBlock.Rule,
+        MdBlock.CodeBlock("sr x", "d\n"),
+        MdBlock.Paragraph([MdInline.Link("/f", "g", [MdInline.Text("e")]), MdInline.HardBreak, MdInline.HtmlTag("<h>")]),
+    ]
+    #assert(doc.blocks == want)
+    // Text that is read in pieces is one value.
+    #assert(Markdown.parse("a_b\\*c&amp;[d]").blocks == [MdBlock.Paragraph([MdInline.Text("a_b*c&[d]")])])
+}
+
+/// Test the text without marks.
+test "plain text" {
+    text = "# A *b*\n\nc [d](/e) ![f `g`](/h)  \ni <b>j</b>\n\n> k\n>\n> l\n\n- m\n  - n\n- o\n\n---\n\n9. p\n\n   q\n10. r\n\n<div>\n\n    s\n\n    t\n\n|u|v|\n|-|-|\n|w|\n"
+    assert_eq(Markdown.parse(text).to_text(), "A b\n\nc d f g\ni j\n\nk\n\nl\n\n- m\n  - n\n- o\n\n9. p\n\n   q\n\n10. r\n\ns\n\nt\n\nu\tv\nw\t")
+    assert_eq(Markdown.parse("").to_text(), "")
+    assert_eq(Markdown.parse("\n---\n").to_text(), "")
+}
+
+/// `part`, `n` times.
+many(part: str, n: i64) : str {
+    out = ""
+    for 0..n { out += part }
+    out
+}
+
+/// Test texts that nest too deeply, that repeat marks without end, and a table that grows.
+test "hostile texts" {
+    // Text that is read in many pieces is one part.
+    assert_eq(Markdown.parse(many("<[", 2000)).blocks, [MdBlock.Paragraph([MdInline.Text(many("<[", 2000))])])
+    n = 3000
+    assert_eq(safe(many(">", n)), many("<blockquote>\n", MD_MAX_DEPTH) + "<p>" + many("&gt;", n - MD_MAX_DEPTH) + "</p>\n" + many("</blockquote>\n", MD_MAX_DEPTH))
+    #assert(len(safe(many("- ", n) + "a")) < 12 * n)
+    // What lies too deep keeps its text.
+    deep = many("*a **a ", n) + "b" + many(" a** a*", n)
+    assert_eq(len(Markdown.parse(deep).to_text()), 8 * n + 1)
+    assert_eq(Markdown.parse(many("![", n) + "a" + many("](/u)", n)).to_text(), "a")
+    for ["*a ", "a**b", "_a *b ", "[", "[a](", "[a](<b", "[a](/u \"", "![a", "`a``", "<!-- ", "<a b='", "<?", "&", "~a ~~b ", "<a@b.", "[a]: b '\n", "\\", "\t", "|", "1. ", "> - "] {
+        #assert(len(safe(many(it, n))) >= 0)
+    }
+    head = many("a|", 200) + "\n" + many("-|", 200) + "\n"
+    table = Markdown.parse(head + many("a\n", 1000))
+    // The rows that no longer fit are a paragraph.
+    assert_eq(len(table.blocks), 2)
+}

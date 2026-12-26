@@ -1,0 +1,440 @@
+// Game server over WebSocket: it alone moves the players, 60 times a second; clients predict
+//
+// Run:   super run examples/20_game_server_ws_sync/src/main.sr
+// Serve: super run examples/20_game_server_ws_sync/src/main.sr -- --serve 127.0.0.1:8080
+//        A client connects to ws://127.0.0.1:8080/play, reads its id, sends inputs, gets snapshots.
+// Test:  super test examples/20_game_server_ws_sync/
+
+use std.core.bytes
+use std.core.str
+use std.math.rand
+use std.net.http
+use std.net.ws
+use std.sys.cli
+use std.sys.signal
+use std.sys.time
+
+/// The field is a square with sides of `Side` units. A player moves `Speed` of them per step.
++Side, +Speed = 4096, 8
+/// Steps per second, and steps from one snapshot to the next.
++Rate, +Every = 60, 3
++MaxPlayers = 64
+/// Inputs that may wait for their step. Whoever sends more is not playing by the clock.
++MaxWaiting = 120
+
+/// The keys held during one step: `dx` and `dy` are -1, 0 or 1.
+/// On the wire: 4 bytes number, 1 byte with one of the nine directions.
++Input = {
+    /// Counts the inputs of a player, from 1.
+    number: i64
+    dx: i64
+    dy: i64
+
+    bytes(self) : _ {
+        out = ByteBuf.new()
+        @out.put_u32_be(self.number)
+        @out.put_u8((self.dx + 1) * 3 + self.dy + 1)
+        out.data
+    }
+}
+
++read_input(data: _) : Input! {
+    ensure len(data) == 5 && data[4] < 9 else { fail "not an input" }
+    Input{number: u32_be(data[0], data[1], data[2], data[3]), dx: data[4] / 3 - 1, dy: data[4] % 3 - 1}
+}
+
++Spot = {
+    x: i64
+    y: i64
+
+    /// Where `input` leads. Server and client share this rule, and whole numbers give both the
+    /// same result to the last digit.
+    after_input(self, input: Input) : Spot {
+        Spot{x: within(self.x + input.dx * Speed), y: within(self.y + input.dy * Speed)}
+    }
+}
+
+within(n: i64) : i64 {
+    if n < 0 { return 0 }
+    n < Side ? n : Side - 1
+}
+
+/// What everyone may know about a player.
++Seen = {
+    id: i64
+    /// Number of the last input that counted.
+    number: i64
+    spot: Spot
+}
+
+/// The whole game at one moment, so that a lost snapshot does not matter.
+/// On the wire: 4 bytes tick, then for each player 1 byte id, 4 bytes number, 2 bytes x, 2 bytes y.
++Snapshot = {
+    tick: i64
+    players: _
+
+    bytes(self) : _ {
+        out = ByteBuf.new()
+        @out.put_u32_be(self.tick)
+        for self.players {
+            @out.put_u8(it.id)
+            @out.put_u32_be(it.number)
+            @out.put_u16_be(it.spot.x)
+            @out.put_u16_be(it.spot.y)
+        }
+        out.data
+    }
+}
+
++read_snapshot(data: _) : Snapshot! {
+    from, players = reader(data), []
+    tick = @from.read_u32_be() or err { fail err }
+    while from.remaining() > 0 {
+        id = @from.read_u8() or err { fail err }
+        number = @from.read_u32_be() or err { fail err }
+        x = @from.read_u16_be() or err { fail err }
+        y = @from.read_u16_be() or err { fail err }
+        @players.push(Seen{id, number, spot: Spot{x, y}})
+    }
+    Snapshot{tick, players}
+}
+
+Player = {
+    spot: Spot
+    number: i64 = 0
+    inputs: _ = []
+}
+
++World = {
+    tick: i64 = 0
+    /// Player by id, as text.
+    players: _ = {}
+
+    /// Id of a new player, or 0 when the game is full.
+    join(@self) : i64 {
+        id = (1..MaxPlayers + 1).find(|id| { !self.players.has("{id}") }) or { return 0 }
+        self.players["{id}"] = Player{spot: Spot{x: id * 60, y: Side / 2}}
+        id
+    }
+
+    /// Each player gets one input per step, however fast they send: nobody can run faster.
+    step(@self) {
+        self.tick += 1
+        for id in self.players.keys() {
+            player = self.players[id]
+            if len(player.inputs) > 0 {
+                input = @player.inputs.remove(0)
+                player.spot = player.spot.after_input(input)
+                player.number = input.number
+                self.players[id] = player
+            }
+        }
+    }
+
+    snapshot(self) : Snapshot {
+        players = self.players.keys().map(|id| {
+            Seen{id: id.to_i64() or 0, number: self.players[id].number, spot: self.players[id].spot}
+        })
+        Snapshot{tick: self.tick, players}
+    }
+}
+
+/// The client's side of the game: shows a move at once and takes it back if the server disagrees.
++Predicted = {
+    id: i64
+    spot: Spot = Spot{x: 0, y: 0}
+    number: i64 = 0
+    /// Inputs that no snapshot has confirmed yet.
+    open: _ = []
+
+    press(@self, dx: i64, dy: i64) : Input {
+        self.number += 1
+        input = Input{number: self.number, dx, dy}
+        @self.open.push(input)
+        self.spot = self.spot.after_input(input)
+        input
+    }
+
+    /// Start from where the server says we were, and repeat what it had not seen by then.
+    correct(@self, snapshot: Snapshot) {
+        me = snapshot.players.find(|seen| { seen.id == self.id }) or { return }
+        self.open = self.open.keep(it.number > me.number)
+        self.spot = me.spot
+        for self.open { self.spot = self.spot.after_input(it) }
+    }
+}
+
+/// Where one player's snapshots go.
+Screen = {
+    out: chan[_]
+    /// How many wait there.
+    waiting: _
+
+    /// A client that is behind gets the next snapshot instead of this one.
+    show(self, data: _) {
+        waiting = self.waiting
+        if waiting.load() < 4 {
+            @waiting += 1
+            self.out.send(data)
+        }
+    }
+}
+
+Event = {
+    /// Answered with the id, or 0.
+    Join(screen: Screen, answer: chan[i64])
+    Press(id: i64, input: Input)
+    Part(id: i64)
+}
+
+/// The only task that touches the world: handles events while there is time, and steps by the clock.
+play(events: chan[Event]) {
+    world, screens, start = World{}, {}, monotonic_ms()
+    loop {
+        // Counted from the start, so that late steps do not add up.
+        left = start + (world.tick + 1) * 1000 / Rate - monotonic_ms()
+        if left <= 0 {
+            @world.step()
+            if world.tick % Every == 0 {
+                data = world.snapshot().bytes()
+                for screens.values() { it.show(data) }
+            }
+            continue
+        }
+        select {
+            event = events.recv() => {
+                when event or { return } {
+                    Event.Join { screen, answer } => {
+                        id = @world.join()
+                        if id > 0 { screens["{id}"] = screen }
+                        answer.send(id)
+                    }
+                    Event.Press { id, input } => {
+                        inputs = world.players["{id}"].inputs
+                        if len(inputs) < MaxWaiting { @world.players["{id}"].inputs.push(input) }
+                    }
+                    Event.Part { id } => {
+                        @world.players.remove("{id}")
+                        screens["{id}"].out.close()
+                        @screens.remove("{id}")
+                    }
+                }
+            }
+            after left => {}
+        }
+    }
+}
+
+/// One player's connection. The reader runs here, the writer in a task beside it.
+attend(conn: _, req: Request, events: chan[Event]) {
+    ws = WsConn.accept(conn, req) or err { return }
+    screen, answer = Screen{out: chan[_](4), waiting: shared 0}, chan[i64](1)
+    events.send(Event.Join(screen, answer))
+    id = answer.recv() or 0
+    if id == 0 {
+        @ws.close(1013, "the game is full")
+        return
+    }
+    @ws.send_binary([id]) or -1
+    writer = spawn deliver(@ws, screen)
+    loop {
+        got = @ws.recv() or err { break }
+        input = read_input(got.data) or err {
+            @ws.close(1007, err)
+            break
+        }
+        events.send(Event.Press(id, input))
+    }
+    events.send(Event.Part(id))
+    await writer
+    @ws.close(1000, "bye")
+}
+
+deliver(@ws: WsConn, screen: Screen) {
+    waiting = screen.waiting
+    for data in screen.out {
+        @waiting -= 1
+        @ws.send_binary(data) or err { break }
+    }
+}
+
++game_app(events: chan[Event]) : App {
+    app = App.new()
+    @app.get("/play", |req| { takeover(|conn| { attend(conn, req, events) }) })
+    app
+}
+
+/// A server on a free local port while `visit` runs, given the address.
+with_server(visit: _) {
+    events = chan[Event](256)
+    srv = Server.listen("127.0.0.1:0") or err { panic err }
+    stop = Notify.graceful() or err { panic err }
+    game = spawn play(events)
+    app = game_app(events)
+    server = spawn { Server.serve(@srv, @app, stop) }
+    visit("ws://127.0.0.1:{srv.port()}/play")
+    stop.inject(SIGTERM) or err { panic err }
+    await server or err { panic err }
+    @stop.close()
+    events.close()
+    await game
+}
+
+/// A connection and what it predicts.
+Pilot = {
+    ws: WsConn
+    me: Predicted
+
+    enter(url: str) : Pilot {
+        ws = WsConn.connect(url) or err { panic err }
+        ws.set_timeout(5000)
+        hello = @ws.recv() or err { panic err }
+        pilot = Pilot{ws, me: Predicted{id: hello.data[0]}}
+        @pilot.see()
+        pilot
+    }
+
+    press(@self, dx: i64, dy: i64) {
+        @self.ws.send_binary(@self.me.press(dx, dy).bytes()) or err { panic err }
+    }
+
+    /// Take in the next snapshot.
+    see(@self) : Snapshot {
+        got = @self.ws.recv() or err { panic err }
+        snapshot = read_snapshot(got.data) or err { panic err }
+        @self.me.correct(snapshot)
+        snapshot
+    }
+
+    /// Take in snapshots until the server has seen every input.
+    settle(@self) : Snapshot {
+        snapshot = @self.see()
+        while len(self.me.open) > 0 { snapshot = @self.see() }
+        snapshot
+    }
+}
+
++main() {
+    args = cli_args().skip(1)
+    if len(args) == 2 && args[0] == "--serve" {
+        events = chan[Event](256)
+        _game = spawn play(events)
+        app = game_app(events)
+        @app.serve(args[1]) or err { print(err) }
+        return
+    }
+    with_server(|url| {
+        a, b = Pilot.enter(url), Pilot.enter(url)
+        print("a starts at {a.me.spot}, b at {b.me.spot}")
+        for 0..30 {
+            @a.press(1, it < 20 ? 0 : -1)
+            @b.press(-1, 0)
+        }
+        print("a expects {a.me.spot}, b {b.me.spot}")
+        @a.settle()
+        last = @b.settle()
+        for last.players { print("the server has {it.id} at {it.spot} after {it.number} inputs") }
+        for [a, b] { @it.ws.close(1000, "bye") }
+    })
+}
+
+test "messages have these layouts" {
+    input = Input{number: 258, dx: -1, dy: 1}
+    assert_eq(input.bytes(), [0, 0, 1, 2, 2])
+    for dx in -1..2 {
+        for dy in -1..2 { assert_eq(read_input(Input{number: 7, dx, dy}.bytes()) or err { panic err }, Input{number: 7, dx, dy}) }
+    }
+    snapshot = Snapshot{tick: 3, players: [Seen{id: 9, number: 1, spot: Spot{x: 257, y: 2}}]}
+    assert_eq(snapshot.bytes(), [0, 0, 0, 3, 9, 0, 0, 0, 1, 1, 1, 0, 2])
+    assert_eq(read_snapshot(snapshot.bytes()) or err { panic err }, snapshot)
+    #assert_err(read_input([0, 0, 0, 1, 9]))
+    #assert_err(read_input([0, 0, 1, 2]))
+    #assert_err(read_snapshot([0, 0, 0, 3, 9, 0]))
+}
+
+test "one input per step, and the field has walls" {
+    world = World{}
+    id = @world.join()
+    for 1..31 { @world.players["{id}"].inputs.push(Input{number: it, dx: -1, dy: 0}) }
+    @world.step()
+    assert_eq(world.players["{id}"].spot, Spot{x: 52, y: 2048})
+    for 0..40 { @world.step() }
+    assert_eq(world.snapshot(), Snapshot{tick: 41, players: [Seen{id, number: 30, spot: Spot{x: 0, y: 2048}}]})
+}
+
+test "a full game takes the next player when one leaves" {
+    world = World{}
+    assert_eq((0..MaxPlayers).map(@world.join()), (1..MaxPlayers + 1).map(it))
+    assert_eq(@world.join(), 0)
+    @world.players.remove("17")
+    assert_eq([@world.join(), @world.join()], [17, 0])
+}
+
+/// Where a list of moves leads, worked out without the game's own rule.
+walk(from: Spot, moves: _) : Spot {
+    x, y = from.x, from.y
+    for moves {
+        x = [0, x + it[0] * 8, 4095].median()
+        y = [0, y + it[1] * 8, 4095].median()
+    }
+    Spot{x, y}
+}
+
+median(three: _) : i64 {
+    @three.sort()
+    three[1]
+}
+
+test "however late the snapshots are, the prediction is where the server will be" {
+    rng = Rng.new(20)
+    world, moves, late = World{}, [], []
+    me = Predicted{id: @world.join()}
+    start = world.players["1"].spot
+    @me.correct(world.snapshot())
+    for 0..600 {
+        if @rng.range(0, 10) > 0 {
+            move = [@rng.range(-1, 2), @rng.range(-1, 1)]
+            @moves.push(move)
+            @world.players["1"].inputs.push(@me.press(move[0], move[1]))
+        }
+        if @rng.range(0, 3) > 0 { @world.step() }
+        // Snapshots travel for a while, and every third one is lost.
+        if it % 3 > 0 { @late.push(world.snapshot()) }
+        if len(late) > @rng.range(0, 30) { @me.correct(@late.remove(0)) }
+        assert_eq(me.spot, walk(start, moves))
+    }
+    for 0..600 { @world.step() }
+    assert_eq(world.players["1"].spot, me.spot)
+}
+
+test "three players over real connections" {
+    began = monotonic_ms()
+    with_server(|url| {
+        rng, pilots, starts, moves = Rng.new(3), [], [], []
+        for 0..3 {
+            pilot = Pilot.enter(url)
+            @starts.push(pilot.me.spot)
+            @pilots.push(pilot)
+            @moves.push((0..25).map([@rng.range(-1, 2), @rng.range(-1, 2)]))
+        }
+        first = @pilots[0].see().tick
+        for i in 0..25 {
+            for p in 0..3 { @pilots[p].press(moves[p][i][0], moves[p][i][1]) }
+        }
+        last = first
+        for p in 0..3 {
+            last = @pilots[p].settle().tick
+            assert_eq(pilots[p].me.spot, walk(starts[p], moves[p]))
+        }
+        // 25 inputs take 25 steps, and no step comes before its time.
+        #assert(last % Every == 0 && last - first >= 25)
+        #assert(last * 1000 / Rate <= monotonic_ms() - began)
+        // Who sends something else is out, and the others see them go.
+        @pilots[1].ws.send_text("jump!") or -1
+        while len(@pilots[0].see().players) > 2 { }
+        loop { @pilots[1].ws.recv() or { break } }
+        assert_eq(pilots[1].ws.close_code, 1007)
+        assert_eq(@pilots[0].see().players.map(it.id), [1, 3])
+        for [0, 2] { @pilots[it].ws.close(1000, "bye") }
+    })
+}

@@ -1,0 +1,127 @@
+//! cockroachdb — connect to CockroachDB, and what it adds to PostgreSQL
+//!
+//! Import with:
+//!   use cockroachdb
+//!   use std.db.postgres
+//!
+//!   db = crdb_open("cockroachdb://app:secret@localhost:26257/shop?sslmode=require", 8) or err { return print(err) }
+//!   db.run("UPSERT INTO stock (sku, n) VALUES ($1, $2)", ["tea", 3]) or err { return print(err) }
+//!   db.tx_serializable(5, |tx| {
+//!       tx.run("UPDATE stock SET n = n - 1 WHERE sku = 'tea'", []) or err { fail err }
+//!   }) or err { print(err) }
+//!
+//! The connection is a `Pg` from `std.db.postgres`, which speaks CockroachDB's protocol, so queries,
+//! pools, COPY and errors are described there. Differences to know about:
+//!
+//! - Transactions are SERIALIZABLE, and under contention the server asks the client to run them
+//!   again (SQLSTATE 40001). `tx_serializable` does that; plain `tx` hands you the error.
+//! - `LISTEN` / `NOTIFY` do not exist, and there are no advisory locks.
+//! - `std.db.migrate` works; when two processes migrate at once, the one that lost runs its step again
+//!   and finds it applied.
+
+use std.core.collections
+use std.core.str
+use std.db.migrate
+use std.db.postgres
+use std.db.sql
+use std.sys.env
+
+/// Port when the url names none.
++CRDB_PORT = 26257
+
+/// `Pg.open` with CockroachDB's schemes (`cockroachdb://`, `cockroach://`, or `postgres://`) and port.
+/// Statements that change the schema stay inside transactions, as they do in PostgreSQL.
++crdb_open(url: str, size: i64) : Pg! {
+    target = crdb_url(url) or err { fail err }
+    Pg.open(target, size)
+}
+
+/// The PostgreSQL url behind a CockroachDB one.
++crdb_url(url: str) : str! {
+    u = host.sys_db_url(url, "cockroachdb,cockroach,postgres,postgresql") or err { fail "cockroachdb: {err}" }
+    parts = str_cut(url, "://")
+    query = str_cut(parts.tail, "?")
+    path = str_cut(query.head, "/")
+    port = u.port == 0 ? ":{CRDB_PORT}" : ""
+    extra = (u.params["options"] or "") == "" ? "options=-c%20autocommit_before_ddl%3Doff" : ""
+    settings = query.tail != "" && extra != "" ? "{query.tail}&{extra}" : query.tail + extra
+    "postgres://{path.head}{port}/{path.tail}?{settings}"
+}
+
+/// The ranges `table` is split into: `{start_key, end_key, range_id, …}`.
++ranges(db: Pg, table: str) : _! => db.query("SELECT start_key, end_key, range_id, replicas::text AS replicas FROM [SHOW RANGES FROM TABLE {sql_ident_path(table)}]", [])
+
+/// A cluster setting, as text.
++cluster_setting(db: Pg, name: str) : str! => db.value("SHOW CLUSTER SETTING {name}", [])
+
+test "urls get CockroachDB's port and keep their settings" {
+    assert_eq(crdb_url("cockroachdb://root@db/shop?options=-c%20x%3D1") or "", "postgres://root@db:26257/shop?options=-c%20x%3D1")
+    assert_eq(crdb_url("postgresql://a:p%40@db:5000/shop?sslmode=require") or "", "postgres://a:p%40@db:5000/shop?sslmode=require&options=-c%20autocommit_before_ddl%3Doff")
+    #assert(starts_with(crdb_url("cockroach://db") or "", "postgres://db:26257/?options="))
+    #assert_err(crdb_url("mysql://db"))
+}
+
+// SUPER_TEST_CRDB_URL=cockroachdb://user:password@host:port/db. The tests use tables `super_*`.
+
+live() : Pg? {
+    url = env_get_or("SUPER_TEST_CRDB_URL", "")
+    ensure url != "" else {
+        print("skipped (set SUPER_TEST_CRDB_URL): cockroachdb")
+        return none
+    }
+    db = crdb_open(url, 8) or err { panic "{err}" }
+    db.exec("DROP TABLE IF EXISTS super_stock, super_users, {MIGRATE_TABLE}") or err { panic "{err}" }
+    db
+}
+
+test "live: upsert, time travel, ranges and retries" {
+    db = live() or none
+    ensure db != none else { return }
+    db.exec("CREATE TABLE super_stock (sku STRING PRIMARY KEY, n INT8)") or err { panic "{err}" }
+    db.run("UPSERT INTO super_stock VALUES ($1, $2)", ["tea", 3]) or err { panic "{err}" }
+    db.run("UPSERT INTO super_stock VALUES ($1, $2)", ["tea", 0]) or err { panic "{err}" }
+    then = db.value("SELECT cluster_logical_timestamp()::string", []) or err { panic "{err}" }
+    scope {
+        for 0..4 {
+            spawn {
+                for 0..5 {
+                    db.tx_serializable(100, |tx| {
+                        n = tx.value("SELECT n FROM super_stock WHERE sku = 'tea'", []) or err { fail err }
+                        tx.run("UPDATE super_stock SET n = $1 WHERE sku = 'tea'", [n + 1]) or err { fail err }
+                    }) or err { print("lost an update: {err}") }
+                }
+            }
+        }
+    }
+    assert_eq(db.value("SELECT n FROM super_stock", []) or -1, 20)
+    assert_eq(db.value("SELECT n FROM super_stock AS OF SYSTEM TIME '{then}'", []) or -1, 0)
+    parts = db.ranges("super_stock") or err { panic "{err}" }
+    #assert(len(parts) >= 1)
+    #assert(contains(db.cluster_setting("version") or "", "."))
+    db.exec("DROP TABLE super_stock") or err { panic "{err}" }
+    @db.close()
+}
+
+test "live: migrations are transactional and run once" {
+    db = live() or none
+    ensure db != none else { return }
+    steps = [
+        Migration.{version: 1, name: "users", up: "CREATE TABLE super_users (id INT8 PRIMARY KEY)", down: "DROP TABLE super_users"},
+        Migration.{version: 2, name: "email", up: "ALTER TABLE super_users ADD COLUMN email STRING", down: "ALTER TABLE super_users DROP COLUMN email"},
+    ]
+    ran = chan[i64](8)
+    scope {
+        for 0..4 { spawn { ran.send(migrate(db, steps) or err { panic "{err}" }) } }
+    }
+    total = 0
+    for 0..4 { total += ran.recv() or 0 }
+    assert_eq(total, 2)
+    broken = arr_push(steps, Migration.{version: 3, name: "broken", up: "CREATE TABLE super_half (id INT8); SELECT nonsense", down: ""})
+    #assert_err(migrate(db, broken))
+    names = db.tables() or err { panic "{err}" }
+    #assert(len(names.keep(it == "super_half")) == 0)
+    assert_eq(migrate_version(db) or 0, 2)
+    assert_eq(migrate_down(db, steps, 0) or err { panic "{err}" }, 2)
+    db.exec("DROP TABLE {MIGRATE_TABLE}") or err { panic "{err}" }
+    @db.close()
+}

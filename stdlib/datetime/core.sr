@@ -1,0 +1,656 @@
+//! std.datetime -- civil dates, IANA time zones, calendar arithmetic, ISO 8601
+//!
+//! Separate from low-level `std.sys.time` (Instant / Duration / wall clock).
+//! Import: use std.datetime
+//!
+//!   d = Date.of(2024, 2, 29) or err { panic err }
+//!   z = Zone.of("America/New_York")
+//!   t = ZonedDateTime.of(d, Time.of(2, 30, 0), z) or none
+//!   s = t.format_iso8601()
+
+// --- civil helpers (Howard Hinnant civil_from_days / days_from_civil) -----------------
+
+/// Days from civil y-m-d to the Unix epoch day count (proleptic Gregorian).
++days_from_civil(y: i64, m: i64, d: i64) : i64 {
+    yy = y
+    if m <= 2 { yy = y - 1 }
+    era = 0
+    if yy >= 0 { era = yy / 400 } else { era = (yy - 399) / 400 }
+    yoe = yy - era * 400
+    mm = m
+    if m > 2 { mm = m - 3 } else { mm = m + 9 }
+    doy = (153 * mm + 2) / 5 + d - 1
+    doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+/// Civil y/m/d from a Unix-epoch day count.
++civil_from_days(z: i64) {
+    zz = z + 719468
+    era = 0
+    if zz >= 0 { era = zz / 146097 } else { era = (zz - 146096) / 146097 }
+    doe = zz - era * 146097
+    yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    y = yoe + era * 400
+    doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    mp = (5 * doy + 2) / 153
+    d = doy - (153 * mp + 2) / 5 + 1
+    m = mp + 3
+    if m > 12 { m = m - 12 }
+    if m <= 2 { y = y + 1 }
+    {year: y, month: m, day: d}
+}
+
+/// True for Gregorian leap years.
++is_leap_year(y: i64) : bool {
+    if y % 400 == 0 { return true }
+    if y % 100 == 0 { return false }
+    y % 4 == 0
+}
+
+/// Days in month `m` (1..12) of year `y`.
++days_in_month(y: i64, m: i64) : i64 {
+    when m {
+        1 => 31
+        2 => if is_leap_year(y) { 29 } else { 28 }
+        3 => 31
+        4 => 30
+        5 => 31
+        6 => 30
+        7 => 31
+        8 => 31
+        9 => 30
+        10 => 31
+        11 => 30
+        12 => 31
+        else => 0
+    }
+}
+
+/// `n` with zeros in front up to `width` digits; a minus sign comes before them.
++dt_pad(n: i64, width: i64) : str {
+    if n < 0 { return "-" + dt_pad(-n, width) }
+    out = "{n}"
+    while host.sys_str_len(out) < width { out = "0" + out }
+    out
+}
+
+/// Whole days in `seconds`, rounded down: the second before the epoch is in day -1.
+dt_days(seconds: i64) : i64 {
+    d = seconds / 86400
+    seconds % 86400 < 0 ? d - 1 : d
+}
+
+/// Day of the week of the epoch day `z`: 0 = Sunday .. 6 = Saturday (1970-01-01 was a Thursday).
+dt_weekday(z: i64) : i64 => ((z + 4) % 7 + 7) % 7
+
+/// Epoch day of the `nth` Sunday of a month, or of its last one when `nth` is 0.
+dt_sunday(y: i64, m: i64, nth: i64) : i64 {
+    if nth == 0 {
+        last = days_from_civil(y, m, days_in_month(y, m))
+        return last - dt_weekday(last)
+    }
+    first = days_from_civil(y, m, 1)
+    first + (7 - dt_weekday(first)) % 7 + 7 * (nth - 1)
+}
+
+/// Parse decimal digits `[lo, hi)` of `s`.
++dt_parse_int(s: str, lo: i64, hi: i64) : i64! {
+    n = host.sys_str_len(s)
+    ensure lo >= 0 && hi <= n && hi > lo else {
+        fail "datetime: bad slice"
+    }
+    v = 0
+    for lo..hi {
+        c = host.sys_ord(s[it])
+        ensure c >= 48 && c <= 57 else {
+            fail "datetime: non-digit"
+        }
+        v = v * 10 + (c - 48)
+    }
+    v
+}
+
+// --- Date / Time / DateTime ----------------------------------------------------------
+
+/// `Date` is a civil Gregorian calendar date (no time zone).
++Date: Display, Eq, Ord = {
+    year: i64 = 1970
+    month: i64 = 1
+    day: i64 = 1
+
+    display(self) : str => dt_pad(self.year, 4) + "-" + dt_pad(self.month, 2) + "-" + dt_pad(self.day, 2)
+
+    /// Construct a validated date, or fail.
+    of(y: i64, m: i64, d: i64) : Date! {
+        ensure m >= 1 && m <= 12 else {
+            fail "datetime: month out of range"
+        }
+        dim = days_in_month(y, m)
+        ensure d >= 1 && d <= dim else {
+            fail "datetime: day out of range"
+        }
+        Date.{year: y, month: m, day: d}
+    }
+
+    /// Unix epoch day count for this date.
+    to_epoch_days(self) : i64 => days_from_civil(self.year, self.month, self.day)
+
+    /// Date of Unix epoch day `z`.
+    from_epoch_days(z: i64) : Date {
+        c = civil_from_days(z)
+        Date.{year: c.year, month: c.month, day: c.day}
+    }
+
+    /// Add `n` calendar months (clamp day to month end).
+    add_months(self, n: i64) : Date {
+        total = self.year * 12 + (self.month - 1) + n
+        y = total / 12
+        m = total % 12 + 1
+        if m <= 0 {
+            m = m + 12
+            y = y - 1
+        }
+        dim = days_in_month(y, m)
+        d = self.day
+        if d > dim { d = dim }
+        Date.{year: y, month: m, day: d}
+    }
+
+    /// Add `n` calendar days.
+    add_days(self, n: i64) : Date => Date.from_epoch_days(self.to_epoch_days() + n)
+
+    /// Day of week: 0 = Sunday .. 6 = Saturday (Unix epoch was Thursday).
+    weekday(self) : i64 => dt_weekday(self.to_epoch_days())
+
+    eq(self, other: Date) : bool => self.year == other.year && self.month == other.month && self.day == other.day
+    cmp(self, other: Date) : i64 {
+        if self.year != other.year { return if self.year < other.year { 0 - 1 } else { 1 } }
+        if self.month != other.month { return if self.month < other.month { 0 - 1 } else { 1 } }
+        if self.day < other.day { 0 - 1 } else { if self.day > other.day { 1 } else { 0 } }
+    }
+}
+
+/// `Time` is a civil clock time (hour/minute/second + nanoseconds).
++Time: Display, Eq = {
+    hour: i64 = 0
+    minute: i64 = 0
+    second: i64 = 0
+    nano: i64 = 0
+
+    display(self) : str {
+        base = dt_pad(self.hour, 2) + ":" + dt_pad(self.minute, 2) + ":" + dt_pad(self.second, 2)
+        if self.nano == 0 { return base }
+        base + "." + dt_pad(self.nano, 9)
+    }
+
+    of(h: i64, mi: i64, se: i64) : Time! {
+        ensure h >= 0 && h <= 23 else {
+            fail "datetime: hour out of range"
+        }
+        ensure mi >= 0 && mi <= 59 else {
+            fail "datetime: minute out of range"
+        }
+        ensure se >= 0 && se <= 60 else {
+            fail "datetime: second out of range"
+        }
+        Time.{hour: h, minute: mi, second: se, nano: 0}
+    }
+
+    /// Seconds since midnight (leap second 60 counts as 60).
+    to_day_seconds(self) : i64 => self.hour * 3600 + self.minute * 60 + self.second
+
+    eq(self, other: Time) : bool {
+        self.hour == other.hour && self.minute == other.minute && self.second == other.second && self.nano == other.nano
+    }
+}
+
+/// Naive local date+time (no zone).
++NaiveDateTime: Display = {
+    date: Date = Date.{year: 1970, month: 1, day: 1}
+    time: Time = Time.{hour: 0, minute: 0, second: 0, nano: 0}
+
+    display(self) : str => "{self.date}T{self.time}"
+
+    of(d: Date, t: Time) : NaiveDateTime => NaiveDateTime.{date: d, time: t}
+
+    /// Unix seconds interpreting this as UTC.
+    to_unix_utc(self) : i64 => self.date.to_epoch_days() * 86400 + self.time.to_day_seconds()
+}
+
+// --- Time zones (curated IANA subset with DST transitions) ---------------------------
+
+/// One DST / offset transition: at `unix_utc` the offset becomes `offset_sec`.
++ZoneTransition = {
+    unix_utc: i64 = 0
+    offset_sec: i64 = 0
+    abbrev: str = "UTC"
+    is_dst: bool = false
+}
+
+/// `Zone` is an IANA time zone with a transition table.
++Zone: Display = {
+    name: str = "UTC"
+    /// Sorted ascending by `unix_utc`.
+    transitions: _ = []
+
+    display(self) : str => self.name
+
+    /// Look up a built-in zone, or fail.
+    of(name: str) : Zone! {
+        z = zone_builtin(name)
+        ensure host.sys_str_len(z.name) > 0 else {
+            fail "datetime: unknown zone {name}"
+        }
+        z
+    }
+
+    /// Fixed offset zone (`Etc/GMT+/-N` style), offset east of UTC in seconds.
+    fixed(name: str, offset_sec: i64) : Zone {
+        Zone.{
+            name,
+            transitions: [ZoneTransition.{unix_utc: 0 - 62135596800, offset_sec, abbrev: name, is_dst: false}]
+        }
+    }
+
+    /// Offset (seconds east of UTC) active at instant `unix_utc`.
+    offset_at(self, unix_utc: i64) : i64 {
+        n = host.sys_arr_len(self.transitions)
+        if n == 0 { return 0 }
+        off = self.transitions[0].offset_sec
+        for 0..n {
+            tr = self.transitions[it]
+            if unix_utc >= tr.unix_utc { off = tr.offset_sec }
+        }
+        off
+    }
+
+    /// Active transition at `unix_utc`.
+    transition_at(self, unix_utc: i64) : ZoneTransition {
+        n = host.sys_arr_len(self.transitions)
+        if n == 0 { return ZoneTransition{} }
+        cur = self.transitions[0]
+        for 0..n {
+            tr = self.transitions[it]
+            if unix_utc >= tr.unix_utc { cur = tr }
+        }
+        cur
+    }
+}
+
+/// When a clock change happens: the `nth` Sunday of `month` (0 = the last), `at` seconds after its
+/// midnight in UTC.
+DstRule = {
+    month: i64
+    nth: i64
+    at: i64
+}
+
+/// A zone that changes its clocks twice a year by the same rules, from 2008 to 2037. Earlier times
+/// get the standard time, later ones the last change.
+zone_yearly(name: str, std: ZoneTransition, dst: ZoneTransition, starts: DstRule, ends: DstRule) : Zone {
+    std.unix_utc = 0 - 62135596800
+    dst.is_dst = true
+    table = [std]
+    for 2008..2038 {
+        dst.unix_utc = dt_sunday(it, starts.month, starts.nth) * 86400 + starts.at
+        std.unix_utc = dt_sunday(it, ends.month, ends.nth) * 86400 + ends.at
+        // In the south the summer runs over the end of the year.
+        pair = starts.month < ends.month ? [dst, std] : [std, dst]
+        for pair { table = host.sys_arr_push(table, it) }
+    }
+    Zone.{name, transitions: table}
+}
+
+/// Built-in zones: UTC and some common IANA names, with their clock changes from 2008 to 2037.
++zone_builtin(name: str) : Zone {
+    hour = 3600
+    if name == "UTC" || name == "Etc/UTC" || name == "Z" {
+        return Zone.fixed("UTC", 0)
+    }
+    if name == "Etc/GMT" {
+        return Zone.fixed("Etc/GMT", 0)
+    }
+    if name == "Asia/Tokyo" {
+        return Zone.fixed("Asia/Tokyo", 9 * hour)
+    }
+    // North America: second Sunday of March to first Sunday of November, at 02:00 local time.
+    if name == "America/New_York" {
+        return zone_yearly(name, ZoneTransition{offset_sec: -5 * hour, abbrev: "EST"}, ZoneTransition{offset_sec: -4 * hour, abbrev: "EDT"}, DstRule{month: 3, nth: 2, at: 7 * hour}, DstRule{month: 11, nth: 1, at: 6 * hour})
+    }
+    if name == "America/Los_Angeles" {
+        return zone_yearly(name, ZoneTransition{offset_sec: -8 * hour, abbrev: "PST"}, ZoneTransition{offset_sec: -7 * hour, abbrev: "PDT"}, DstRule{month: 3, nth: 2, at: 10 * hour}, DstRule{month: 11, nth: 1, at: 9 * hour})
+    }
+    // Europe: last Sundays of March and October, at 01:00 UTC.
+    if name == "Europe/London" {
+        return zone_yearly(name, ZoneTransition{offset_sec: 0, abbrev: "GMT"}, ZoneTransition{offset_sec: hour, abbrev: "BST"}, DstRule{month: 3, nth: 0, at: hour}, DstRule{month: 10, nth: 0, at: hour})
+    }
+    // Sydney: first Sundays of October and April, at 02:00 standard time (16:00 UTC the day before).
+    if name == "Australia/Sydney" {
+        return zone_yearly(name, ZoneTransition{offset_sec: 10 * hour, abbrev: "AEST"}, ZoneTransition{offset_sec: 11 * hour, abbrev: "AEDT"}, DstRule{month: 10, nth: 1, at: -8 * hour}, DstRule{month: 4, nth: 1, at: -8 * hour})
+    }
+    Zone.{name: "", transitions: []}
+}
+
+/// Resolve local civil time in `zone` to a UTC unix second.
+/// DST gap → fail; DST overlap → prefer the earlier (DST) offset when `prefer_earlier`.
++resolve_local(zone: Zone, naive: NaiveDateTime, prefer_earlier: bool) : i64! {
+    local = naive.to_unix_utc() // treat fields as if UTC, then subtract candidate offsets
+    // Candidate offsets: unique offsets appearing in the table.
+    candidates = []
+    n = host.sys_arr_len(zone.transitions)
+    for 0..n {
+        off = zone.transitions[it].offset_sec
+        seen = false
+        cn = host.sys_arr_len(candidates)
+        for 0..cn {
+            if candidates[it] == off { seen = true }
+        }
+        if !seen { candidates = host.sys_arr_push(candidates, off) }
+    }
+    if host.sys_arr_len(candidates) == 0 { candidates = [0] }
+
+    hits = []
+    cn = host.sys_arr_len(candidates)
+    for 0..cn {
+        off = candidates[it]
+        utc = local - off
+        // Verify this offset is actually active at utc.
+        if zone.offset_at(utc) == off {
+            hits = host.sys_arr_push(hits, utc)
+        }
+    }
+    hn = host.sys_arr_len(hits)
+    ensure hn > 0 else {
+        fail "datetime: local time does not exist (DST gap)"
+    }
+    if hn == 1 { return hits[0] }
+    // Overlap: two UTC instants map to the same local wall time.
+    a = hits[0]
+    b = hits[1]
+    if a > b { a, b = b, a }
+    if prefer_earlier {
+        return a
+    }
+    b
+}
+
+/// Instant in a named time zone.
++ZonedDateTime: Display = {
+    unix_utc: i64 = 0
+    zone: Zone = Zone.fixed("UTC", 0)
+
+    display(self) : str => self.format_iso8601()
+
+    /// Instant from unix seconds in `zone`.
+    from_unix(unix_utc: i64, zone: Zone) : ZonedDateTime => ZonedDateTime.{unix_utc, zone}
+
+    /// Local civil fields in this zone at a UTC instant.
+    of(date: Date, time: Time, zone: Zone) : ZonedDateTime! {
+        naive = NaiveDateTime.of(date, time)
+        utc = resolve_local(zone, naive, true) or err {
+            fail err
+        }
+        ZonedDateTime.{unix_utc: utc, zone}
+    }
+
+    /// Local date in the zone.
+    local_date(self) : Date {
+        off = self.zone.offset_at(self.unix_utc)
+        local = self.unix_utc + off
+        Date.from_epoch_days(dt_days(local))
+    }
+
+    /// Local time in the zone.
+    local_time(self) : Time {
+        off = self.zone.offset_at(self.unix_utc)
+        local = self.unix_utc + off
+        s = local % 86400
+        if s < 0 { s = s + 86400 }
+        Time.{hour: s / 3600, minute: (s % 3600) / 60, second: s % 60, nano: 0}
+    }
+
+    /// Offset east of UTC at this instant.
+    offset_sec(self) : i64 => self.zone.offset_at(self.unix_utc)
+
+    /// ISO 8601 / RFC 3339 with numeric offset.
+    format_iso8601(self) : str {
+        d = self.local_date()
+        t = self.local_time()
+        off = self.offset_sec()
+        sign = "+"
+        abs = off
+        if off < 0 {
+            sign = "-"
+            abs = 0 - off
+        }
+        oh = abs / 3600
+        om = (abs % 3600) / 60
+        "{d}T{t}" + sign + dt_pad(oh, 2) + ":" + dt_pad(om, 2)
+    }
+}
+
+// --- ISO 8601 parse / format ---------------------------------------------------------
+
+/// Parse `YYYY-MM-DD`, and nothing around it.
++parse_date(s: str) : Date! {
+    ensure host.sys_str_len(s) == 10 && s[4] == "-" && s[7] == "-" else {
+        fail "datetime: expected YYYY-MM-DD"
+    }
+    y = dt_parse_int(s, 0, 4) or err {
+        fail err
+    }
+    m = dt_parse_int(s, 5, 7) or err {
+        fail err
+    }
+    d = dt_parse_int(s, 8, 10) or err {
+        fail err
+    }
+    Date.of(y, m, d)
+}
+
+/// Parse `HH:MM:SS`. A fraction of a second (`.5`) is checked and dropped.
++parse_time(s: str) : Time! {
+    n = host.sys_str_len(s)
+    ensure n >= 8 && s[2] == ":" && s[5] == ":" && dt_fraction_end(s, 8) == n else {
+        fail "datetime: expected HH:MM:SS"
+    }
+    h = dt_parse_int(s, 0, 2) or err {
+        fail err
+    }
+    mi = dt_parse_int(s, 3, 5) or err {
+        fail err
+    }
+    se = dt_parse_int(s, 6, 8) or err {
+        fail err
+    }
+    Time.of(h, mi, se)
+}
+
+/// Where the fraction of a second that may start at `at` ends; `at` when there is none.
+dt_fraction_end(s: str, at: i64) : i64 {
+    n = host.sys_str_len(s)
+    ensure at < n && s[at] == "." else { return at }
+    pos = at + 1
+    while pos < n && host.sys_ord(s[pos]) >= 48 && host.sys_ord(s[pos]) <= 57 { pos += 1 }
+    pos > at + 1 ? pos : at
+}
+
+/// Parse ISO 8601 / RFC 3339 (`2024-01-15T12:30:00.5+02:00`) into a UTC unix second. The offset is `Z`,
+/// `+HH:MM` or `+HHMM`; without one the time is taken as UTC. A fraction of a second is dropped.
++parse_iso8601(s: str) : i64! {
+    n = host.sys_str_len(s)
+    ensure n >= 19 else {
+        fail "datetime: ISO 8601 too short"
+    }
+    ensure s[10] == "T" || s[10] == "t" || s[10] == " " else {
+        fail "datetime: expected T between date and time"
+    }
+    d = parse_date(s[0..10]) or err {
+        fail err
+    }
+    t = parse_time(s[11..19]) or err {
+        fail err
+    }
+    naive = NaiveDateTime.of(d, t)
+    pos = dt_fraction_end(s, 19)
+    zone = s[pos..n]
+    if zone == "" || zone == "Z" || zone == "z" { return naive.to_unix_utc() }
+    zn = host.sys_str_len(zone)
+    ensure (zone[0] == "+" || zone[0] == "-") && (zn == 5 || (zn == 6 && zone[3] == ":")) else {
+        fail "datetime: bad offset {zone}"
+    }
+    oh = dt_parse_int(zone, 1, 3) or err {
+        fail err
+    }
+    om = dt_parse_int(zone, zn - 2, zn) or err {
+        fail err
+    }
+    ensure oh <= 23 && om <= 59 else {
+        fail "datetime: offset out of range {zone}"
+    }
+    off = oh * 3600 + om * 60
+    if zone[0] == "-" { off = -off }
+    naive.to_unix_utc() - off
+}
+
+/// Format unix UTC seconds as ISO 8601 with `Z`.
++format_iso8601_utc(unix: i64) : str {
+    d = Date.from_epoch_days(dt_days(unix))
+    s = unix % 86400
+    if s < 0 { s = s + 86400 }
+    t = Time.{hour: s / 3600, minute: (s % 3600) / 60, second: s % 60, nano: 0}
+    "{d}T{t}Z"
+}
+
+// --- tests ---------------------------------------------------------------------------
+
+test "leap years and month ends" {
+    #assert(is_leap_year(2024))
+    #assert(!(is_leap_year(1900)))
+    #assert(is_leap_year(2000))
+    assert_eq(days_in_month(2024, 2), 29)
+    assert_eq(days_in_month(2023, 2), 28)
+    d = Date.of(2024, 1, 31) or err { panic err }
+    m = d.add_months(1)
+    assert_eq(m.year, 2024)
+    assert_eq(m.month, 2)
+    assert_eq(m.day, 29)
+    m2 = m.add_months(1)
+    assert_eq(m2.month, 3)
+    assert_eq(m2.day, 29)
+}
+
+test "civil round-trip epoch days" {
+    d = Date.of(2024, 6, 15) or err { panic err }
+    z = d.to_epoch_days()
+    back = Date.from_epoch_days(z)
+    assert_eq(back.year, 2024)
+    assert_eq(back.month, 6)
+    assert_eq(back.day, 15)
+    epoch = Date.of(1970, 1, 1) or err { panic err }
+    assert_eq(epoch.to_epoch_days(), 0)
+}
+
+test "ISO 8601 parse/format round-trip" {
+    u = parse_iso8601("2024-01-15T12:30:00Z") or 0
+    assert_eq(format_iso8601_utc(u), "2024-01-15T12:30:00Z")
+    u2 = parse_iso8601("2024-01-15T07:30:00-05:00") or 0
+    assert_eq(u2, u)
+    u3 = parse_iso8601("2024-06-01T00:00:00+09:00") or 0
+    assert_eq(format_iso8601_utc(u3), "2024-05-31T15:00:00Z")
+}
+
+test "times before the epoch and years before 1" {
+    assert_eq(format_iso8601_utc(-1), "1969-12-31T23:59:59Z")
+    assert_eq(format_iso8601_utc(-86400), "1969-12-31T00:00:00Z")
+    z = Zone.of("America/New_York") or Zone.fixed("UTC", 0)
+    assert_eq(ZonedDateTime.from_unix(0, z).format_iso8601(), "1969-12-31T19:00:00-05:00")
+    assert_eq((Date.of(1969, 12, 28) or Date{}).weekday(), 0)
+    assert_eq(dt_pad(-5, 4), "-0005")
+    assert_eq(Zone{}.transition_at(5).abbrev, "UTC")
+    // Every day for a while around the epoch, and around a century without a leap day.
+    for [-800, -25600] {
+        day = Date.from_epoch_days(it)
+        for 0..1600 {
+            next = day.add_days(1)
+            #assert(next.cmp(day) == 1 && next.weekday() == (day.weekday() + 1) % 7)
+            #assert(next.to_epoch_days() == day.to_epoch_days() + 1 && next.day <= days_in_month(next.year, next.month))
+            #assert(next.day == day.day + 1 || (next.day == 1 && day.day == days_in_month(day.year, day.month)))
+            day = next
+        }
+    }
+}
+
+test "malformed dates and times are refused" {
+    for ["2024/01/15", "2024-01-15x", "2024-1-015", "2023-02-29", "2024-13-01", ""] { #assert_err(parse_date(it)) }
+    for ["12.30.00", "12:30:00x", "12:30:00.", "24:00:00", "12:60:00", "1:30:00"] { #assert_err(parse_time(it)) }
+    for ["2024-01-15x12:30:00Z", "2024-01-15T12:30:00garbageZ", "2024-01-15T12:30:00+05:00x", "2024-01-15T12:30:00+05-00", "2024-01-15T12:30:00+25:00", "2024-01-15T12:30:00.Z", "2024-01-15T12:30:00+5"] {
+        #assert_err(parse_iso8601(it))
+    }
+    want = parse_iso8601("2024-01-15T12:30:00Z") or 0
+    for ["2024-01-15 12:30:00", "2024-01-15T12:30:00.123z", "2024-01-15T12:30:00.5", "2024-01-15T14:30:00.25+0200", "2024-01-15t12:30:00-00:00"] {
+        assert_eq(parse_iso8601(it) or -1, want)
+    }
+}
+
+test "clocks change on the published days" {
+    // The first second of the new time, for summer and for winter.
+    for [
+        ["America/New_York", "2021-03-14T07:00:00Z", "2021-11-07T06:00:00Z"],
+        ["America/Los_Angeles", "2026-03-08T10:00:00Z", "2026-11-01T09:00:00Z"],
+        ["Europe/London", "2024-03-31T01:00:00Z", "2024-10-27T01:00:00Z"],
+        ["Europe/London", "2025-03-30T01:00:00Z", "2025-10-26T01:00:00Z"],
+        ["Australia/Sydney", "2024-10-05T16:00:00Z", "2024-04-06T16:00:00Z"],
+    ] {
+        zone = Zone.of(it[0]) or Zone{}
+        summer = parse_iso8601(it[1]) or 0
+        winter = parse_iso8601(it[2]) or 0
+        #assert(zone.transition_at(summer).is_dst && !zone.transition_at(summer - 1).is_dst)
+        #assert(!zone.transition_at(winter).is_dst && zone.transition_at(winter - 1).is_dst)
+        assert_eq(zone.offset_at(summer) - zone.offset_at(winter), 3600)
+    }
+}
+
+test "America/New_York DST spring gap rejects 02:30" {
+    z = Zone.of("America/New_York") or Zone.fixed("UTC", 0)
+    // 2024-03-10 02:30 EST does not exist (clocks jump 02:00 → 03:00).
+    d = Date.of(2024, 3, 10) or err { panic err }
+    t = Time.of(2, 30, 0) or err { panic err }
+    failed = false
+    _ = ZonedDateTime.of(d, t, z) or err {
+        failed = true
+        ZonedDateTime.from_unix(0, z)
+    }
+    #assert(failed)
+}
+
+test "America/New_York DST fall overlap prefers earlier" {
+    z = Zone.of("America/New_York") or Zone.fixed("UTC", 0)
+    // 2024-11-03 01:30 occurs twice (EDT then EST).
+    d = Date.of(2024, 11, 3) or err { panic err }
+    t = Time.of(1, 30, 0) or err { panic err }
+    naive = NaiveDateTime.of(d, t)
+    earlier = resolve_local(z, naive, true) or 0
+    later = resolve_local(z, naive, false) or 0
+    #assert(earlier < later)
+    // Earlier is still on EDT (−4h): 01:30 EDT = 05:30 UTC = 1730611800
+    assert_eq(z.offset_at(earlier), 0 - 14400)
+    assert_eq(z.offset_at(later), 0 - 18000)
+}
+
+test "Tokyo fixed offset zoned format" {
+    z = Zone.of("Asia/Tokyo") or Zone.fixed("UTC", 0)
+    d = Date.of(2024, 1, 15) or err { panic err }
+    t = Time.of(12, 0, 0) or err { panic err }
+    zt = ZonedDateTime.of(d, t, z) or ZonedDateTime.from_unix(0, z)
+    assert_eq(zt.format_iso8601(), "2024-01-15T12:00:00+09:00")
+    assert_eq(zt.unix_utc, parse_iso8601("2024-01-15T03:00:00Z") or 0)
+}
+
+test "add_days across month boundary" {
+    d = Date.of(2024, 1, 30) or err { panic err }
+    n = d.add_days(2)
+    assert_eq(n.month, 2)
+    assert_eq(n.day, 1)
+}

@@ -1,0 +1,353 @@
+//! std.core.tasks — groups of tasks: all of them, the first of them, a time limit, a few at a time
+//!
+//! Import with:
+//!   use std.core.tasks
+//!
+//! Then:  pages = all([|| => load("a"), || => load("b")]) or err { fail err }
+//!        page = race_ok([|| => load("near"), || => load("far")]) or err { fail err }
+//!        page = within(50.ms, || => load("a")) or "too late"
+//!        pages = limited(4, urls.map(|url| => || => load(url))) or err { fail err }
+//!
+//! | Written | Gives |
+//! |---|---|
+//! | `all(works)` | all results in the order of the works; the first error ends the wait |
+//! | `limited(n, works)` | the same, with at most `n` works at a time |
+//! | `race(works)` | what the first work to end gave, a result or an error |
+//! | `race_ok(works)` | the first result; when all works fail, an error that names every one |
+//! | `within(limit, work)` | the result, or an error when the limit is over; `limit` is what `after` takes |
+//!
+//! A work is a function without parameters. Each runs as a task of its own: it sees `shared` cells and
+//! channels, and a copy of everything else. To compute something for every element of a list, a `par`
+//! loop is simpler.
+//!
+//! **What happens to the others.** A running task cannot be stopped from outside. When a group is over
+//! before all its works are, because one won, one failed or the time is up, the others run on beside the
+//! program until they end by themselves. What they give is released and an error is forgotten; a panic is
+//! told on standard error, and the program goes on. Whatever else they do still happens: files are
+//! written, messages are sent. A `scope` around the call ends only after them, and the end of the program
+//! cuts them off. Works of `limited` that have not begun do not begin.
+//!
+//! **Stop.** Works that can end early look at a `Stop`. Give it to the group as the last argument, and
+//! the group asks it to stop as soon as it needs no more results:
+//!
+//!   stop = Stop.new()
+//!   hit = race([|| => look(left, stop), || => look(right, stop)], stop) or err { fail err }
+//!
+//!   look(place: Place, stop: Stop) : Hit! {
+//!       for place.parts() {
+//!           ensure !stop.asked() else { fail "stopped" }
+//!           …
+//!
+//! Anyone who has the `Stop` can ask it. After that, no further work of a group with this `Stop` begins,
+//! and the group fails with `tasks: stopped`. It still waits for the works that run, so they have to look.
+//! A `Stop` stays asked: every group needs a new one.
+//!
+//! A panic in a work is a panic of the caller, unless the group was already over.
+
+/// A request to end, which any number of tasks can see. Copies are the same request.
++Stop = {
+    -asks: _ = none
+    // Never carries a value. Closing it wakes everyone who waits.
+    -gate: chan[bool]
+
+    /// A `Stop` that nobody has asked yet.
+    new() : Stop => Stop{asks: shared 0, gate: chan[bool](1)}
+
+    /// Ask to stop. Asking again changes nothing.
+    ask(self) {
+        asks = self.asks
+        before = @asks += 1
+        if before == 1 { self.gate.close() }
+    }
+
+    /// Has someone asked to stop?
+    asked(self) : bool => self.asks.load() > 0
+
+    /// Wait until someone asks to stop.
+    wait(self) { _ = self.gate.recv() }
+
+    /// Wait until someone asks to stop, but at most `ms` milliseconds. True when someone has asked. For
+    /// a work that has to pause, this is a pause that ends early.
+    wait_ms(self, ms: i64) : bool {
+        select {
+            _ = self.gate.recv() => {}
+            after ms => {}
+        }
+        self.asked()
+    }
+}
+
+// --- one task -----------------------------------------------------------------
+
+/// Tells the group that a work has ended. `drop` does it, so that a panic is told too.
+Ending: Drop = {
+    at: i64
+    ended: chan[i64]
+
+    drop(@self) { self.ended.send(self.at) }
+}
+
+tasks_run[T](work: Fn[T!], _ending: Ending) : T! { work() or err { fail err } }
+
+// --- groups -------------------------------------------------------------------
+
+/// Run all `works` at the same time and give their results in the order of the works. The first error is
+/// the error of the group.
++all[T](works: [Fn[T!]]) : [T]! => all(works, Stop.new()) or err { fail err }
+
+/// `all`, which asks `stop` when a work fails.
++all[T](works: [Fn[T!]], stop: Stop) : [T]! {
+    limited(len(works) + 1, works, stop) or err { fail err }
+}
+
+/// Run all `works`, at most `n` at the same time, and give their results in the order of the works. The
+/// first error is the error of the group; works that have not begun then do not begin.
++limited[T](n: i64, works: [Fn[T!]]) : [T]! => limited(n, works, Stop.new()) or err { fail err }
+
+/// `limited`, which asks `stop` when a work fails.
++limited[T](n: i64, works: [Fn[T!]], stop: Stop) : [T]! {
+    ensure n >= 1 else {
+        fail "tasks: a limit of {n} tasks lets none run"
+    }
+    // With room for every work nobody waits to say that it has ended.
+    ended = chan[i64](len(works) + 1)
+    tasks = []
+    for 0..len(works) {
+        while len(tasks) < len(works) && len(tasks) - it < n && !stop.asked() {
+            at = len(tasks)
+            @tasks.push(spawn tasks_run(works[at], Ending{at, ended}))
+        }
+        // As many have ended as this loop has gone round.
+        ensure it < len(tasks) else {
+            fail "tasks: stopped"
+        }
+        at = ended.recv() or 0
+        _ = await tasks[at] or err {
+            stop.ask()
+            fail err
+        }
+    }
+    out: [T] = []
+    for tasks { @out.push(await it or err { fail err }) }
+    out
+}
+
+/// Run all `works` at the same time and give what the first one to end gives, a result or an error.
+/// Fails without works.
++race[T](works: [Fn[T!]]) : T! => race(works, Stop.new()) or err { fail err }
+
+/// `race`, which asks `stop` when the first work has ended.
++race[T](works: [Fn[T!]], stop: Stop) : T! {
+    ensure len(works) > 0 else {
+        fail "tasks: a race without works"
+    }
+    ensure !stop.asked() else {
+        fail "tasks: stopped"
+    }
+    ended = chan[i64](len(works))
+    tasks = []
+    for works { @tasks.push(spawn tasks_run(it, Ending{at: index, ended})) }
+    first = ended.recv() or 0
+    stop.ask()
+    await tasks[first] or err { fail err }
+}
+
+/// Run all `works` at the same time and give the first result. When all fail, the error has the errors of
+/// all of them, in the order of the works: `tasks: all 2 works failed: no route; no name`.
++race_ok[T](works: [Fn[T!]]) : T! => race_ok(works, Stop.new()) or err { fail err }
+
+/// `race_ok`, which asks `stop` when there is a result.
++race_ok[T](works: [Fn[T!]], stop: Stop) : T! {
+    ensure len(works) > 0 else {
+        fail "tasks: a race without works"
+    }
+    ensure !stop.asked() else {
+        fail "tasks: stopped"
+    }
+    ended = chan[i64](len(works))
+    tasks = []
+    for works { @tasks.push(spawn tasks_run(it, Ending{at: index, ended})) }
+    errors = works.map("")
+    for works {
+        at = ended.recv() or 0
+        value = await tasks[at] or err {
+            errors[at] = "{err}"
+            continue
+        }
+        stop.ask()
+        return value
+    }
+    listed = errors.join("; ")
+    fail "tasks: all {len(works)} works failed: {listed}"
+}
+
+/// Run `work` for at most `limit`, such as `50.ms`. Fails when the time is over.
++within[T](limit: duration, work: Fn[T!]) : T! => within(limit, work, Stop.new()) or err { fail err }
+
+/// `within`, which asks `stop` when the time is over.
++within[T](limit: duration, work: Fn[T!], stop: Stop) : T! {
+    ensure !stop.asked() else {
+        fail "tasks: stopped"
+    }
+    ended = chan[i64](1)
+    task = spawn tasks_run(work, Ending{at: 0, ended})
+    select {
+        _ = ended.recv() => {}
+        after limit => {
+            stop.ask()
+            fail "tasks: the time limit is over"
+        }
+    }
+    await task or err { fail err }
+}
+
+/// Run `work` for at most `ms` milliseconds. Fails when the time is over.
++within[T](ms: i64, work: Fn[T!]) : T! => within(ms, work, Stop.new()) or err { fail err }
+
+/// `within`, which asks `stop` when the time is over.
++within[T](ms: i64, work: Fn[T!], stop: Stop) : T! {
+    ensure !stop.asked() else {
+        fail "tasks: stopped"
+    }
+    ended = chan[i64](1)
+    task = spawn tasks_run(work, Ending{at: 0, ended})
+    select {
+        _ = ended.recv() => {}
+        after ms => {
+            stop.ask()
+            fail "tasks: the time limit is over"
+        }
+    }
+    await task or err { fail err }
+}
+
+// --- tests --------------------------------------------------------------------
+
+/// Gives `v` after `ms` milliseconds, or fails when `v` is negative.
+t_nap(ms: i64, v: i64) : i64! {
+    host.sys_sleep_ms(ms)
+    ensure v >= 0 else { fail "bad {v}" }
+    v
+}
+
+/// Gives how many ran at once when it began, itself included. `busy` counts them and `ran` all of them.
+t_busy(busy: _, ran: _) : i64 {
+    now = @busy += 1
+    @ran += 1
+    host.sys_sleep_ms(2)
+    @busy -= 1
+    now
+}
+
+test "all gives the results in the order of the works" {
+    assert_eq(all([|| => t_nap(20, 1), || => t_nap(1, 2), || => 3]) or [], [1, 2, 3])
+    texts = all(["b", "a"].map(|name| => || => "<{name}>")) or []
+    assert_eq(texts, ["<b>", "<a>"])
+    none_at_all: [Fn[i64!]] = []
+    assert_eq(all(none_at_all) or [-1], [])
+}
+
+test "all ends with the first error, before the others have ended" {
+    gate = chan[bool](1)
+    stop = Stop.new()
+    slow = || => gate.recv() == none ? 1 : 2
+    why = ""
+    _ = all([slow, || => t_nap(1, -7), slow], stop) or err {
+        why = err
+        []
+    }
+    assert_eq(why, "bad -7")
+    #assert(stop.asked())
+    gate.close()
+}
+
+test "race gives what the first work gives, an error too" {
+    stop = Stop.new()
+    long = || => stop.wait_ms(60000) ? 1 : 2
+    assert_eq(race([long, || => t_nap(1, 5), long], stop) or 0, 5)
+    #assert(stop.asked())
+    #assert_err(race([|| => t_nap(500, 1), || => t_nap(1, -2)]), "bad -2")
+    nobody: [Fn[i64!]] = []
+    #assert_err(race(nobody), "tasks: a race without works")
+}
+
+test "race_ok passes over errors while a work is left" {
+    assert_eq(race_ok([|| => t_nap(1, -1), || => t_nap(20, 4), || => t_nap(5, -3)]) or 0, 4)
+    #assert_err(race_ok([|| => t_nap(9, -1), || => t_nap(1, -2)]), "tasks: all 2 works failed: bad -1; bad -2")
+    stop = Stop.new()
+    #assert_err(race_ok([|| => t_nap(1, -1)], stop), "tasks: all 1 works failed: bad -1")
+    #assert(!stop.asked())
+}
+
+test "within limits the time" {
+    assert_eq(within(60.s, || => t_nap(1, 8)) or 0, 8)
+    assert_eq(within(60000, || => t_nap(1, 9)) or 0, 9)
+    #assert_err(within(60000, || => t_nap(1, -9)), "bad -9")
+    stop = Stop.new()
+    ended = chan[bool](1)
+    work = || {
+        stop.wait()
+        ended.send(true)
+        1
+    }
+    #assert_err(within(5.ms, work, stop), "tasks: the time limit is over")
+    // The work was asked to stop and did.
+    #assert(ended.recv() or false)
+    later = Stop.new()
+    #assert_err(within(5, || => later.wait_ms(60000) ? 1 : 2, later), "tasks: the time limit is over")
+}
+
+test "limited runs no more at once than it may, and all of them" {
+    for [1, 3, 100] {
+        busy, ran = shared 0, shared 0
+        works = (0..20).map(|_| => || => t_busy(busy, ran))
+        counts = limited(it, works) or []
+        assert_eq(len(counts), 20)
+        #assert((counts.max() or 0) <= it && ran.load() == 20 && busy.load() == 0)
+    }
+    assert_eq(limited(2, (0..50).map(|n| => || => t_nap(n % 3, n))) or [], (0..50).map(it))
+    #assert_err(limited(0, [|| => 1]), "tasks: a limit of 0 tasks lets none run")
+}
+
+test "after an error and after a stop no further work begins" {
+    begun = shared 0
+    count = |n| {
+        @begun += 1
+        t_nap(1, n) or err { fail err }
+    }
+    #assert_err(limited(1, [1, 2, -3, 4, 5].map(|n| => || => count(n))), "bad -3")
+    assert_eq(begun.load(), 3)
+    stop = Stop.new()
+    works = (0..9).map(|n| => || {
+        if n == 3 { stop.ask() }
+        @begun += 1
+        n
+    })
+    #assert_err(limited(1, works, stop), "tasks: stopped")
+    assert_eq(begun.load(), 7)
+    for [|| => all(works, stop), || => limited(2, works, stop)] { #assert_err(it(), "tasks: stopped") }
+    #assert_err(race(works, stop), "tasks: stopped")
+    #assert_err(race_ok(works, stop), "tasks: stopped")
+    #assert_err(within(5.ms, works[0], stop), "tasks: stopped")
+    #assert_err(within(5, works[0], stop), "tasks: stopped")
+    assert_eq(begun.load(), 7)
+}
+
+test "a stop wakes everyone who waits, and stays asked" {
+    stop = Stop.new()
+    #assert(!stop.asked() && !stop.wait_ms(1))
+    woken = shared 0
+    scope {
+        for 0..5 {
+            spawn {
+                stop.wait()
+                @woken += 1
+            }
+        }
+        stop.ask()
+        stop.ask()
+    }
+    assert_eq(woken.load(), 5)
+    #assert(stop.asked() && stop.wait_ms(60000))
+    stop.wait()
+}

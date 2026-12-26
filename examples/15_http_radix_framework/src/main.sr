@@ -1,0 +1,291 @@
+// HTTP router on a radix tree: shared prefixes, `:parameters`, `*rest`, 404 and 405
+//
+// Run:   super run examples/15_http_radix_framework/src/main.sr
+// Serve: super run examples/15_http_radix_framework/src/main.sr -- --serve 127.0.0.1:8080
+// Test:  super test examples/15_http_radix_framework/
+
+use std.core.str
+use std.math.rand
+use std.net.http
+use std.sys.cli
+use std.sys.signal
+
+/// What a 405 answer looks for, to say what would have worked.
++Methods = ["GET", "POST", "PUT", "PATCH", "DELETE"]
+
+Route = {
+    /// Names of the parameters, from left to right.
+    names: _
+    /// `|req, params| { … }`, with `params` a map from name to text.
+    handler: _
+}
+
+/// A part of the tree: `text` was read to get here, and one of the children goes on.
+Node = {
+    text: str = ""
+    /// No two of them start with the same character.
+    children: _ = []
+    /// The child that takes one segment, whatever it says, or -1.
+    param: i64 = -1
+    /// The child that takes all that is left, or -1.
+    rest: i64 = -1
+    /// Method to route, for paths that end here.
+    routes: _ = {}
+}
+
+/// All routes. Patterns with a common beginning share the nodes for it, so a lookup goes down one
+/// way instead of trying every route. It turns back only where a literal, a parameter and a rest
+/// compete for the same segment, and tries them in that order.
++Tree = {
+    nodes: _ = [Node{}]
+
+    /// In a pattern, `:name` takes one segment and `*name`, at the end, all that is left. Neither
+    /// takes an empty text.
+    add(@self, method: str, pattern: str, handler: _) {
+        #assert(pattern.starts_with("/"))
+        at, names, text = 0, [], ""
+        for segment in pattern.split("/").skip(1) {
+            text += "/"
+            if segment.starts_with(":") || segment.starts_with("*") {
+                at = @self.child(@self.literal(at, text), segment[0])
+                @names.push(segment[1..len(segment)])
+                text = ""
+            } else {
+                text += segment
+            }
+        }
+        at = @self.literal(at, text)
+        self.nodes[at].routes[method] = Route{names, handler}
+    }
+
+    /// The node reached from `at` by `text`; makes what is missing.
+    -literal(@self, at: i64, text: str) : i64 {
+        ensure text != "" else { return at }
+        for child in self.nodes[at].children {
+            node = self.nodes[child]
+            same = byte_len(common_prefix(node.text, text))
+            continue if same == 0
+            if same < byte_len(node.text) {
+                // Cut the node in two: the second half keeps everything below it.
+                lower = node
+                lower.text = byte_slice(node.text, same, byte_len(node.text))
+                self.nodes[child] = Node{text: byte_slice(text, 0, same), children: [len(self.nodes)]}
+                @self.nodes.push(lower)
+            }
+            return @self.literal(child, byte_slice(text, same, byte_len(text)))
+        }
+        @self.nodes[at].children.push(len(self.nodes))
+        @self.nodes.push(Node{text})
+        len(self.nodes) - 1
+    }
+
+    /// The `:` or `*` child of `at`; makes it if it is missing.
+    -child(@self, at: i64, kind: str) : i64 {
+        there = kind == ":" ? self.nodes[at].param : self.nodes[at].rest
+        ensure there < 0 else { return there }
+        id = len(self.nodes)
+        if kind == ":" { self.nodes[at].param = id } else { self.nodes[at].rest = id }
+        @self.nodes.push(Node{})
+        id
+    }
+
+    /// The node with the route for `path`, or -1. What its parameters took goes to `values`.
+    find(self, method: str, path: str, @values: _) : i64 => self.walk(0, method, path, @values)
+
+    -walk(self, at: i64, method: str, path: str, @values: _) : i64 {
+        node = self.nodes[at]
+        if path == "" && node.routes.has(method) { return at }
+        for child in node.children {
+            text = self.nodes[child].text
+            if path.starts_with(text) {
+                found = self.walk(child, method, path.strip_prefix(text), @values)
+                if found >= 0 { return found }
+            }
+        }
+        if path == "" { return -1 }
+        taken = len(values)
+        if node.param >= 0 && !path.starts_with("/") {
+            segment = path.split("/")[0]
+            @values.push(segment)
+            found = self.walk(node.param, method, path.strip_prefix(segment), @values)
+            if found >= 0 { return found }
+            @values.truncate(taken)
+        }
+        if node.rest >= 0 {
+            @values.push(path)
+            found = self.walk(node.rest, method, "", @values)
+            if found >= 0 { return found }
+            @values.truncate(taken)
+        }
+        -1
+    }
+
+    /// Run the handler for `req`, or say 404 or 405.
+    answer(self, req: Request) : Response {
+        path, values = path_only(req.path), []
+        at = self.find(req.method, path, @values)
+        if at < 0 {
+            allowed = []
+            for Methods { if self.find(it, path, @values) >= 0 { @allowed.push(it) } }
+            ensure len(allowed) > 0 else { return not_found("no such path") }
+            return with_header(method_not_allowed("wrong method"), "Allow", allowed.join(", "))
+        }
+        route = self.nodes[at].routes[req.method]
+        params = {}
+        // Decoded only now: an escaped slash must not split a segment.
+        for route.names { params[it] = http_unescape(values[index], false) or values[index] }
+        handler = route.handler
+        handler(req, params)
+    }
+
+    /// The tree as text, one node per line.
+    draw(self) : str => self.draw_from(0, "")
+
+    -draw_from(self, at: i64, indent: str) : str {
+        node, out = self.nodes[at], ""
+        for node.children { out += self.line(it, "\"{self.nodes[it].text}\"", indent) }
+        if node.param >= 0 { out += self.line(node.param, ":", indent) }
+        if node.rest >= 0 { out += self.line(node.rest, "*", indent) }
+        out
+    }
+
+    -line(self, at: i64, label: str, indent: str) : str {
+        "{indent}{label} {self.nodes[at].routes.keys().join(\" \")}".trim_end() + "\n" + self.draw_from(at, indent + "  ")
+    }
+}
+
++notes_api() : Tree {
+    api = Tree{}
+    @api.add("GET", "/health", |_req, _p| { text("fine") })
+    @api.add("GET", "/notes", |_req, _p| { text("all notes") })
+    @api.add("POST", "/notes", |req, _p| { response(201, "kept {req.body}", HTTP_TEXT) })
+    @api.add("GET", "/notes/new", |_req, _p| { text("a form") })
+    @api.add("GET", "/notes/:id", |_req, p| { text("note {p.id}") })
+    @api.add("DELETE", "/notes/:id", |_req, _p| { no_content() })
+    @api.add("GET", "/notes/:id/tags/:tag", |_req, p| { text("tag {p.tag} of {p.id}") })
+    @api.add("GET", "/files/*path", |_req, p| { text("file {p.path}") })
+    api
+}
+
++main() {
+    api = notes_api()
+    args = cli_args().skip(1)
+    if len(args) == 2 && args[0] == "--serve" {
+        app = App.new()
+        @app.any("/", |req| { api.answer(req) })
+        @app.serve(args[1]) or err { print(err) }
+        return
+    }
+    print(api.draw())
+    for line in ["GET /notes/new", "GET /notes/news", "GET /notes/7/tags/red%20ink", "GET /files/a/b.txt", "PUT /notes/7", "GET /note"] {
+        parts = line.split(" ")
+        res = api.answer(request(parts[0], parts[1], ""))
+        print("{line}: {res.status} {res.body}")
+    }
+}
+
+/// What `pattern` takes from `path`, or none. Compares segments and shares nothing with the tree.
+takes(pattern: str, path: str) : _? {
+    parts, segments, taken = pattern.split("/"), path.split("/"), []
+    for part in parts {
+        ensure index < len(segments) else { return none }
+        here = segments[index]
+        if part.starts_with("*") { here = segments[index..len(segments)].join("/") }
+        if part.starts_with(":") || part.starts_with("*") {
+            ensure here != "" else { return none }
+            @taken.push(here)
+        } else {
+            ensure part == here else { return none }
+        }
+        if part.starts_with("*") { return taken }
+    }
+    ensure len(parts) == len(segments) else { return none }
+    taken
+}
+
+/// Read as a word, the better of two patterns that fit comes first.
+rank(pattern: str) : str {
+    pattern.split("/").map(|part| { part.starts_with(":") ? "b" : (part.starts_with("*") ? "c" : "a") }).join("")
+}
+
+random_pattern(@rng: Rng) : str {
+    out, n = "", @rng.range(1, 5)
+    for 0..n { out += "/" + ["", "a", "ab", "abc", "b", ":p{index}", ":p{index}"][@rng.range(0, 7)] }
+    @rng.range(0, 4) == 0 ? out + "/*rest" : out
+}
+
+test "a tree of random routes answers like trying them one by one" {
+    paths = []
+    for a in ["", "a", "ab", "abd", "b"] {
+        @paths.push("/{a}")
+        for b in ["", "a", "abc", "c"] {
+            @paths.push("/{a}/{b}")
+            for c in ["", "ab", "b", "x/a", "a/b/abc"] { @paths.push("/{a}/{b}/{c}") }
+        }
+    }
+    rng = Rng.new(15)
+    for 0..12 {
+        tree, patterns = Tree{}, []
+        for 0..30 {
+            pattern = random_pattern(@rng)
+            continue if patterns.contains(pattern)
+            @patterns.push(pattern)
+            @tree.add("GET", pattern, |_req, params| { text("{pattern} {params.values().join(\"|\")}") })
+        }
+        @patterns.sort_by(|a, b| { rank(a) < rank(b) })
+        for path in paths {
+            wanted = "no such path"
+            for patterns {
+                taken = takes(it, path) or { continue }
+                wanted = "{it} {taken.join(\"|\")}"
+                break
+            }
+            assert_eq(tree.answer(request("GET", path, "")).body, wanted)
+        }
+    }
+}
+
+test "common beginnings are stored once" {
+    tree = Tree{}
+    for ["/team", "/test", "/tea", "/team/:id", "/toast"] { @tree.add("GET", it, |_req, _p| { text("") }) }
+    assert_eq(tree.draw().trim_end().lines(), [
+        "\"/t\"",
+        "  \"e\"",
+        "    \"a\" GET",
+        "      \"m\" GET",
+        "        \"/\"",
+        "          : GET",
+        "    \"st\" GET",
+        "  \"oast\" GET",
+    ])
+}
+
+test "the methods of a path" {
+    api = notes_api()
+    refused = api.answer(request("PUT", "/notes/new", ""))
+    // DELETE comes from "/notes/:id", which "/notes/new" fits too.
+    assert_eq([refused.status, header_values(refused, "Allow")], [405, ["GET, DELETE"]])
+    assert_eq(api.answer(request("DELETE", "/notes/new", "")).status, 204)
+    assert_eq(api.answer(request("GET", "/notes/", "")).status, 404)
+}
+
+test "over HTTP" {
+    app, api = App.new(), notes_api()
+    @app.any("/", |req| { api.answer(req) })
+    srv = Server.listen("127.0.0.1:0") or err { panic err }
+    stop = Notify.graceful() or err { panic err }
+    server = spawn { Server.serve(@srv, @app, stop) }
+    client, url = Client.new(), "http://127.0.0.1:{srv.port()}"
+    got = []
+    for ["/notes/7?full=1", "/files/a%2Fb/c.txt", "/nothing"] {
+        res = @client.get(url + it) or err { panic err }
+        @got.push("{res.status} {res.body}")
+    }
+    kept = @client.post(url + "/notes", "text/plain", "milk") or err { panic err }
+    @got.push("{kept.status} {kept.body}")
+    assert_eq(got, ["200 note 7", "200 file a/b/c.txt", "404 no such path", "201 kept milk"])
+    @client.close_idle()
+    stop.inject(SIGTERM) or err { panic err }
+    await server or err { panic err }
+    @stop.close()
+}

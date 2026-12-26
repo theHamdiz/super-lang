@@ -1,0 +1,149 @@
+//! Laws for `std.diag.sim`: files in memory behave like a table of texts, a crash keeps exactly
+//! what was synced, faults do what was asked, and clocks and randomness are predictable.
+
+/// `n` in 0 to `top`, excluded.
+law_pick(n: i64, top: i64) : i64 => (n & 65535) % top
+
+#law("files in memory hold what a plain table of texts would hold after the same steps")
+sim_files_like_a_table(xs: _) {
+    files = MemFiles.new()
+    table: {str: str} = {}
+    for xs {
+        name = ["a", "b", "c"][law_pick(it >> 3, 3)]
+        other = ["a", "b", "c"][law_pick(it >> 6, 3)]
+        when law_pick(it, 5) {
+            0 => {
+                #assert(@files.write(name, "{it}") or false)
+                table[name] = "{it}"
+            }
+            1 => {
+                #assert(@files.append(name, "+") or false)
+                table[name] = (table[name] or "") + "+"
+            }
+            2 => { #assert((@files.remove(name) or false) == (@table.remove(name) != none)) }
+            3 => {
+                there = table.has(name)
+                #assert((@files.rename(name, other) or false) == there)
+                if there && name != other { table[other] = @table.remove(name) or "" }
+            }
+            else => { @files.tidy() }
+        }
+        #assert((@files.list(".") or []) == table.keys())
+        for table { #assert((@files.read(it) or "missing") == table[it]) }
+        #assert(files.exists(name) == table.has(name))
+    }
+}
+
+#law("without faults, files with faults are files in memory, and every operation is counted")
+sim_no_faults_no_difference(xs: _) {
+    faulty, plain = FaultyFiles.new(), MemFiles.new()
+    for xs {
+        name = ["a", "b"][law_pick(it >> 2, 2)]
+        if law_pick(it, 3) == 0 {
+            #assert((@faulty.remove(name) or false) == (@plain.remove(name) or false))
+        } else {
+            #assert((@faulty.append(name, "{it}") or false) && (@plain.append(name, "{it}") or false))
+        }
+        #assert(faulty.ops == index + 1 && faulty.files == plain)
+    }
+}
+
+#law("a crash keeps what was synced and nothing that came later")
+sim_crash_keeps_synced(first: str, second: str, sync_name: bool, sync_text: bool) {
+    files = MemFiles.new()
+    _ = @files.write("f", first)
+    if sync_text { _ = @files.sync("f") }
+    if sync_name { _ = @files.sync(".") }
+    _ = @files.append("f", second)
+    _ = @files.write("g", second)
+    @files.crash()
+    #assert(!files.exists("g") && files.exists("f") == sync_name)
+    if sync_name { #assert((@files.read("f") or "?") == if sync_text { first } else { "" }) }
+}
+
+#law("a torn crash never loses synced text, and what it adds is the beginning of what was added")
+sim_torn_append(synced: i64, added: i64, seed: i64) {
+    old, more = "{synced}", "/{added}"
+    files = MemFiles.new()
+    _ = @files.write_atomic("f", old)
+    _ = @files.append("f", more)
+    @files.crash_torn(seed)
+    text = @files.read("f") or "?"
+    n = byte_len(text)
+    #assert(n >= byte_len(old) && text == byte_slice(old + more, 0, n))
+    @files.crash()
+    #assert((@files.read("f") or "?") == text)
+}
+
+#law("replacing a file as a whole leaves the old text or the new one, wherever the crash comes")
+sim_atomic_replace(at: i64, seed: i64, fault: i64) {
+    files = FaultyFiles.new()
+    #assert(@files.write_atomic("f", "old") or false)
+    when law_pick(fault, 4) {
+        0 => { @files.fail_at(1 + law_pick(at, 6)) }
+        1 => { @files.full_after(law_pick(at, 5)) }
+        2 => { @files.short_write_at(1, law_pick(at, 5)) }
+        else => { @files.crash_at(1 + law_pick(at, 6)) }
+    }
+    done = @files.write_atomic("f", "new") or false
+    @files.restart_torn(seed)
+    text = @files.read("f") or "gone"
+    #assert(text == "new" || text == "old" && !done)
+}
+
+#law("a full disk stores exactly the bytes that fit, in order")
+sim_full_disk(room: i64, xs: _) {
+    space = law_pick(room, 40)
+    files = FaultyFiles.new()
+    @files.full_after(space)
+    all = ""
+    for xs {
+        text = "{it & 255}."
+        fits = byte_len(all) + byte_len(text) <= space
+        #assert((@files.append("f", text) or false) == fits)
+        all += text
+        #assert((@files.read("f") or "?") == byte_slice(all, 0, if byte_len(all) < space { byte_len(all) } else { space }))
+    }
+}
+
+#law("no path leads out of the directory that a disk was given")
+sim_root_is_a_wall(xs: _) {
+    path = ""
+    for xs { if index < 10 { path += ["/", "a", ".", "..", "/", "b.c"][law_pick(it, 6)] } }
+    place = DiskFiles.below("/r").place(path) or return
+    #assert(path_has_prefix(place, "/r") && path_normalize(place) == place)
+}
+
+#law("a test clock shows the sum of what passed, its monotonic side never goes back, and setting it moves only the wall")
+sim_clock_adds_up(start: i64, a: i64, b: i64, set: i64) {
+    limit = 1000000000000000
+    ensure start >= 0 && start < limit && set >= 0 && set < limit else { return }
+    ensure a > -limit && a < limit && b > -limit && b < limit else { return }
+    clock = TestClock.at(DateTime.unix_ns(start))
+    first = if a > 0 { a } else { 0 }
+    second = if b > 0 { b } else { 0 }
+    @clock.advance(Duration.ns(a))
+    #assert(clock.mono_ns() == first && clock.unix_ns() == start + first)
+    @clock.set_now(DateTime.unix_ns(set))
+    @clock.pause(Duration.ns(b))
+    #assert(clock.mono_ns() == first + second && clock.unix_ns() == set + second)
+}
+
+#law("a fixed clock never moves")
+sim_clock_stands(at: i64, d: i64) {
+    clock = FixedClock.at(DateTime.unix_ns(at))
+    @clock.pause(Duration.ns(d))
+    #assert(clock.unix_ns() == at && clock.mono_ns() == at)
+}
+
+#law("seeded randomness has the length and range asked for, and the same seed gives it again")
+sim_seeded_entropy(seed: i64, n: i64, top: i64) {
+    a, b = SeededEntropy.new(seed), SeededEntropy.new(seed)
+    size = law_pick(n, 20)
+    data = @a.bytes(size) or "failed"
+    #assert(len(data) == size && data == (@b.bytes(size) or "failed"))
+    for data { #assert(it >= 0 && it <= 255) }
+    value = @a.below(top) or -1
+    #assert(if top > 0 { value >= 0 && value < top } else { value == -1 })
+    #assert(value == (@b.below(top) or -1))
+}

@@ -1,0 +1,269 @@
+//! std.db.migrate — schema migrations for SQLite and PostgreSQL
+//!
+//! Import with:
+//!   use std.db.migrate
+//!   use std.db.sqlite
+//!
+//!   steps = [
+//!       Migration.{version: 1, name: "users", up: "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)", down: "DROP TABLE users"},
+//!       Migration.{version: 2, name: "user email", up: "ALTER TABLE users ADD COLUMN email TEXT", down: "ALTER TABLE users DROP COLUMN email"},
+//!   ]
+//!   db = Sqlite.open("app.db") or err { return print(err) }
+//!   ran = migrate(db, steps) or err { return print(err) }
+//!
+//! `db` is a `Sqlite` or a `Pg`. Each migration runs in a transaction of its own together with its
+//! row in `_super_migrations`, so it is applied and recorded, or neither. Processes that start at the
+//! same time take turns (SQLite's write lock, a PostgreSQL advisory lock) and run each step once.
+//!
+//! The table keeps the SHA-256 of the SQL that ran. A migration that was edited afterwards, one that
+//! this program does not know, and a new one numbered below what is already applied are all errors.
+//!
+//! Statements that refuse to run in a transaction (`VACUUM`, `CREATE INDEX CONCURRENTLY`) cannot be
+//! migrations. MySQL is not supported, because its DDL commits by itself: a step that failed halfway
+//! could not be undone.
+
+use postgres
+use sqlite
+use std.core.collections
+use std.core.str
+use std.sec.crypto
+use std.sys.env
+use std.sys.fs
+use std.sys.proc
+use std.sys.time
+
+/// The table that records what was applied.
++MIGRATE_TABLE = "_super_migrations"
+
+/// One step of the schema. `up` and `down` may hold several `;`-separated statements.
++Migration = {
+    version: i64 = 0
+    name: str = ""
+    up: str = ""
+    /// Undoes `up`. Empty when it cannot be undone.
+    down: str = ""
+
+    /// SHA-256 of `up`, as recorded.
+    checksum(self) : str => sha256_hex(self.up)
+}
+
+/// Apply every step that is not applied yet, lowest version first; answers how many ran. Steps
+/// before a failing one stay applied.
++migrate(db: _, steps: _) : i64! {
+    todo = migrate_sorted(steps) or err { fail err }
+    ran = 0
+    conflicts = 0
+    while true {
+        did = db.tx(|tx| {
+            all = todo
+            migrate_next(tx, all) or err { fail err }
+        }) or err {
+            conflicts += 1
+            ensure pg_can_retry("{err}") && conflicts < 50 else { fail err }
+            sleep_ms(conflicts * 5)
+            continue
+        }
+        if !did { break }
+        ran += 1
+    }
+    ran
+}
+
+/// Undo every step above `version`, newest first; answers how many. `0` undoes them all.
++migrate_down(db: _, steps: _, version: i64) : i64! {
+    known = migrate_sorted(steps) or err { fail err }
+    undone = 0
+    conflicts = 0
+    while true {
+        did = db.tx(|tx| {
+            all = known
+            floor = version
+            migrate_undo(tx, all, floor) or err { fail err }
+        }) or err {
+            conflicts += 1
+            ensure pg_can_retry("{err}") && conflicts < 50 else { fail err }
+            sleep_ms(conflicts * 5)
+            continue
+        }
+        if !did { break }
+        undone += 1
+    }
+    undone
+}
+
+/// The highest applied version, `0` for a database that was never migrated.
++migrate_version(db: _) : i64! {
+    rows = migrate_applied(db) or err { fail err }
+    n = len(rows)
+    ensure n > 0 else { return 0 }
+    last = rows[n - 1]
+    last.version
+}
+
+/// What is applied, oldest first: `{version, name, checksum, applied_at}`, times in UTC.
++migrate_applied(db: _) : _! {
+    names = db.tables() or err { fail err }
+    ensure len(names.keep(it == MIGRATE_TABLE)) > 0 else { return [] }
+    db.query("SELECT version, name, checksum, applied_at FROM {MIGRATE_TABLE} ORDER BY version", [])
+}
+
+/// Take the lock, make sure the table is there and answer the applied rows, once they fit `steps`.
+migrate_begin(tx: _, steps: _) : _! {
+    tx.lock_for_migration() or err { fail err }
+    tx.exec("CREATE TABLE IF NOT EXISTS {MIGRATE_TABLE} (version BIGINT PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at TEXT NOT NULL)") or err { fail err }
+    applied = migrate_applied(tx) or err { fail err }
+    migrate_check(applied, steps) or err { fail err }
+    applied
+}
+
+/// Apply the first step that is missing. False when none is.
+migrate_next(tx: _, steps: _) : bool! {
+    done = len(migrate_begin(tx, steps) or err { fail err })
+    ensure done < len(steps) else { return false }
+    m = steps[done]
+    tx.run("INSERT INTO {MIGRATE_TABLE} (version, name, checksum, applied_at) VALUES ($1, $2, $3, CAST(CURRENT_TIMESTAMP AS TEXT))", [m.version, m.name, m.checksum()]) or err { fail err }
+    tx.exec(m.up) or err { fail "migrate: {m.version} ({m.name}): {err}" }
+    true
+}
+
+/// Undo the last applied step if it is above `floor`. False when it is not.
+migrate_undo(tx: _, steps: _, floor: i64) : bool! {
+    done = len(migrate_begin(tx, steps) or err { fail err })
+    ensure done > 0 else { return false }
+    m = steps[done - 1]
+    ensure m.version > floor else { return false }
+    ensure m.down != "" else { fail "migrate: {m.version} ({m.name}) has no `down`" }
+    tx.exec(m.down) or err { fail "migrate: undoing {m.version} ({m.name}): {err}" }
+    tx.run("DELETE FROM {MIGRATE_TABLE} WHERE version = $1", [m.version]) or err { fail err }
+    true
+}
+
+/// The applied rows must be exactly the first steps, unchanged.
+migrate_check(applied: _, steps: _) : bool! {
+    for applied {
+        row = it
+        place = index
+        same = steps.keep(it.version == row.version)
+        ensure len(same) == 1 else { fail "migrate: the database has version {row.version} ({row.name}), which this program does not know" }
+        m = same[0]
+        ensure m.checksum() == row.checksum else { fail "migrate: {m.version} ({m.name}) was edited after it was applied; put the change in a new migration" }
+        first = steps[place]
+        ensure first.version == row.version else { fail "migrate: {first.version} ({first.name}) is numbered below {row.version}, which is applied already" }
+    }
+    true
+}
+
+/// `steps` by version, lowest first, once they are known to be usable.
+migrate_sorted(steps: _) : _! {
+    out = []
+    for steps {
+        m = it
+        ensure m.version > 0 else { fail "migrate: `{m.name}` needs a version above 0" }
+        ensure m.up != "" else { fail "migrate: {m.version} ({m.name}) has no `up`" }
+        ensure len(out.keep(it.version == m.version)) == 0 else { fail "migrate: two migrations have version {m.version}" }
+        higher = out.keep(it.version > m.version)
+        out = arr_push(out.keep(it.version < m.version), m)
+        for higher { out = arr_push(out, it) }
+    }
+    out
+}
+
+// --- tests ----------------------------------------------------------------------------------------
+
+users() : Migration => Migration.{version: 1, name: "users", up: "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO users VALUES (1, 'Amina')", down: "DROP TABLE users"}
+email() : Migration => Migration.{version: 2, name: "email", up: "ALTER TABLE users ADD COLUMN email TEXT", down: "ALTER TABLE users DROP COLUMN email"}
+broken() : Migration => Migration.{version: 3, name: "broken", up: "CREATE TABLE half (id INTEGER); CREATE TABLE users (id INTEGER)", down: ""}
+
+why_not(db: _, steps: _) : str {
+    migrate(db, steps) or err { return "{err}" }
+    "it ran"
+}
+
+/// The same story on either database.
+story(db: _) {
+    assert_eq(migrate_version(db) or -1, 0)
+    assert_eq(migrate(db, [email(), users()]) or err { panic "{err}" }, 2)
+    assert_eq(migrate(db, [users(), email()]) or -1, 0)
+    assert_eq(migrate_version(db) or -1, 2)
+    assert_eq(db.value("SELECT name FROM users WHERE email IS NULL", []) or "", "Amina")
+    rows = migrate_applied(db) or []
+    first = rows[0]
+    assert_eq(first.name, "users")
+    assert_eq(first.checksum, users().checksum())
+    #assert(first.applied_at != "")
+
+    // A failing step leaves nothing behind, not even its first statement.
+    #assert(contains(why_not(db, [users(), email(), broken()]), "migrate: 3 (broken): "))
+    assert_eq(migrate_version(db) or -1, 2)
+    #assert(!contains("{db.tables() or []}", "half"))
+
+    edited = users()
+    edited.up = "CREATE TABLE users (id INTEGER)"
+    #assert(contains(why_not(db, [edited, email()]), "1 (users) was edited"))
+    #assert(contains(why_not(db, [users()]), "does not know"))
+    late = email()
+    late.version = 5
+    #assert(contains(why_not(db, [users(), late]), "does not know"))
+
+    assert_eq(migrate_down(db, [users(), email()], 1) or err { panic "{err}" }, 1)
+    assert_eq(migrate_version(db) or -1, 1)
+    assert_eq(migrate(db, [users(), late]) or err { panic "{err}" }, 1)
+    between = Migration.{version: 3, name: "between", up: "SELECT 1", down: ""}
+    #assert(contains(why_not(db, [users(), between, late]), "3 (between) is numbered below 5"))
+    assert_eq(migrate_down(db, [users(), late], 0) or err { panic "{err}" }, 2)
+    names = db.tables() or []
+    assert_eq(names, [MIGRATE_TABLE])
+}
+
+test "steps are checked before anything runs" {
+    #assert_err(migrate_sorted([users(), users()]))
+    #assert_err(migrate_sorted([Migration.{version: 0, name: "zero", up: "SELECT 1", down: ""}]))
+    #assert_err(migrate_sorted([Migration.{version: 1, name: "empty", up: "", down: ""}]))
+    sorted = migrate_sorted([broken(), users(), email()]) or []
+    assert_eq(sorted.map(it.version), [1, 2, 3])
+}
+
+test "sqlite: up, down, edited, unknown and failing migrations" {
+    db = Sqlite.memory() or err { panic "{err}" }
+    story(db)
+    @db.close()
+}
+
+test "sqlite: connections racing to migrate run each step once" {
+    path = "{fs_temp_dir()}/super-migrate-{proc_pid()}.db"
+    ran = chan[i64](16)
+    scope {
+        for 0..8 {
+            spawn {
+                db = Sqlite.open(path) or err { panic "{err}" }
+                ran.send(migrate(db, [users(), email()]) or err { panic "{err}" })
+                @db.close()
+            }
+        }
+    }
+    total = 0
+    for 0..8 { total += ran.recv() or 0 }
+    assert_eq(total, 2)
+    for ["", "-wal", "-shm"] { fs_remove(path + it) or false }
+}
+
+test "live: postgres runs the same story, and racing sessions take turns" {
+    url = env_get_or("SUPER_TEST_PG_URL", "")
+    ensure url != "" else { return print("skipped (set SUPER_TEST_PG_URL): postgres migrations") }
+    url = url + (contains(url, "?") ? "&" : "?") + "options=-c%20search_path%3Dsuper_migrate"
+    db = Pg.open(url, 8) or err { panic "{err}" }
+    db.exec("DROP SCHEMA IF EXISTS super_migrate CASCADE; CREATE SCHEMA super_migrate") or err { panic "{err}" }
+    story(db)
+    db.exec("DROP TABLE {MIGRATE_TABLE}") or err { panic "{err}" }
+    ran = chan[i64](16)
+    scope {
+        for 0..8 { spawn { ran.send(migrate(db, [users(), email()]) or err { panic "{err}" }) } }
+    }
+    total = 0
+    for 0..8 { total += ran.recv() or 0 }
+    assert_eq(total, 2)
+    // A step that commits by itself is caught.
+    #assert(contains(why_not(db, [users(), email(), Migration.{version: 3, name: "sneaky", up: "COMMIT", down: ""}]), "ended the transaction"))
+    db.exec("DROP SCHEMA super_migrate CASCADE") or err { panic "{err}" }
+    @db.close()
+}

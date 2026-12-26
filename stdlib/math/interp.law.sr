@@ -1,0 +1,153 @@
+//! Laws for `std.math.interp`: every interpolant passes through its nodes, reproduces the
+//! polynomials it should, and keeps the shape it promises.
+
+/// Nodes with gaps between 1/16 and 8, starting anywhere in -50..50.
+law_nodes(ks: _) : _ {
+    out = []
+    at = 0.0
+    for ks {
+        at += host.sys_to_float((it & 127) + 1) / 16.0
+        if index == 0 { at = host.sys_to_float(it % 50) }
+        out = host.sys_arr_push(out, at)
+    }
+    out
+}
+
+/// Values between -32 and 32, with neighbours that are equal now and then.
+law_values(ks: _) : _ {
+    out = []
+    for ks { out = host.sys_arr_push(out, host.sys_to_float(((it >> 8) & 255) - 128) / 4.0) }
+    out
+}
+
+law_near(a: f64, b: f64, tol: f64) : bool => host.sys_abs(a - b) <= tol
+
+/// The value of the cubic a + b x + c x^2 + d x^3.
+law_cubic(k: i64, x: f64) : f64 {
+    a = host.sys_to_float((k & 63) - 32) / 8.0
+    b = host.sys_to_float(((k >> 6) & 63) - 32) / 8.0
+    c = host.sys_to_float(((k >> 12) & 63) - 32) / 64.0
+    d = host.sys_to_float(((k >> 18) & 63) - 32) / 1024.0
+    a + x * (b + x * (c + x * d))
+}
+
+law_cubic_slope(k: i64, x: f64) : f64 {
+    // The error terms of the two central differences cancel for a cubic.
+    (8.0 * (law_cubic(k, x + 1.0) - law_cubic(k, x - 1.0)) - (law_cubic(k, x + 2.0) - law_cubic(k, x - 2.0))) / 12.0
+}
+
+law_at(xs: _, k: i64) : f64 {
+    n = host.sys_arr_len(xs)
+    xs[0] + (xs[n - 1] - xs[0]) * host.sys_to_float(k & 1023) / 1023.0
+}
+
+#law("the bracket is the interval that holds x, or the outermost one")
+interp_bracket(ks: _, k: i64) {
+    n = host.sys_arr_len(ks)
+    ensure n >= 2 else { return }
+    xs = law_nodes(ks)
+    x = law_at(xs, k)
+    i = ip_bracket(xs, x)
+    #assert(ip_is_sorted(xs) && i >= 0 && i <= n - 2 && xs[i] <= x && x <= xs[i + 1])
+    #assert(ip_bracket(xs, xs[0] - 1.0) == 0 && ip_bracket(xs, xs[n - 1] + 1.0) == n - 2 && !ip_is_sorted([xs[1], xs[0]]))
+}
+
+#law("linear interpolation hits the nodes, stays between neighbours and clamps outside")
+interp_line(ks: _, k: i64) {
+    n = host.sys_arr_len(ks)
+    ensure n >= 2 else { return }
+    xs = law_nodes(ks)
+    ys = law_values(ks)
+    #assert(interp_linear_many(xs, ys, xs) == ys)
+    x = law_at(xs, k)
+    i = ip_bracket(xs, x)
+    v = interp_linear(xs, ys, x)
+    #assert(law_near((v - ys[i]) * (xs[i + 1] - x), (ys[i + 1] - v) * (x - xs[i]), 1.0e-10))
+    #assert(interp_linear(xs, ys, xs[0] - 3.0) == ys[0] && interp_linear(xs, ys, xs[n - 1] + 3.0) == ys[n - 1])
+}
+
+#law("a Hermite cubic with exact slopes is the cubic, with its slope and its area")
+interp_hermite(ks: _, k: i64, c: i64) {
+    ensure host.sys_arr_len(ks) >= 2 && host.sys_arr_len(ks) <= 12 else { return }
+    xs = law_nodes(ks)
+    ys = []
+    ds = []
+    for xs {
+        ys = host.sys_arr_push(ys, law_cubic(c, it))
+        ds = host.sys_arr_push(ds, law_cubic_slope(c, it))
+    }
+    s = spline_hermite(xs, ys, ds)
+    x = law_at(xs, k)
+    scale = 1.0e-9 * (1.0 + host.sys_abs(x) * host.sys_abs(x) * host.sys_abs(x))
+    #assert(law_near(s.sample(x), law_cubic(c, x), scale))
+    #assert(law_near(s.slope(x), law_cubic_slope(c, x), scale))
+    // Simpson's rule is exact for cubics.
+    lo = xs[0]
+    want = (x - lo) / 6.0 * (law_cubic(c, lo) + 4.0 * law_cubic(c, 0.5 * (lo + x)) + law_cubic(c, x))
+    #assert(law_near(s.area(lo, x), want, 1.0e-6 * (1.0 + host.sys_abs(want))) && s.area(x, lo) == -s.area(lo, x))
+}
+
+#law("the natural spline passes its nodes with continuous first and second derivative, none at the ends")
+interp_natural(ks: _) {
+    n = host.sys_arr_len(ks)
+    ensure n >= 3 && n <= 12 else { return }
+    xs = law_nodes(ks)
+    ys = law_values(ks)
+    s = spline_natural(xs, ys)
+    #assert(s.count() == n)
+    wrong = 0
+    end_curve = 0.0
+    for 0..(n - 1) {
+        h = xs[it + 1] - xs[it]
+        c = ip_coeffs(xs, ys, s.ds, it)
+        // Value, slope and curvature of this piece at its right end.
+        value = ys[it] + h * (s.ds[it] + h * (c[0] + h * c[1]))
+        slope = s.ds[it] + h * (2.0 * c[0] + 3.0 * h * c[1])
+        if !law_near(s.sample(xs[it]), ys[it], 1.0e-9) || !law_near(value, ys[it + 1], 1.0e-8) || !law_near(slope, s.ds[it + 1], 1.0e-7) { wrong += 1 }
+        if !law_near(2.0 * c[0], end_curve, 1.0e-6 * (1.0 + host.sys_abs(end_curve))) { wrong += 1 }
+        end_curve = 2.0 * c[0] + 6.0 * h * c[1]
+    }
+    #assert(wrong == 0 && law_near(end_curve, 0.0, 1.0e-6))
+}
+
+#law("pchip goes from node to node without leaving the span of the two values")
+interp_monotone(ks: _, k: i64) {
+    n = host.sys_arr_len(ks)
+    ensure n >= 2 else { return }
+    xs = law_nodes(ks)
+    ys = law_values(ks)
+    s = spline_pchip(xs, ys)
+    wrong = 0
+    for 0..(n - 1) {
+        i = it
+        prev = ys[i]
+        up = ys[i + 1] >= ys[i]
+        for 1..9 {
+            v = s.sample(xs[i] + (xs[i + 1] - xs[i]) * host.sys_to_float(it) / 8.0)
+            if up && v < prev - 1.0e-9 { wrong += 1 }
+            if !up && v > prev + 1.0e-9 { wrong += 1 }
+            prev = v
+        }
+        if !law_near(prev, ys[i + 1], 1.0e-9) { wrong += 1 }
+    }
+    #assert(wrong == 0)
+}
+
+#law("the barycentric form is the one polynomial through its nodes")
+interp_barycentric(ks: _, c: i64, k: i64) {
+    n = host.sys_arr_len(ks)
+    ensure n >= 4 && n <= 8 else { return }
+    xs = law_nodes(ks)
+    ys = []
+    for xs { ys = host.sys_arr_push(ys, law_cubic(c, it)) }
+    b = bary_new(xs, ys)
+    x = law_at(xs, k)
+    #assert(b.count() == n && b.interp_many(xs) == ys && law_near(b.interp(x), law_cubic(c, x), 1.0e-6 * (1.0 + host.sys_abs(x) * host.sys_abs(x) * host.sys_abs(x))))
+    // The same at Chebyshev points, whose weights are known beforehand.
+    cs = cheb_points(xs[0], xs[n - 1], n)
+    ws = []
+    for cs { ws = host.sys_arr_push(ws, law_cubic(c, it)) }
+    cheb = bary_chebyshev(xs[0], xs[n - 1], ws)
+    #assert(host.sys_arr_len(cs) == n + 1 && law_near(cs[0], xs[n - 1], 1.0e-12) && law_near(cs[n], xs[0], 1.0e-12))
+    #assert(law_near(cheb.interp(x), law_cubic(c, x), 1.0e-9 * (1.0 + host.sys_abs(x) * host.sys_abs(x) * host.sys_abs(x))))
+}

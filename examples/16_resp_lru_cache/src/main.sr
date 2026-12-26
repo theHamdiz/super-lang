@@ -1,0 +1,372 @@
+// Cache server that speaks RESP, the protocol of Redis: when full, the least recently used goes
+//
+// Run:   super run examples/16_resp_lru_cache/src/main.sr
+// Serve: super run examples/16_resp_lru_cache/src/main.sr -- --serve 127.0.0.1:6380
+// Test:  super test examples/16_resp_lru_cache/
+
+use std.core.bytes
+use std.core.str
+use std.db.redis
+use std.math.rand
+use std.net.tcp
+use std.sys.cli
+use std.sys.signal
+use std.sys.time
+
+/// Largest argument and most arguments of a command, to bound what a client can make us hold.
++MaxArg, +MaxArgs = 1048576, 1024
+
+/// An entry is also a link in the ring of all entries, from the least to the most recently used.
+Entry = {
+    key: str = ""
+    /// Bytes, as they came.
+    value: _ = []
+    /// Milliseconds on the clock at which it ends, or 0.
+    until: i64 = 0
+    older: i64 = 0
+    newer: i64 = 0
+}
+
+/// A map finds an entry and the ring says who goes next, so no command searches: each looks at
+/// the same few entries whether the cache holds ten or a million.
++Cache = {
+    limit: i64
+    /// Key to place in `entries`.
+    places: _ = {}
+    /// Place 0 is no entry. It closes the ring: newer than the newest, older than the oldest.
+    entries: _ = [Entry{}]
+    /// Places to use again.
+    free: _ = []
+
+    size(self) : i64 => len(self.entries) - 1 - len(self.free)
+
+    get(@self, key: str, now: i64) : _? {
+        place = @self.find(key, now)
+        ensure place > 0 else { return none }
+        @self.unlink(place)
+        @self.link_newest(place)
+        self.entries[place].value
+    }
+
+    set(@self, key: str, value: _, until: i64, now: i64) {
+        @self.delete(key, now)
+        if self.size() == self.limit { @self.remove_at(self.entries[0].newer) }
+        if len(self.free) == 0 {
+            @self.free.push(len(self.entries))
+            @self.entries.push(Entry{})
+        }
+        place = @self.free.pop()
+        self.entries[place] = Entry{key, value, until}
+        self.places[key] = place
+        @self.link_newest(place)
+    }
+
+    /// Was it there?
+    delete(@self, key: str, now: i64) : bool {
+        place = @self.find(key, now)
+        if place > 0 { @self.remove_at(place) }
+        place > 0
+    }
+
+    expire(@self, key: str, until: i64, now: i64) : bool {
+        place = @self.find(key, now)
+        if place > 0 { self.entries[place].until = until }
+        place > 0
+    }
+
+    /// Milliseconds left, -1 for no end, -2 for no such key.
+    left(@self, key: str, now: i64) : i64 {
+        place = @self.find(key, now)
+        ensure place > 0 else { return -2 }
+        until = self.entries[place].until
+        until == 0 ? -1 : until - now
+    }
+
+    /// The place of `key`, or 0. An entry whose time is over goes when somebody asks for it.
+    -find(@self, key: str, now: i64) : i64 {
+        place = self.places[key] or 0
+        until = self.entries[place].until
+        ensure until > 0 && until <= now else { return place }
+        @self.remove_at(place)
+        0
+    }
+
+    -remove_at(@self, place: i64) {
+        @self.unlink(place)
+        @self.places.remove(self.entries[place].key)
+        self.entries[place] = Entry{}
+        @self.free.push(place)
+    }
+
+    -unlink(@self, place: i64) {
+        older, newer = self.entries[place].older, self.entries[place].newer
+        self.entries[older].newer = newer
+        self.entries[newer].older = older
+    }
+
+    -link_newest(@self, place: i64) {
+        newest = self.entries[0].older
+        self.entries[place].older = newest
+        self.entries[place].newer = 0
+        self.entries[newest].newer = place
+        self.entries[0].older = place
+    }
+}
+
+/// What a command answers.
++Reply = {
+    Word(text: str)
+    Number(n: i64)
+    Data(data: _)
+    Nothing
+    Wrong(text: str)
+
+    bytes(self) : _ {
+        when self {
+            Reply.Word { text } => str_to_bytes("+{text}\r\n")
+            Reply.Number { n } => str_to_bytes(":{n}\r\n")
+            Reply.Data { data } => bytes_concat([str_to_bytes("${len(data)}\r\n"), data, [13, 10]])
+            Reply.Nothing => str_to_bytes("$-1\r\n")
+            Reply.Wrong { text } => str_to_bytes("-ERR {text}\r\n")
+        }
+    }
+}
+
+/// The next command as a list of byte strings: `*2\r\n$3\r\nGET\r\n$1\r\nk\r\n` is GET k.
++read_command(@stream: TcpStream) : _! {
+    n = @stream.read_count("*", MaxArgs) or err { fail err }
+    args = []
+    for 0..n {
+        size = @stream.read_count("$", MaxArg) or err { fail err }
+        arg = @stream.read_exact(size + 2) or err { fail err }
+        ensure arg[size] == 13 && arg[size + 1] == 10 else { fail "an argument is longer than it says" }
+        @args.push(arg[0..size])
+    }
+    args
+}
+
+/// The number in a line that starts with `mark`.
+read_count(@stream: TcpStream, mark: str, most: i64) : i64! {
+    line = @stream.read_line(32) or err { fail err }
+    n = line.strip_prefix(mark).to_i64() or -1
+    ensure line.starts_with(mark) && n >= 0 && n <= most else { fail "expected {mark} and a number up to {most}" }
+    n
+}
+
+/// Carry out one command. `now` is a clock in milliseconds.
++run(@cache: Cache, args: _, now: i64) : Reply {
+    text = |i| { i < len(args) ? bytes_to_str(args[i]) : "" }
+    key = text(1)
+    ensure len(args) < 2 || bytes_equal(str_to_bytes(key), args[1]) else { return Reply.Wrong("a key is UTF-8 text") }
+    when "{text(0).to_upper()} {len(args) - 1}" {
+        "PING 0" => Reply.Word("PONG")
+        "GET 1" => {
+            data = @cache.get(key, now) or { return Reply.Nothing }
+            Reply.Data(data)
+        }
+        "SET 2" => {
+            @cache.set(key, args[2], 0, now)
+            Reply.Word("OK")
+        }
+        "SET 4" => {
+            unit = {EX: 1000, PX: 1}[text(3).to_upper()] or 0
+            time = unit * (text(4).to_i64() or 0)
+            ensure time > 0 else { return Reply.Wrong("expected EX or PX and a time") }
+            @cache.set(key, args[2], now + time, now)
+            Reply.Word("OK")
+        }
+        "DEL 1" => Reply.Number(@cache.delete(key, now) ? 1 : 0)
+        "PEXPIRE 2" => Reply.Number(@cache.expire(key, now + (text(2).to_i64() or 0), now) ? 1 : 0)
+        "PTTL 1" => Reply.Number(@cache.left(key, now))
+        "DBSIZE 0" => Reply.Number(cache.size())
+        else => Reply.Wrong("no command {text(0)} with {len(args) - 1} arguments")
+    }
+}
+
+Call = {
+    args: _
+    answer: chan[Reply]
+}
+
+/// The only task that touches the cache.
+tend(limit: i64, calls: chan[Call]) {
+    cache = Cache{limit}
+    for calls { it.answer.send(run(@cache, it.args, monotonic_ms())) }
+}
+
+/// Answer one client until it leaves or sends what is not RESP.
+attend(@stream: TcpStream, calls: chan[Call]) {
+    answer = chan[Reply](1)
+    loop {
+        args = @stream.read_command() or err { break }
+        continue if len(args) == 0
+        calls.send(Call{args, answer})
+        reply = answer.recv() or { break }
+        @stream.write(reply.bytes()) or err { break }
+    }
+    @stream.close()
+}
+
+/// Accept clients until `listener` is closed, then wait for the last of them.
++serve(@listener: TcpListener, limit: i64) {
+    calls = chan[Call](64)
+    keeper = spawn tend(limit, calls)
+    scope {
+        loop {
+            stream = @listener.accept() or err { break }
+            spawn attend(@stream, calls)
+        }
+    }
+    calls.close()
+    await keeper
+}
+
+/// The words of `line` as a command.
+command(line: str) : _ => line.fields().map(str_to_bytes(it))
+
+/// A reply for people.
+show(reply: Reply) : str {
+    when reply {
+        Reply.Data { data } => "\"{bytes_to_str(data)}\""
+        else => bytes_to_str(reply.bytes()).trim()
+    }
+}
+
++main() {
+    args = cli_args().skip(1)
+    if len(args) == 2 && args[0] == "--serve" {
+        listener = TcpListener.bind(args[1]) or err { return print(err) }
+        stop = Notify.graceful() or err { return print(err) }
+        print("listening on {listener.addr}")
+        spawn serve(@listener, 100000)
+        // The program ends with `main`, and its connections with it.
+        stop.recv() or 0
+        return
+    }
+    cache, now = Cache{limit: 3}, 0
+    script = "SET a 1|SET b 2|SET c 3|GET a|SET d 4|GET b|GET a|SET c 30 PX 500|PTTL c|DBSIZE|DEL d|GET c|GET c"
+    for line in script.split("|") {
+        print("{now} ms  {line} -> {show(run(@cache, command(line), now))}")
+        now += 100
+    }
+}
+
+/// The keys from the least to the most recently used.
+order(cache: Cache) : _ {
+    keys, place = [], cache.entries[0].newer
+    while place > 0 {
+        @keys.push(cache.entries[place].key)
+        place = cache.entries[place].newer
+    }
+    keys
+}
+
+/// The same cache without ideas: a list with the most recently used last, searched every time.
+Plain = {
+    limit: i64
+    items: _ = []
+
+    /// Take `key` out. An empty key means it was not there or its time was over.
+    pull(@self, key: str, now: i64) : Entry {
+        at = (0..len(self.items)).find(|i| { self.items[i].key == key }) or { return Entry{} }
+        item = @self.items.remove(at)
+        item.until > 0 && item.until <= now ? Entry{} : item
+    }
+
+    put(@self, item: Entry) {
+        if len(self.items) == self.limit { @self.items.remove(0) }
+        @self.items.push(item)
+    }
+}
+
+test "a random workload runs like a searched list" {
+    rng = Rng.new(16)
+    for limit in [1, 2, 7] {
+        cache, plain, now = Cache{limit}, Plain{limit}, 1
+        for step in 0..400 {
+            now += @rng.range(0, 3)
+            key, value = "k{@rng.range(0, 10)}", [step]
+            until = @rng.range(0, 3) == 0 ? now + @rng.range(1, 12) : 0
+            when @rng.range(0, 8) {
+                0 => {
+                    assert_eq(@cache.delete(key, now), @plain.pull(key, now).key != "")
+                }
+                it < 4 => {
+                    @cache.set(key, value, until, now)
+                    @plain.pull(key, now)
+                    @plain.put(Entry{key, value, until})
+                }
+                else => {
+                    known = @plain.pull(key, now)
+                    if known.key != "" { @plain.put(known) }
+                    assert_eq(@cache.get(key, now) or [], known.value)
+                }
+            }
+            assert_eq(order(cache), plain.items.map(it.key))
+            assert_eq(cache.size(), len(plain.items))
+        }
+        #assert(len(cache.entries) <= limit + 1)
+    }
+}
+
+test "times to live" {
+    cache = Cache{limit: 2}
+    assert_eq(show(run(@cache, command("PEXPIRE a 5"), 0)), ":0")
+    run(@cache, command("SET a 1"), 0)
+    assert_eq(show(run(@cache, command("PTTL a"), 0)), ":-1")
+    assert_eq(show(run(@cache, command("PEXPIRE a 5"), 10)), ":1")
+    assert_eq(show(run(@cache, command("PTTL a"), 14)), ":1")
+    assert_eq(show(run(@cache, command("PTTL a"), 15)), ":-2")
+    run(@cache, command("SET a 1 ex 2"), 20)
+    assert_eq(show(run(@cache, command("PTTL a"), 20)), ":2000")
+    // Without a time, SET ends the old one.
+    run(@cache, command("SET a 1"), 30)
+    assert_eq(show(run(@cache, command("PTTL a"), 30)), ":-1")
+}
+
+test "replies have these bytes" {
+    replies = [Reply.Word("OK"), Reply.Number(-2), Reply.Data([65, 13, 10, 0]), Reply.Nothing, Reply.Wrong("no")]
+    wire = ["+OK\r\n", ":-2\r\n", "$4\r\nA\r\n\0\r\n", "$-1\r\n", "-ERR no\r\n"]
+    assert_eq(replies.map(bytes_to_str(it.bytes())), wire)
+}
+
+/// A server on a free local port while `visit` runs, given its address.
+with_server(limit: i64, visit: _) {
+    listener = TcpListener.bind("127.0.0.1:0") or err { panic err }
+    server = spawn serve(@listener, limit)
+    visit(listener.addr)
+    @listener.close()
+    await server
+}
+
+test "the Redis client of the library can use it" {
+    with_server(3, |addr| {
+        kv = Redis.open("redis://{addr}", 2) or err { panic err }
+        #assert(kv.set("name", "Amina\r\nü") or false)
+        assert_eq(kv.get("name") or "", "Amina\r\nü")
+        #assert(kv.set_for("short", "x", 60000) or false)
+        left = kv.ttl("short") or 0
+        #assert(left > 0 && left <= 60000)
+        assert_eq(kv.pipeline((0..50).map(["SET", "n{it}", it])) or [], ["OK"; 50])
+        assert_eq(kv.pipeline((46..50).map(["GET", "n{it}"])) or [], [none, "47", "48", "49"])
+        assert_eq(kv.command(["DBSIZE"]) or 0, 3)
+        assert_eq(kv.del(["n49"]) or 0, 1)
+        said = kv.command(["FLY", "a"]) or err { "{err}" }
+        #assert(said.contains("no command FLY with 1 arguments"))
+        @kv.close()
+    })
+}
+
+test "commands may come in pieces, and what is no command ends the connection" {
+    with_server(3, |addr| {
+        for ["*1\r\n$4\r\nPING\r\n*0\r\n*1\r\n$4\r\nPING\r\nPING\r\n", "*1\r\n$4\r\nPING\r\n*1\r\n$4\r\nPING\r\n*1\r\n$2\r\nPING\r\n"] {
+            stream = TcpStream.connect(addr) or err { panic err }
+            stream.set_timeout(5000, 5000) or false
+            for str_to_bytes(it) { @stream.write([it]) or -1 }
+            got = @stream.read_exact(14) or err { panic err }
+            assert_eq(bytes_to_str(got), "+PONG\r\n+PONG\r\n")
+            @stream.read_exact(1) or err { #assert(!err.contains("unavailable")) }
+            @stream.close()
+        }
+    })
+}

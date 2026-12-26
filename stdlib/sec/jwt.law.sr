@@ -1,0 +1,92 @@
+//! Laws for `std.sec.jwt`: a token carries its claims, is good for one secret and one time span,
+//! and no change to it goes unnoticed.
+
+/// `token` with the character at `at` replaced by another one of the alphabet, or its dot removed.
+law_change(token: str, at: i64) : str {
+    n = host.sys_str_len(token)
+    k = (at & 0xFFFF_FFFF) % n
+    c = token[k]
+    new = if c == "A" { "B" } else { "A" }
+    if c == "." { new = "" }
+    token[0..k] + new + token[(k + 1)..n]
+}
+
+#law("claims come back as they were signed")
+jwt_round_trip(secret: str, sub: str, iss: str, aud: str, iat: i64, exp: i64) {
+    ensure secret != "" && exp > 0 else { return }
+    r = jwt_verify_with(secret, jwt_make_full(secret, sub, iss, aud, iat, exp), exp - 1, 0, iss, aud)
+    #assert(r.valid && r.reason == "ok")
+    #assert(r.sub == sub && r.iss == iss && r.aud == aud && r.iat == iat && r.exp == exp && r.nbf == 0)
+    #assert(jwt_claim_str(r.payload, "sub") == sub && jwt_claim_int(r.payload, "exp", 0) == exp)
+}
+
+#law("a token is refused under another secret, and shows none of its claims")
+jwt_other_secret(a: str, b: str, sub: str) {
+    // HMAC pads a short key with zero bytes, so those are not part of a secret.
+    ensure a != "" && host.sys_str_find(a + b, host.sys_chr(0)) < 0 && host.sys_byte_len(a + b) <= 64 else { return }
+    r = jwt_verify(b, jwt_make(a, sub, 0, 100), 1)
+    #assert(r.valid == (a == b))
+    if a != b { #assert(r.sub == "" && r.payload == "" && r.exp == 0) }
+}
+
+#law("a token with any character changed, added or removed is refused")
+jwt_tampered(sub: str, at: i64) {
+    t = jwt_make("s3cret", sub, 0, 100)
+    n = host.sys_str_len(t)
+    #assert(!jwt_verify("s3cret", law_change(t, at), 1).valid)
+    #assert(!jwt_verify("s3cret", t + "A", 1).valid && !jwt_verify("s3cret", t + "=", 1).valid)
+    #assert(!jwt_verify("s3cret", t[0..(n - 1)], 1).valid && !jwt_verify("s3cret", " " + t, 1).valid)
+    #assert(!jwt_verify("s3cret", t + ".", 1).valid && !jwt_verify("s3cret", t + "." + t, 1).valid)
+}
+
+#law("only HS256 is accepted, even with a correct MAC")
+jwt_alg(alg: str) {
+    ensure alg != "HS256" else { return }
+    for ["\{\"alg\":" + json_quote(alg) + "\}", "\{\"typ\":\"JWT\"\}", "\{\"alg\":256\}", "\{\"ALG\":\"HS256\"\}"] {
+        input = base64url_encode(it) + "." + base64url_encode("\{\"sub\":\"root\"\}")
+        #assert(jwt_verify("k", input + "." + jwt_mac("k", input), 1).reason == "unsupported_alg")
+        #assert(!jwt_verify("k", input + ".", 1).valid)
+    }
+}
+
+#law("a token is valid from nbf - leeway up to, not including, exp + leeway")
+jwt_window(nbf: i64, exp: i64, now: i64, leeway: i64) {
+    ensure nbf >= 0 && nbf < 1000 && exp >= 0 && exp < 1000 && now >= 0 && now < 1000 && leeway >= 0 && leeway < 100 else { return }
+    r = jwt_verify_with("k", jwt_sign("k", "\{\"nbf\":{nbf},\"exp\":{exp}\}"), now, leeway, "", "")
+    #assert(r.valid == (now >= nbf - leeway && now < exp + leeway))
+    half = jwt_verify_with("k", jwt_sign("k", "\{\"nbf\":{nbf}.5,\"exp\":{exp}.5\}"), now, leeway, "", "")
+    #assert(half.valid == (now > nbf - leeway && now <= exp + leeway))
+}
+
+#law("the issuer must be equal, the audience equal or one of a list")
+jwt_audience(aud: str, want: str) {
+    ensure want != "" else { return }
+    one = jwt_make_full("k", "u", want, aud, 0, 100)
+    #assert(jwt_verify_with("k", one, 1, 0, "", want).valid == (aud == want))
+    #assert(jwt_verify_with("k", one, 1, 0, want, "").valid && !jwt_verify_with("k", one, 1, 0, want + "x", "").valid)
+    list = jwt_sign("k", "\{\"aud\":[1," + json_quote(aud) + ",\"b\"]\}")
+    #assert(jwt_verify_with("k", list, 1, 0, "", want).valid == (aud == want || want == "b"))
+    #assert(!jwt_verify_with("k", jwt_sign("k", "\{\}"), 1, 0, "", want).valid)
+}
+
+#law("a payload that is not one JSON object with distinct names is refused")
+jwt_payload(text: str) {
+    ensure host.sys_str_find(text, "\{") < 0 else { return }
+    #assert(jwt_verify("k", jwt_sign("k", text), 1).reason == if text == "" { "malformed" } else { "bad_payload" })
+    q = json_quote(text)
+    #assert(jwt_verify("k", jwt_sign("k", "\{{q}:1\}"), 1).valid || text == "exp" || text == "nbf")
+    #assert(jwt_verify("k", jwt_sign("k", "\{{q}:1,{q}:1\}"), 1).reason == "bad_payload")
+}
+
+#law("text that is no token is refused without a word about its content")
+jwt_garbage(a: str, b: str) {
+    for [a, a + "." + b, a + "." + b + ".", "." + a + "." + b, a + ".." + b, a + "." + b + "." + a + "." + b] {
+        r = jwt_verify("k", it, 1)
+        #assert(!r.valid && r.payload == "" && r.sub == "")
+    }
+}
+
+#law("peek shows the payload it cannot vouch for")
+jwt_peeks(payload: str) {
+    #assert(jwt_peek(jwt_sign("k", payload)) == payload && jwt_peek(payload) == "" || host.sys_str_find(payload, ".") >= 0)
+}

@@ -1,0 +1,340 @@
+//! Compiles and runs the Super code of the documentation, the books and the MCP catalog.
+//!
+//! From the root of the repository:
+//!   super run scripts/check_docs.sr -- --super target/release/super [FILE...]
+//!
+//! Every block fenced as `super` or `sr` has to be a program that a reader can paste into a file:
+//! `super check` accepts it, and `super test` passes when it has tests. What a comment behind a
+//! `print` says is what the program prints there (`2, 4` may stand for two lines).
+//!
+//! - `// super check: error[E0301]` in a block: the check has to fail, and to say that text.
+//! - `// main.sr, next to models.sr` as the first line: the block is checked in that file, with the
+//!   listings of the same document that begin with the other names beside it.
+//! - A fence `super fragment` is not checked. The report lists these.
+//!
+//! In the pages that `generate_site_docs.py` writes, the listings are HTML; they count as well.
+//! A listing that is a whole file of `examples/` is left to `super test examples`.
+
+use std.cli.cmd
+use std.core.str
+use std.sys.{fs, path, proc}
+
+/// The documentation, when no file is named.
+DOCS = ["README.md", "BOOK.md", "SPECIFICATION.md", "QUICKSTART.md", "stdlib/README.md"]
+
+/// How a listing begins in the pages that `generate_site_docs.py` writes.
+LISTING = "<code class=\"language-sr\">"
+
+/// Seconds that one command may take.
+LIMIT = "120"
+
+/// How the lines begin that say what the compiler is doing.
+PROGRESS = ["Resolving", "Parsing", "Checking", "Emitting", "Compiling", "Failed", "Finished"]
+
+/// One fenced block, or the check of one.
+Block = {
+    file: str
+    line: i64
+    /// The words after the opening fence.
+    info: str
+    code: str
+
+    place(self) : str => "{self.file}:{self.line}"
+
+    is_super(self) : bool => self.info == "super" || self.info == "sr"
+
+    /// The file names in the comment that opens a listing: its own, then those it stands next to.
+    names(self) : _ {
+        head = self.code.lines()[0]
+        ensure head.starts_with("// ") || head.starts_with("# ") else { return [] }
+        names = head.fields().skip(1).map(it.strip_suffix(",")).keep(is_file_name(it))
+        // A comment that only mentions a file is no title.
+        ensure len(names) > 0 && head.fields()[1].strip_suffix(",") == names[0] else { return [] }
+        names
+    }
+}
+
+/// One block to check, with the other files it needs.
+Job = {
+    dir: str
+    block: Block
+    name: str
+    beside: _ = []
+}
+
+Settings = {
+    super: str
+    env: _
+}
+
+/// `models.sr`, `src/main.sr` or `Pod.toml`, and no path that leaves the directory.
+is_file_name(word: str) : bool {
+    stem = word.path_stem()
+    known = [".sr", ".toml"].contains(word.path_ext()) || ["sr", "toml"].contains(word.path_ext())
+    known && stem != "" && !word.path_is_abs() && !word.contains("..")
+}
+
+/// The number of backquotes at the start of a line, when it opens or closes a block.
+fence_width(line: str) : i64 {
+    n = 0
+    while n < len(line) && line[n] == "`" { n += 1 }
+    n >= 3 ? n : 0
+}
+
+/// `line` without the `n` spaces that the fence has before it.
+unindent(line: str, n: i64) : str {
+    k = 0
+    while k < n && k < len(line) && is_space(line[k]) { k += 1 }
+    line[k..len(line)]
+}
+
+/// The code of a page that a generator wrote, as its reader sees it.
+unescape(code: str) : str =>
+    code.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#x27;", "'").replace("&amp;", "&")
+
+/// The listings of Super code in the HTML of a page.
+listings_of(file: str, text: str) : [Block] {
+    out: [Block] = []
+    line, rest = 1, text
+    loop {
+        before = rest.str_cut(LISTING)
+        break if !before.found
+        line += before.head.count("\n")
+        code = before.tail.str_cut("</code>")
+        @out.push(Block{file, line: line - 1, info: "super", code: unescape(code.head).trim_end() + "\n"})
+        line += code.head.count("\n")
+        rest = code.tail
+    }
+    out
+}
+
+/// The fenced blocks of a document.
+blocks_of(file: str, text: str) : [Block] {
+    out: [Block] = []
+    body: [str] = []
+    width, indent, start = 0, 0, 0
+    info = ""
+    for text.lines() {
+        bare = it.trim()
+        n = fence_width(bare)
+        if width == 0 {
+            if n > 0 {
+                width, indent, start = n, len(it) - len(it.trim_start()), index + 1
+                info = bare[n..len(bare)].trim()
+                body = []
+            }
+        } else if n >= width && n == len(bare) {
+            @out.push(Block{file, line: start, info, code: body.join("\n") + "\n"})
+            width = 0
+        } else {
+            @body.push(it.unindent(indent))
+        }
+    }
+    out
+}
+
+/// The jobs of one document. A listing finds the files beside it among the listings above it, or
+/// else below it.
+jobs_of(blocks: [Block], known: _, dir: str) : [Job] {
+    jobs: [Job] = []
+    for block in blocks {
+        continue if !block.is_super() || known.has(block.code.trim())
+        names = block.names()
+        beside = []
+        for other in names.skip(1) {
+            titled = blocks.keep(len(it.names()) > 0 && it.names()[0] == other)
+            above = titled.keep(it.line < block.line)
+            pick = above.last() or titled.first() or Block{file: "", line: 0, info: "", code: ""}
+            if pick.line > 0 { @beside.push({name: other, code: pick.code}) }
+        }
+        // The pages of the site all have the same name, in folders of their own.
+        page = block.file.replace("/", "_")
+        place = "{dir}/{page}_{block.line}"
+        name = names.first() or "block.sr"
+        @jobs.push(Job{dir: place, block, name, beside})
+    }
+    jobs
+}
+
+/// What each `super check:` in the code says.
+announced(code: str) : _ => code.lines().keep(it.contains("super check:")).map(it.str_cut("super check:").tail.trim())
+
+/// The comments behind a `print`: what the program says it prints.
+printed(code: str) : _ {
+    out = []
+    for code.lines() {
+        at = it.find_last("// ")
+        continue if at <= 0 || !it.contains("print(")
+        before = it[0..at].trim()
+        if before.ends_with(")") || before.ends_with("}") { @out.push(it[at + 3..len(it)].trim()) }
+    }
+    out
+}
+
+/// The first claim that the output does not have, in order, or `none`.
+missing(claims: _, output: str) : str? {
+    lines = output.lines().map(it.trim())
+    at = 0
+    for claim in claims {
+        whole = lines.skip(at).index_of(claim)
+        if whole >= 0 {
+            at += whole + 1
+            continue
+        }
+        for part in claim.split(", ") {
+            found = lines.skip(at).index_of(part)
+            ensure found >= 0 else { return claim }
+            at += found + 1
+        }
+    }
+    none
+}
+
+/// Run `super command` on the file of a job. The output has both streams.
+call(s: Settings, job: Job, command: str) : ProcResult {
+    r = proc_run_with("timeout", [LIMIT, s.super, command, job.name], "", job.dir, s.env) or err {
+        return proc_result(1, "", err)
+    }
+    if r.code == 124 { return proc_result(124, r.stdout, "{r.stderr}\nno end after {LIMIT} s") }
+    r
+}
+
+put(dir: str, name: str, code: str) : bool! {
+    file = path_join(dir, name)
+    fs_mkdir_all(file.path_dirname()) or err { fail err }
+    fs_write_str(file, code) or err { fail err }
+}
+
+/// What the compiler reports, without its progress, with places in the document.
+report(job: Job, output: str) : str {
+    out: [str] = []
+    source = "{job.dir}/{job.name}:"
+    for output.lines() {
+        line = it.trim()
+        continue if PROGRESS.any(line.starts_with(it))
+        cut = it.str_cut(source)
+        if cut.found {
+            at = cut.tail.str_cut(":")
+            row = to_i64(at.head) or 0
+            @out.push("{cut.head}{job.block.file}:{job.block.line + row}:{at.tail}")
+        } else {
+            @out.push(it.replace("{job.dir}/", ""))
+        }
+    }
+    out.join("\n").trim()
+}
+
+/// What is wrong with a block, or an empty text.
+check(s: Settings, job: Job) : str {
+    put(job.dir, job.name, job.block.code) or err { return err }
+    for job.beside { put(job.dir, it.name, it.code) or err { return err } }
+
+    checked = call(s, job, "check")
+    told = announced(job.block.code)
+    if len(told) > 0 {
+        if checked.code == 0 { return "the check passes, but the text says `{told[0]}`" }
+        // The compiler quotes the line it means, with the comment on it: that does not count.
+        said = checked.stderr.lines().keep(!it.contains("super check:")).join("\n")
+        for told { if !said.contains(it) { return "the check does not say `{it}`:\n{report(job, checked.stderr)}" } }
+        return ""
+    }
+    if checked.code != 0 { return report(job, checked.stderr) }
+
+    if job.block.code.lines().any(it.starts_with("test \"")) {
+        tested = call(s, job, "test")
+        if tested.code != 0 { return report(job, "{tested.stdout}{tested.stderr}") }
+    }
+    claims = printed(job.block.code)
+    if len(claims) > 0 && job.block.code.lines().any(it.strip_prefix("+").starts_with("main(")) {
+        ran = call(s, job, "run")
+        claim = missing(claims, ran.stdout) or return ""
+        return "it does not print `{claim}`, but:\n{ran.stdout}{ran.stderr}"
+    }
+    ""
+}
+
+/// Check jobs until there are no more. An answer has the place, and what is wrong.
+work(s: Settings, jobs: chan[Job], answers: chan[_]) {
+    for job in jobs { answers.send({at: job.block, wrong: check(s, job).trim()}) }
+}
+
+/// The files that the arguments or the documentation name.
+sources(named: _) : _ {
+    if len(named) > 0 { return named }
+    out = DOCS.keep(fs_is_file(it))
+    for dir in ["book/parts", "docs", "benchmarks/laws", "crates/super-mcp/src/catalog"] {
+        ending = dir.ends_with("catalog") ? ".rs" : ".md"
+        for name in fs_list_dir(dir).sorted() { if name.ends_with(ending) { @out.push(path_join(dir, name)) } }
+    }
+    out
+}
+
+/// The texts of the files in `examples/`.
+example_files() : _ {
+    known = {}
+    for fs_walk("examples") {
+        if it.ends_with(".sr") { known[(fs_read_str(it) or "").trim()] = true }
+    }
+    known
+}
+
++main() : i64 {
+    cmd = Command.new("check_docs").about("compile and run the Super code of the documentation")
+    cmd = cmd.opt("super", "", "PATH", "target/release/super", "the compiler", false)
+    cmd = cmd.opt("jobs", "j", "N", "4", "blocks checked at a time", false).as_int()
+    cmd = cmd.pos("files", false, "Markdown files, or Rust files with Markdown in them").trailing_var_arg()
+    m = cmd.parse_env() or err {
+        print(err)
+        return 2
+    }
+    if m.help {
+        print(cmd.help_text("check_docs"))
+        return 0
+    }
+    root = proc_run("pwd", []) or err {
+        print(err)
+        return 2
+    }
+    base = root.stdout.trim()
+    compiler = m.get("super")
+    if !compiler.path_is_abs() { compiler = path_join(base, compiler) }
+    if !fs_is_file(compiler) || !fs_is_dir("stdlib") {
+        print("needs the compiler ({compiler}) and the root of the repository as the current directory")
+        return 2
+    }
+
+    temp = "{fs_temp_dir()}/super-docs-{proc_pid()}"
+    known = example_files()
+    todo: [Job] = []
+    exempt = []
+    for file in sources(m.positional) {
+        text = fs_read_str(file) or err {
+            print(err)
+            return 2
+        }
+        blocks = blocks_of(file, text) + listings_of(file, text)
+        for blocks { if it.info == "super fragment" { @exempt.push(it.place()) } }
+        @todo.extend(jobs_of(blocks, known, temp))
+    }
+
+    settings = Settings{super: compiler, env: {SUPER_STD: path_join(base, "stdlib")}}
+    jobs, answers = chan[Job](len(todo) + 1), chan[_](len(todo) + 1)
+    for todo { jobs.send(it) }
+    jobs.close()
+    failed = []
+    scope {
+        for 0..m.get_int("jobs", 4) { spawn work(settings, jobs, answers) }
+        for 0..len(todo) {
+            answer = answers.recv() or break
+            if answer.wrong != "" { @failed.push(answer) }
+        }
+    }
+    if fs_is_dir(temp) { fs_remove_all(temp) or err { print(err) } }
+
+    @failed.sort_by(|a, b| => a.at.file == b.at.file ? a.at.line < b.at.line : a.at.file < b.at.file)
+    for failed { print("{it.at.place()}: {it.wrong}\n") }
+    exempted = exempt.join(", ")
+    if exempted != "" { print("not checked (`super fragment`): {exempted}") }
+    print("docs: {len(todo)} blocks, {len(failed)} wrong")
+    len(failed) > 0 ? 1 : 0
+}

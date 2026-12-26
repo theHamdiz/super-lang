@@ -1,0 +1,635 @@
+//! Laws for `std.data.frame`: every operation against the same question answered row by row from
+//! the definition, on small frames with nulls, NaN, repeated keys and all four dtypes.
+
+use std.data.column
+use std.data.expr
+
+/// `n` rows from an array of integers: a small int key `k`, a float `x` with NaN, a text `s`, a
+/// flag `b`, and the row number `id`. About one value in eight is null.
+law_frame(ks: _, n: i64, from: i64) : Frame {
+    k, x, s, b, id = IntCol.new("k"), FloatCol.new("x"), StrCol.new("s"), BoolCol.new("b"), IntCol.new("id")
+    have = host.sys_arr_len(ks)
+    for row in 0..n {
+        v = 40503 * (row + from + 1)
+        if have > 0 { v = v ^ ks[(row + from) % have] }
+        v = v ^ (v >> 9)
+        if (v & 7) == 0 { @k.push_null() } else { @k.push(((v >> 3) & 3) - 1) }
+        if ((v >> 5) & 7) == 0 { @x.push_null() } else { @x.push(law_float((v >> 8) & 7)) }
+        if ((v >> 11) & 7) == 0 { @s.push_null() } else { @s.push(["", "a", "b", "é"][(v >> 14) & 3]) }
+        if ((v >> 16) & 7) == 0 { @b.push_null() } else { @b.push(((v >> 19) & 1) == 1) }
+        @id.push(row)
+    }
+    f = Frame.new()
+    @f.add_int(k)
+    @f.add_float(x)
+    @f.add_str(s)
+    @f.add_bool(b)
+    @f.add_int(id)
+    f
+}
+
+law_float(i: i64) : f64 {
+    if i == 7 { return 1.0e308 * 10.0 - 1.0e308 * 10.0 }
+    host.sys_to_float(i - 3) / 2.0
+}
+
+law_size(i: i64) : i64 => (i & 1023) % 13
+
+law_ids(f: Frame) => f.get_int("id").vals
+
+/// Order of two cells of one column: numbers, then NaN, then null; -1, 0 or 1 for `down` false.
+law_order(a: Cell, b: Cell, down: bool) : i64 {
+    ra, rb = law_mark(a), law_mark(b)
+    if ra != rb { return ra < rb ? -1 : 1 }
+    if ra > 0 { return 0 }
+    c = 0
+    if a.kind == DT_STR { c = compare(a.s, b.s) } else {
+        va, vb = law_num(a), law_num(b)
+        if va < vb { c = -1 }
+        if va > vb { c = 1 }
+    }
+    down ? 0 - c : c
+}
+
+law_mark(c: Cell) : i64 {
+    if c.null { return 2 }
+    c.kind == DT_FLOAT && c.f != c.f ? 1 : 0
+}
+
+law_num(c: Cell) : f64 {
+    if c.kind == DT_BOOL { return c.b ? 1.0 : 0.0 }
+    c.num()
+}
+
+/// Equal cells, NaN with NaN.
+law_same(a: Cell, b: Cell) : bool {
+    if a.null || b.null { return a.null && b.null }
+    a.kind == b.kind && a.text() == b.text()
+}
+
+/// Two rows with equal cells in the columns `cis`.
+law_alike(f: Frame, cis: _, a: i64, b: i64) : bool {
+    for cis { if !law_same(f.cell(a, it), f.cell(b, it)) { return false } }
+    true
+}
+
+law_near(a: Cell, b: Cell) : bool {
+    if a.null || b.null || a.kind != DT_FLOAT || b.kind != DT_FLOAT { return law_same(a, b) }
+    law_same(a, b) || host.sys_abs(a.f - b.f) <= 1.0e-12
+}
+
+/// Aggregate `op` over the cells `xs`, from its definition.
+law_aggregate(xs: _, op: i64) : Cell {
+    some = []
+    texts = []
+    for xs {
+        c: Cell = it
+        if !c.null {
+            some = host.sys_arr_push(some, c)
+            known = false
+            for texts { if it == c.text() { known = true } }
+            if !known { texts = host.sys_arr_push(texts, c.text()) }
+        }
+    }
+    n = host.sys_arr_len(some)
+    if op == AG_ROWS { return cell_int(host.sys_arr_len(xs)) }
+    if op == AG_COUNT { return cell_int(n) }
+    if op == AG_NUNIQUE { return cell_int(host.sys_arr_len(texts)) }
+    if n == 0 { return cell_null() }
+    first: Cell = some[0]
+    if op == AG_FIRST { return first }
+    if op == AG_LAST { return some[n - 1] }
+    if op == AG_MIN || op == AG_MAX {
+        best = first
+        for some { if law_mark(best) > 0 || (law_mark(it) == 0 && law_order(it, best, op == AG_MAX) < 0) { best = it } }
+        return best
+    }
+    if first.kind == DT_STR { return cell_null() }
+    sum = 0.0
+    for some { sum += law_num(it) }
+    if op == AG_SUM { return first.kind == DT_FLOAT ? cell_float(sum) : cell_int(host.sys_to_int(sum)) }
+    mean = sum / host.sys_to_float(n)
+    if op == AG_MEAN { return cell_float(mean) }
+    if n < 2 { return cell_null() }
+    sq = 0.0
+    for some { sq += (law_num(it) - mean) * (law_num(it) - mean) }
+    cell_float(host.sys_sqrt(sq / host.sys_to_float(n - 1)))
+}
+
+/// The cells of `name` in the given rows.
+law_cells(f: Frame, name: str, rows: _) {
+    out = []
+    ci = f.col_index(name)
+    for rows { out = host.sys_arr_push(out, f.cell(it, ci)) }
+    out
+}
+
+#law("a filter keeps the rows for which the expression evaluates to true")
+frame_filter(ks: _, i: i64, j: i64) {
+    f = law_frame(ks, law_size(i), 0)
+    ops = ["==", "!=", "<", "<=", ">", ">="]
+    left = ["k", "x", "s", "b", "ghost"]
+    right = ["1", "0.5", "\"a\"", "true", "-1", "k"]
+    op = ops[(j & 1023) % 6]
+    op2 = ops[((j >> 10) & 1023) % 6]
+    l = left[(i >> 10) & 3]
+    r = right[((i >> 12) & 1023) % 6]
+    l2 = left[((j >> 20) & 1023) % 5]
+    r2 = right[((i >> 22) & 1023) % 6]
+    for ["{l} {op} {r}", "{r} {op} {l}", "{l} {op} {r} and {l2} {op2} {r2}", "x >= 0.5 and k {op} 1", "k {op} 0 and x {op2} 0.0", "not ({l} {op} {r}) or {l2} {op2} {r2}"] {
+        e = expr(it) or err {
+            #assert(false)
+            return
+        }
+        got = f.filter(e)
+        marks = f.with_column("keep", e)
+        want = []
+        for row in 0..f.nrows {
+            c = marks.cell(row, marks.col_index("keep"))
+            if !c.null && c.kind == DT_BOOL && c.b { want = host.sys_arr_push(want, row) }
+        }
+        #assert(law_ids(got) == want && got.same_as(f.take(want)) && got.names == f.names)
+    }
+    // The comparison itself, from the numbers.
+    e = expr("k {op} 1") or fail_expr()
+    want = []
+    for row in 0..f.nrows {
+        c = f.cell(row, 0)
+        d = c.i - 1
+        hit = [d == 0, d != 0, d < 0, d <= 0, d > 0, d >= 0][(j & 1023) % 6]
+        if !c.null && hit { want = host.sys_arr_push(want, row) }
+    }
+    #assert(law_ids(f.filter(e)) == want)
+}
+
+#law("sorting puts rows in order by the keys and keeps equal rows as they were")
+frame_sort(ks: _, i: i64, j: i64) {
+    f = law_frame(ks, law_size(i), 0)
+    names = ["k", "x", "s", "b"]
+    a = names[(i >> 10) & 3]
+    b = names[(i >> 12) & 3]
+    da = (j & 1) == 1
+    db = (j & 2) == 2
+    for [f.sort_by_many([a, "ghost", b], [da, true, db]), f.sort_by(a, da)] {
+        s: Frame = it
+        two = index == 0
+        #assert(s.nrows == f.nrows && s.same_as(f.take(law_ids(s))))
+        seen = [0; f.nrows]
+        for law_ids(s) { seen[it] = seen[it] + 1 }
+        for seen { #assert(it == 1) }
+        for 1..s.nrows {
+            c = law_order(s.cell(it - 1, s.col_index(a)), s.cell(it, s.col_index(a)), da)
+            if c == 0 && two { c = law_order(s.cell(it - 1, s.col_index(b)), s.cell(it, s.col_index(b)), db) }
+            #assert(c < 0 || (c == 0 && s.cell(it - 1, 4).i < s.cell(it, 4).i))
+        }
+    }
+}
+
+#law("int columns sort exactly, dense or sparse, small or wide")
+frame_sort_ints(ks: _, power: i64, down: bool) {
+    vals = []
+    for ks { vals = host.sys_arr_push(vals, it >> (power & 63)) }
+    f = Frame.new()
+    @f.add_int(int_col("v", vals))
+    @f.add_int(int_col("id", vals.map(index)))
+    s = f.sort_by("v", down)
+    got = s.get_int("v").vals
+    ids = law_ids(s)
+    for 1..host.sys_arr_len(got) {
+        before = down ? got[it - 1] > got[it] : got[it - 1] < got[it]
+        #assert(before || (got[it - 1] == got[it] && ids[it - 1] < ids[it]))
+    }
+    for ids { #assert(got[index] == vals[it]) }
+}
+
+#law("a group holds the rows with equal keys, in the order the keys first appear")
+frame_group(ks: _, i: i64) {
+    f = law_frame(ks, law_size(i), 0)
+    keys = [["k"], ["s"], ["k", "b"], []][(i >> 10) & 3]
+    cols = ["k", "x", "s", "b"]
+    col = cols[(i >> 12) & 3]
+    aggs = [agg_rows("rows"), agg_sum(col, "sum"), agg_mean(col, "mean"), agg_min(col, "min"), agg_max(col, "max"), agg_count(col, "count"),
+        agg_first(col, "first"), agg_last(col, "last"), agg_std(col, "std"), agg_nunique(col, "nunique")]
+    got = f.group_by(keys, aggs)
+    cis = keys.map(f.col_index(it))
+    // The rows of each group.
+    groups = []
+    for row in 0..f.nrows {
+        at = -1
+        for groups { if law_alike(f, cis, it[0], row) { at = index } }
+        if at < 0 { groups = host.sys_arr_push(groups, [row]) } else { groups[at] = host.sys_arr_push(groups[at], row) }
+    }
+    #assert(got.nrows == host.sys_arr_len(groups) && got.width() == host.sys_arr_len(keys) + 10)
+    over = f.over(keys, ["id"], [win_sum(col, "sum"), win_max(col, "max"), win_first(col, "first"), win_rows("rows")])
+    for g in 0..got.nrows {
+        rows = groups[g]
+        for ci in 0..host.sys_arr_len(cis) { #assert(law_same(got.cell(g, ci), f.cell(rows[0], cis[ci]))) }
+        cells = law_cells(f, col, rows)
+        for aggs {
+            want = law_aggregate(cells, it.op)
+            #assert(law_near(got.cell(g, got.col_index(it.out)), want))
+            // The same as a window over the partition.
+            wi = over.col_index(it.out)
+            if wi >= 0 { for row in rows { #assert(law_near(over.cell(row, wi), want)) } }
+        }
+    }
+    // The dtype does not depend on the values.
+    kind = f.kind_of(col)
+    sum_kind = kind == DT_FLOAT || kind == DT_STR ? DT_FLOAT : DT_INT
+    #assert(got.kind_of("sum") == sum_kind && got.kind_of("min") == kind && got.kind_of("last") == kind && got.kind_of("nunique") == DT_INT && got.kind_of("std") == DT_FLOAT)
+}
+
+#law("a join pairs the rows with equal keys and keeps the others as asked")
+frame_join(ks: _, js: _, i: i64, j: i64) {
+    l = law_frame(ks, law_size(i), 0)
+    r = law_frame(js, law_size(j), 7).rename("id", "rid")
+    // Small keys, negative keys, and keys far apart take different paths.
+    shift = [1, 2, 1000000007][((i >> 10) & 1023) % 3]
+    for [l, r] {
+        c = it.get_int("k")
+        c.vals = c.vals.map(it * shift + 1 - (shift & 1))
+        if index == 0 { @l.add_int(c) } else { @r.add_int(c) }
+    }
+    on = [["k"], ["s"], ["k", "b"]][((j >> 10) & 1023) % 3]
+    hows = ["inner", "left", "right", "outer"]
+    how = hows[(i >> 20) & 3]
+    left = how == "left" || how == "outer"
+    right = how == "right" || how == "outer"
+    lids = []
+    rids = []
+    used = [0; r.nrows]
+    for a in 0..l.nrows {
+        found = false
+        for b in 0..r.nrows {
+            same = true
+            for on {
+                x = l.cell(a, l.col_index(it))
+                y = r.cell(b, r.col_index(it))
+                if x.null || !law_same(x, y) { same = false }
+            }
+            if same {
+                found = true
+                used[b] = 1
+                lids = host.sys_arr_push(lids, a)
+                rids = host.sys_arr_push(rids, b)
+            }
+        }
+        if !found && left {
+            lids = host.sys_arr_push(lids, a)
+            rids = host.sys_arr_push(rids, -1)
+        }
+    }
+    if right {
+        for used {
+            if it == 0 {
+                lids = host.sys_arr_push(lids, -1)
+                rids = host.sys_arr_push(rids, index)
+            }
+        }
+    }
+    got = l.join(r, on, how)
+    n = host.sys_arr_len(lids)
+    #assert(got.nrows == n && got.width() == 10 - host.sys_arr_len(on))
+    lt = l.take(lids)
+    rt = r.take(rids)
+    for name in l.names {
+        ci = got.col_index(name)
+        key = false
+        for on { if it == name { key = true } }
+        #assert(got.kinds[ci] == l.kind_of(name))
+        for 0..n {
+            want = lt.cell(it, lt.col_index(name))
+            if key && lids[it] < 0 { want = rt.cell(it, rt.col_index(name)) }
+            #assert(law_same(got.cell(it, ci), want))
+            other = rt.cell(it, name == "id" ? rt.col_index("rid") : rt.col_index(name))
+            at = got.col_index(name == "id" ? "rid" : "{name}_right")
+            #assert(key ? at < 0 : law_same(got.cell(it, at), other))
+        }
+    }
+}
+
+#law("window functions follow their definitions on every partition")
+frame_window(ks: _, i: i64, j: i64) {
+    f = law_frame(ks, law_size(i), 0)
+    parts = [[], ["k"], ["s"], ["k", "b"]][(i >> 10) & 3]
+    cols = ["k", "x", "s", "b"]
+    by = cols[(i >> 12) & 3]
+    col = cols[(i >> 14) & 3]
+    down = (j & 1) == 1
+    n = ((j >> 1) & 7) - 1
+    need = (j >> 4) & 3
+    w = f.over_desc(parts, [by], [down], [win_row_number("no"), win_rank("rank"), win_dense_rank("dense"), win_lag(col, "lag", n), win_lead(col, "lead", n),
+        win_cum_sum(col, "csum"), win_cum_min(col, "cmin"), win_cum_max(col, "cmax"), win_cum_count(col, "ccount"),
+        win_min_periods(win_rolling_sum(col, "rsum", n), need), win_min_periods(win_rolling_mean(col, "rmean", n), need),
+        win_min_periods(win_rolling_std(col, "rstd", n), need), win_min_periods(win_rolling_min(col, "rmin", n), need), win_rolling_max(col, "rmax", n)])
+    #assert(w.nrows == f.nrows && w.select(f.names).same_as(f))
+    sorted = f.sort_by(by, down)
+    pcis = parts.map(f.col_index(it))
+    bi = f.col_index(by)
+    ci = f.col_index(col)
+    flag = f.kinds[ci] == DT_BOOL
+    for row in 0..f.nrows {
+        // The rows of this partition in window order.
+        mine = []
+        for law_ids(sorted) { if law_alike(f, pcis, it, row) { mine = host.sys_arr_push(mine, it) } }
+        at = 0
+        for mine { if it == row { at = index } }
+        rank, dense = 1, 1
+        for 1..at + 1 {
+            if !law_same(f.cell(mine[it - 1], bi), f.cell(mine[it], bi)) {
+                rank = it + 1
+                dense += 1
+            }
+        }
+        total = host.sys_arr_len(mine)
+        upto = law_cells(f, col, mine[0..at + 1])
+        window = law_cells(f, col, mine[(n < 1 ? at + 1 : (at + 1 > n ? at + 1 - n : 0))..at + 1])
+        valid = law_aggregate(window, AG_COUNT).i
+        #assert(w.get_int("no").vals[row] == at + 1 && w.get_int("rank").vals[row] == rank && w.get_int("dense").vals[row] == dense)
+        lag = at - n >= 0 && at - n < total ? f.cell(mine[at - n], ci) : cell_null()
+        lead = at + n >= 0 && at + n < total ? f.cell(mine[at + n], ci) : cell_null()
+        #assert(law_same(w.cell(row, w.col_index("lag")), lag) && law_same(w.cell(row, w.col_index("lead")), lead))
+        #assert(w.get_int("ccount").vals[row] == law_aggregate(upto, AG_COUNT).i)
+        gone = f.cell(row, ci).null
+        for ["csum", "cmin", "cmax"] {
+            want = gone ? cell_null() : law_aggregate(upto, [AG_SUM, AG_MIN, AG_MAX][index])
+            // Cumulative extremes of flags count as numbers.
+            if flag && index > 0 && !want.null { want = cell_int(want.b ? 1 : 0) }
+            #assert(law_near(w.cell(row, w.col_index(it)), want))
+        }
+        for ["rsum", "rmean", "rstd", "rmin", "rmax"] {
+            least = index == 4 ? n : need
+            want = valid > 0 && valid >= least ? law_aggregate(window, [AG_SUM, AG_MEAN, AG_STD, AG_MIN, AG_MAX][index]) : cell_null()
+            #assert(law_near(w.cell(row, w.col_index(it)), want))
+        }
+    }
+}
+
+#law("an as-of join takes the nearest row on the side that was asked for")
+frame_asof(ks: _, js: _, i: i64, j: i64) {
+    l = law_frame(ks, law_size(i), 0)
+    r = law_frame(js, law_size(j), 5).rename("id", "rid")
+    on = (i & 1024) == 0 ? "k" : "x"
+    by = (i & 2048) == 0 ? [] : ["s"]
+    sides = ["backward", "forward", "nearest"]
+    side = sides[((i >> 12) & 1023) % 3]
+    limit = [-1.0, 0.0, 1.0][((j >> 10) & 1023) % 3]
+    got = l.join_asof(r, on, by, side, limit)
+    #assert(got.nrows == l.nrows && got.select(l.names).same_as(l))
+    // The rows on one key are taken in the order of the frame: the last for backward, else the first.
+    for row in 0..l.nrows {
+        t = l.cell(row, l.col_index(on))
+        best = -1
+        dist = 0.0
+        for c in 0..r.nrows {
+            u = r.cell(c, r.col_index(on))
+            fits = law_mark(t) == 0 && law_mark(u) == 0
+            for by {
+                p = l.cell(row, l.col_index(it))
+                if p.null || !law_same(p, r.cell(c, r.col_index(it))) { fits = false }
+            }
+            if fits {
+                d = law_num(u) - law_num(t)
+                a = host.sys_abs(d)
+                back = d <= 0.0
+                if (side == "backward" && !back) || (side == "forward" && d < 0.0) || (limit >= 0.0 && a > limit) { continue }
+                closer = best < 0 || a < dist
+                if best >= 0 && a == dist {
+                    was = law_num(r.cell(best, r.col_index(on))) - law_num(t)
+                    closer = side != "forward" && back && was <= 0.0 || side == "nearest" && back && was > 0.0
+                }
+                if closer {
+                    best = c
+                    dist = a
+                }
+            }
+        }
+        c = got.cell(row, got.col_index("rid"))
+        #assert(best < 0 ? c.null : !c.null && c.i == best)
+    }
+}
+
+#law("a time window holds the rows from its start up to its end")
+frame_dynamic(ks: _, i: i64, j: i64) {
+    ts = IntCol.new("t")
+    for ks {
+        if index < 14 {
+            if (it & 7) == 0 { @ts.push_null() } else { @ts.push(((it >> 3) & 63) - 32) }
+        }
+    }
+    n = ts.size()
+    f = Frame.new()
+    @f.add_int(ts)
+    @f.add_int(int_col("g", ts.vals.map(it & 1)))
+    @f.add_int(int_col("id", ts.vals.map(index)))
+    every = (i & 7) + 1
+    period = ((i >> 3) & 15) + 1
+    offset = ((i >> 7) & 31) - 16
+    by = (j & 1) == 0 ? [] : ["g"]
+    got = f.group_by_dynamic_with("t", every, period, offset, by, [agg_rows("n"), agg_sum("t", "sum"), agg_min("id", "lo")])
+    if period == every && offset == 0 { #assert(got.same_as(f.group_by_dynamic("t", every, by, [agg_rows("n"), agg_sum("t", "sum"), agg_min("id", "lo")]))) }
+    row = 0
+    // Groups in the order of their first row; one without rows has no windows.
+    firsts = [-1]
+    if (j & 1) != 0 && n > 0 { firsts = [ts.vals[0] & 1, 1 - (ts.vals[0] & 1)] }
+    for g in firsts {
+        // Every start on the grid that can reach a row.
+        for start in -64..64 {
+            if fr_floor_div(start - offset, every) * every == start - offset {
+                count, sum, lo = 0, 0, n
+                for c in 0..n {
+                    t = ts.vals[c]
+                    if !ts.is_null(c) && (g < 0 || (t & 1) == g) && t >= start && t < start + period {
+                        count += 1
+                        sum += t
+                        if c < lo { lo = c }
+                    }
+                }
+                if count > 0 {
+                    #assert(row < got.nrows && got.get_int("t").vals[row] == start && got.get_int("n").vals[row] == count)
+                    #assert(got.get_int("sum").vals[row] == sum && got.get_int("lo").vals[row] == lo && (g < 0 || got.get_int("g").vals[row] == g))
+                    row += 1
+                }
+            }
+        }
+    }
+    #assert(row == got.nrows)
+}
+
+#law("rows are taken by index, and head, tail and slice are such rows")
+frame_take(ks: _, i: i64, j: i64) {
+    f = law_frame(ks, law_size(i), 0)
+    n = f.nrows
+    a = ((j & 1023) % 17) - 2
+    b = (((j >> 10) & 1023) % 17) - 2
+    want = []
+    for 0..n { if it >= a && it < a + b { want = host.sys_arr_push(want, it) } }
+    #assert(law_ids(fr_slice(f, a, b)) == want && fr_slice(f, a, b).names == f.names)
+    #assert(f.head(b).same_as(fr_slice(f, 0, b)) && f.tail(b).same_as(b > 0 ? fr_slice(f, n > b ? n - b : 0, b) : fr_slice(f, 0, 0)))
+    t = f.take([a, 0, n, a])
+    #assert(t.nrows == 4 && t.kinds == f.kinds)
+    for ci in 0..5 {
+        #assert(t.is_null_at(2, ci) && law_same(t.cell(0, ci), t.cell(3, ci)))
+        #assert(law_same(t.cell(0, ci), a >= 0 && a < n ? f.cell(a, ci) : cell_null()))
+    }
+}
+
+#law("stacked frames follow each other, whatever the order of their columns")
+frame_stack(ks: _, js: _, i: i64, j: i64) {
+    a = law_frame(ks, law_size(i), 0)
+    b = law_frame(js, law_size(j), 3)
+    turned = b.select(["b", "id", "s", "x", "k"])
+    s = a.vstack(turned)
+    #assert(s.kinds == a.kinds && s.names == a.names && s.nrows == a.nrows + b.nrows)
+    #assert(fr_slice(s, 0, a.nrows).same_as(a) && fr_slice(s, a.nrows, b.nrows).same_as(b))
+    #assert(fr_concat([a, turned, b]).same_as(s.vstack(b)) && fr_concat([a]).same_as(a))
+    #assert(a.vstack(b.drop(["k"])).width() == 0 && a.vstack(b.rename("k", "z")).width() == 0)
+    // An int column followed by floats becomes a float column.
+    mixed = a.select(["k"]).vstack(b.select(["x"]).rename("x", "k"))
+    if b.get_float("x").valid() > 0 { #assert(mixed.kinds == [DT_FLOAT]) }
+    for 0..a.nrows { #assert(mixed.is_null_at(it, 0) == a.is_null_at(it, 0) && (mixed.is_null_at(it, 0) || law_num(mixed.cell(it, 0)) == law_num(a.cell(it, 0)))) }
+}
+
+#law("the distinct rows are the first of each kind")
+frame_unique(ks: _, i: i64) {
+    f = law_frame(ks, law_size(i), 0).select(["k", "b"])
+    want = []
+    for row in 0..f.nrows {
+        new = true
+        for 0..row { if law_alike(f, [0, 1], it, row) { new = false } }
+        if new { want = host.sys_arr_push(want, row) }
+    }
+    u = f.unique()
+    #assert(u.same_as(f.take(want)) && u.unique().same_as(u))
+}
+
+#law("columns are chosen, dropped, renamed and replaced by name")
+frame_columns(ks: _, i: i64, j: i64) {
+    f = law_frame(ks, law_size(i), 0)
+    names = ["k", "x", "s", "b", "id"]
+    a = names[(j & 1023) % 5]
+    b = names[((j >> 10) & 1023) % 5]
+    rest = f.exclude([a, "ghost"])
+    #assert(f.drop([a, "ghost"]).names == rest && f.select(rest).same_as(f.drop([a])) && host.sys_arr_len(rest) == 4)
+    #assert(fr_without(f, a).same_as(f.drop([a])) && fr_copy(f).same_as(f) && f.select(["ghost", a]).names == [a])
+    #assert(f.has_col(a) && !f.has_col("ghost") && f.kind_of("ghost") == -1 && f.names[f.col_index(a)] == a)
+    r = f.rename(a, "new")
+    #assert(r.kinds == f.kinds && r.rename("new", a).same_as(f) && !r.has_col(a) && f.rename("ghost", "z").same_as(f))
+    // A getter for another dtype has nothing to give.
+    sizes = [f.get_int(a).size(), f.get_float(a).size(), f.get_bool(a).size(), f.get_str(a).size()]
+    for sizes { #assert(it == (index == f.kind_of(a) ? f.nrows : 0)) }
+    // A name that is taken goes to the renamed column.
+    over = f.rename(a, b)
+    #assert(over.width() == (a == b ? 5 : 4) && over.kind_of(b) == f.kind_of(a))
+    #assert(f.numeric_cols() == ["k", "x", "id"] && f.select_dtype(DT_STR).names == ["s"] && f.dtype_cols(DT_BOOL) == ["b"])
+    // A column of another length is refused, and the frame stays as it is.
+    g = f
+    #assert(@g.add_int(int_col("k", [0; f.nrows + 1])) == -1 && g.same_as(f))
+    #assert(@g.add_int(int_col("k", [7; f.nrows])) == 4 && g.width() == 5 && g.get_int("k").total() == 7 * f.nrows && f.names == names)
+}
+
+#law("frames differ as soon as one cell does")
+frame_same(ks: _, i: i64, j: i64) {
+    f = law_frame(ks, law_size(i) + 1, 0)
+    row = (j & 1023) % f.nrows
+    d = f.get_int("id")
+    d.vals[row] = row + 100
+    g = f
+    @g.add_int(d)
+    #assert(!g.same_as(f) && g.drop(["id"]).same_as(f.drop(["id"])))
+    c = f.get_int("id")
+    c.nulls[row] = 1
+    h = f
+    @h.add_int(c)
+    #assert(!h.same_as(f) && f.same_as(f) && !f.same_as(f.head(f.nrows - 1)) && !f.same_as(f.rename("id", "z")))
+}
+
+#law("a row key tells apart exactly the rows that differ")
+frame_keys(ks: _, i: i64) {
+    f = law_frame(ks, law_size(i), 0)
+    // Texts that run into each other when they are just joined.
+    f = f.concat_str(["s", "k"], ":", "a", true).concat_str(["k", "s"], ";1:", "z", false)
+    cis = [f.col_index("a"), f.col_index("z"), 0]
+    ix = KeyIndex.new()
+    for row in 0..f.nrows {
+        key = fr_row_key(f, cis, row)
+        first = row
+        for 0..row {
+            same = law_alike(f, cis, it, row)
+            #assert((fr_row_key(f, cis, it) == key) == same)
+            if same && it < first { first = it }
+        }
+        known = ix.find(key)
+        id = @ix.find_or_add(key)
+        #assert((known >= 0) == (first < row) && (known < 0 || known == id) && ix.keys[id] == key && ix.find(key) == id)
+        #assert(fr_key_has_null(f, cis, row) == (f.cell(row, cis[1]).null || f.cell(row, 0).null))
+        // The joined texts themselves.
+        c = f.cell(row, cis[1])
+        #assert(c.null == (f.cell(row, 0).null || f.cell(row, 2).null) && (c.null || c.s == "{f.text_at(row, 0)};1:{f.text_at(row, 2)}"))
+    }
+}
+
+#law("text rows come back as the values they spell")
+frame_rows(ks: _, i: i64, j: i64) {
+    f = law_frame(ks, law_size(i), 0).drop(["s"])
+    rows = frame_to_rows(f, true)
+    #assert(host.sys_arr_len(rows) == f.nrows + 1 && rows[0] == f.names)
+    back = frame_from_rows(rows, true)
+    #assert(back.names == f.names && back.nrows == f.nrows)
+    for ci in 0..4 {
+        c = f.col_index(f.names[ci])
+        for 0..f.nrows {
+            x, y = f.cell(it, c), back.cell(it, ci)
+            // The dtype may differ (a float column of whole numbers, a column of nulls), the text not.
+            #assert(rows[it + 1][ci] == x.text() && x.null == y.null && x.text() == y.text())
+        }
+    }
+    // One cell decides the dtype of a column.
+    v = "{j}"
+    cells = [["1", v, "-2"], ["1", ".5", v], ["true", "", "FALSE"], ["1", "true", v], ["99999999999999999999", v, "1"], ["1.2.3", "4", "5"], ["-", "+", "."]]
+    kinds = [DT_INT, DT_FLOAT, DT_BOOL, DT_STR, DT_FLOAT, DT_STR, DT_STR]
+    for cells {
+        t = frame_from_rows([[it[0]], [it[1]], [it[2]], []], false)
+        #assert(t.names == ["c0"] && t.kinds == [kinds[index]] && t.nrows == 4 && t.is_null_at(3, 0))
+    }
+    #assert(frame_from_rows([["1"], [v], ["-2"]], false).get_int("c0").vals == [1, j, -2])
+    dup = frame_from_rows([["a", "a", "", "a"], [v]], true)
+    #assert(dup.names == ["a", "a_2", "c2", "a_3"] && dup.get_int("a").vals == [j] && dup.is_null_at(0, 3))
+}
+
+#law("a printed frame has a line for the header, for each row shown and for the rest")
+frame_text(ks: _, i: i64, j: i64) {
+    f = law_frame(ks, law_size(i), 0)
+    most = (j & 15) - 1
+    shown = most < 0 ? 0 : (most < f.nrows ? most : f.nrows)
+    lines = split(f.to_text(most), "\n")
+    n = host.sys_arr_len(lines)
+    #assert(n == shown + 2 + (f.nrows > shown ? 1 : 0) && lines[n - 1] == "")
+    for row in 0..shown {
+        #assert(char_count(lines[row + 1]) == char_count(lines[0]))
+        for split(lines[row + 1], " | ") { #assert(trim(it) == (f.is_null_at(row, index) ? "null" : f.text_at(row, index))) }
+    }
+    if f.nrows > shown { #assert(lines[n - 2] == "... {f.nrows - shown} more rows") }
+}
+
+#law("floor division leaves a remainder from 0 up to the divisor")
+frame_floor_div(a: i64, b: i64) {
+    ensure b > 0 && b < 4611686018427387904 else { return }
+    q = fr_floor_div(a, b)
+    // Without a product that could overflow: the remainder has the sign of b.
+    left = a % b
+    #assert(q == (left < 0 ? a / b - 1 : a / b) && fr_floor_div(b, b) == 1 && fr_floor_div(0 - b, b) == -1)
+}
+
+#law("a duration is counted in index units, or refused when it does not fit them")
+frame_duration(i: i64, j: i64) {
+    n = (i & 65535) + 1
+    units = ["w", "d", "h", "m", "s"]
+    sizes = [604800, 86400, 3600, 60, 1]
+    k = (j & 1023) % 5
+    #assert(fr_duration("{n}{units[k]}", 1000) == n * sizes[k] * 1000 && fr_duration(" {n}{units[k]} ", 1) == n * sizes[k])
+    #assert(fr_duration("{n}ms", 1000000) == n * 1000 && fr_duration("{n}us", 1000000) == n && fr_duration("{n}ns", 1000000000) == n)
+    #assert(fr_duration("{n}ms", 1) == (n % 1000 == 0 ? n / 1000 : -1) && fr_duration("{n}us", 1000) == (n % 1000 == 0 ? n / 1000 : -1))
+    #assert(fr_duration("{n}", 1) == -1 && fr_duration("-{n}s", 1) == -1 && fr_duration("0s", 1) == -1 && fr_duration("{n}x", 1) == -1)
+    #assert(fr_duration("9{n}000000000000000s", 1000) == -1)
+}

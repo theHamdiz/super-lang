@@ -1,0 +1,101 @@
+//! Laws for `std.sys.ffi`: C strings, pointer arithmetic and the symbol table.
+
+/// `n` bytes that are not 0.
+law_filled(n: i64) : _ => host.sys_arr_new(n & 15, 77)
+
+#law("aligned addresses are multiples, and the nearest ones")
+ffi_align(p: i64, k: i64) {
+    ensure k >= 0 && k < 32 && p < 4611686018427387904 && p > -4611686018427387904 else { return }
+    a = 1 << k
+    up = ffi_ptr_align_up(p, a)
+    down = ffi_ptr_align_down(p, a)
+    #assert((up & (a - 1)) == 0 && (down & (a - 1)) == 0)
+    #assert(up >= p && up - p < a && down <= p && p - down < a)
+    #assert(ffi_ptr_is_aligned(p, a) == (up == down) && ffi_ptr_padding(p, a) == up - p)
+}
+
+#law("any alignment works, not only powers of two")
+ffi_align_any(p: i64, a: i64) {
+    ensure a > 0 && a < 100000 && p < 1000000000000 && p > -1000000000000 else { return }
+    up = ffi_ptr_align_up(p, a)
+    #assert(up % a == 0 && up >= p && up - p < a && ffi_ptr_align_down(up, a) == up && ffi_ptr_is_aligned(up, a))
+    #assert(ffi_ptr_align_up(p, -a) == p && !ffi_ptr_is_aligned(p, -a))
+}
+
+#law("arithmetic on addresses undoes itself")
+ffi_arithmetic(p: i64, q: i64, i: i64) {
+    #assert(ffi_ptr_sub(ffi_ptr_add(p, q), q) == p && ffi_ptr_add(q, ffi_ptr_diff(p, q)) == p)
+    #assert(ffi_ptr_diff(ffi_ptr_elem(p, i, 24), p) == i * 24 && ffi_ptr_field(p, q) == ffi_ptr_add(p, q))
+    #assert(ffi_ptr_is_null(p) == (p == 0))
+}
+
+#law("a range check cannot be fooled by the end of the address space")
+ffi_range(p: i64, n: i64, base: i64, size: i64) {
+    ensure size >= 0 && base >= 0 && base <= 9223372036854775807 - size else { return }
+    inside = n >= 0 && p >= base && p <= base + size && n <= base + size - p
+    #assert(ffi_ptr_in_range(p, n, base, size) == inside)
+    #assert(ffi_ptr_in_range(base, size, base, size) && !ffi_ptr_in_range(base, size + 1, base, size))
+}
+
+#law("a text comes back from where it was written, and nothing else changes")
+ffi_text(s: str, off: i64, size: i64) {
+    ensure host.sys_byte_find(s, host.sys_chr(0), 0) < 0 else { return }
+    at = off & 7
+    buf = law_filled(size)
+    out = ffi_cstr_write(buf, at, s) or []
+    n = host.sys_byte_len(s)
+    #assert(ffi_cstr_to_str(out, at) == s && ffi_cstr_len(out, at) == n && ffi_cstr_terminated(out, at))
+    #assert(ffi_cstr_next(out, at) == at + n + 1)
+    had = host.sys_arr_len(buf)
+    #assert(host.sys_arr_len(out) == if had > at + n + 1 { had } else { at + n + 1 })
+    for buf {
+        if index < at || index > at + n { #assert(out[index] == it) }
+    }
+    v = ffi_cstr_view(out, at)
+    #assert(v.is_empty() == (s == "") && v.at(n) == 0 && v.at(-1) == 0 && (n == 0 || v.at(n - 1) == out[at + n - 1]))
+}
+
+#law("strings packed one after another are counted and found")
+ffi_packed(a: str, b: str, c: str) {
+    ensure host.sys_byte_find(a + b + c, host.sys_chr(0), 0) < 0 else { return }
+    buf = []
+    for [a, b, c] { buf = ffi_cstr_write(buf, host.sys_arr_len(buf), it) or [] }
+    second = ffi_cstr_next(buf, 0)
+    #assert(ffi_cstr_count(buf) == 3 && ffi_cstr_to_str(buf, second) == b && ffi_cstr_to_str(buf, ffi_cstr_next(buf, second)) == c)
+}
+
+#law("a string without its terminator ends with the buffer")
+ffi_unterminated(n: i64, off: i64) {
+    buf = law_filled(n)
+    size = host.sys_arr_len(buf)
+    #assert(!ffi_cstr_terminated(buf, off))
+    want = if off < 0 || off > size { 0 } else { size - off }
+    #assert(ffi_cstr_len(buf, off) == want)
+    #assert(ffi_cstr_write(buf, 0, "a" + host.sys_chr(0)) or [1] == [1])
+}
+
+#law("a symbol is found in its own open library only, at its last address")
+ffi_symbols(x: i64, y: i64, z: i64, name: str) {
+    reg = FfiRegistry.new()
+    @reg.define("a", name, x)
+    @reg.define("b", name, y)
+    @reg.define("b", name + "2", z)
+    a = @reg.open("a") or DynLib.invalid()
+    b = @reg.open("b") or DynLib.invalid()
+    #assert(a.is_valid() && b.is_valid() && a.handle != b.handle && reg.open_count() == 2)
+    #assert((reg.sym(a, name) or x + 1) == x && (reg.sym(b, name) or y + 1) == y && (reg.sym(b, name + "2") or z + 1) == z)
+    #assert((reg.sym(a, name + "2") or z + 1) == z + 1)
+    @reg.define("a", name, z)
+    #assert((reg.sym(a, name) or z + 1) == z && (reg.sym(b, name) or y + 1) == y)
+    #assert(@reg.close(a) && !@reg.close(a) && (reg.sym(a, name) or z + 1) == z + 1 && (reg.sym(b, name) or y + 1) == y)
+    #assert((@reg.open("a") or DynLib.invalid()).handle == a.handle && (@reg.open("c") or DynLib.invalid()).handle == 0)
+}
+
+#law("a handle the registry did not give opens nothing")
+ffi_handles(h: i64) {
+    reg = FfiRegistry.new()
+    @reg.define("a", "f", 1)
+    @reg.open("a") or DynLib.invalid()
+    lib = DynLib.{handle: h}
+    #assert(reg.is_open(lib) == (h == 1) && (reg.sym(lib, "f") or 0) == if h == 1 { 1 } else { 0 })
+}

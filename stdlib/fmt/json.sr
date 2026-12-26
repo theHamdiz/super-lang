@@ -1,0 +1,1842 @@
+//! std.fmt.json — JSON encoding and zero-tree decoding
+//!
+//! Import with:
+//!   use std.fmt.json
+//!
+//! Encode a Super value directly:
+//!
+//!   json_encode(.{id: 7, name: "Amina"})   // {"id":7,"name":"Amina"}
+//!   json_encode([1, 2, 3])                 // [1,2,3]
+//!
+//! Or compose already-encoded fragments (no allocation beyond the output string):
+//!
+//!   o = JsonObj.new()
+//!   @o.str("name", "Amina")
+//!   @o.int("id", 7)
+//!   @o.raw("tags", json_array([json_quote("a"), json_quote("b")]))
+//!   body = o.end()             // {"name":"Amina","id":7,"tags":["a","b"]}
+//!
+//! Decode by *path extraction* — the scanner never builds a tree:
+//!
+//!   name = json_get_str(body, "name") or "guest"
+//!   id = json_get_int(body, "id") or 0
+//!   first = json_array_at(json_get_raw(body, "tags") or "[]", 0) or none
+//!
+//! `json_valid` is a full RFC 8259 structural validator (strings, numbers,
+//! literals, nesting).
+//!
+//! A document that is read, changed and written again keeps the order of its keys, and the
+//! difference between `1` and `1.0`, as a `Json` tree:
+//!
+//!   doc = json_tree(text) or err { return }
+//!   n = doc.get("runs").int_or(0)
+//!   @doc.set("runs", Json.Int(n + 1))
+//!   text = doc.pretty(2)
+
+use std.core.str
+use std.core.collections
+
+/// `JSON_LB` is `"{"`.
++JSON_LB = "{"
+/// `JSON_RB` is `"}"`.
++JSON_RB = "}"
+/// `JSON_NULL` is `"null"`.
++JSON_NULL = "null"
+
+/// Encode any Super value as RFC JSON text (records, maps, arrays, scalars, `none` → `null`).
++json_encode(value) : str => host.sys_json_encode(value)
+
+/// HTTP dual-mode body: a `str` is returned as-is; anything else is `json_encode`d.
++json_body(value) : str => host.sys_json_body(value)
+
+/// `JsonObj` builds a JSON object by appending already-encoded fields, then wrapping them in braces.
++JsonObj = {
+    /// Encoded object fields so far, without the surrounding braces. Defaults to `""`.
+    body: str = ""
+    /// How many fields have been appended. Used to insert commas. Defaults to `0`.
+    count: i64 = 0
+
+    /// Empty `JsonObj` with no fields.
+    new() : JsonObj => JsonObj.{body: "", count: 0}
+
+    /// Append an already-encoded JSON value `encoded` under the key `key`. Returns the new field count.
+    raw(@self, key: str, encoded: str) : i64 {
+        if self.count > 0 { self.body += "," }
+        self.body += "{json_quote(key)}:{encoded}"
+        self.count += 1
+        self.count
+    }
+
+    /// Append `key` as a JSON string whose value is `v`. Returns the new field count.
+    str(@self, key: str, v: str) : i64 => @self.raw(key, json_quote(v))
+    /// Append `key` as a JSON integer `v`. Returns the new field count.
+    int(@self, key: str, v: i64) : i64 => @self.raw(key, json_int(v))
+    /// Append `key` as a JSON number `v`. Returns the new field count.
+    float(@self, key: str, v: f64) : i64 => @self.raw(key, json_float(v))
+    /// Append `key` as a JSON boolean `v`. Returns the new field count.
+    bool(@self, key: str, v: bool) : i64 => @self.raw(key, json_bool(v))
+    /// Append `key` as JSON `null`. Returns the new field count.
+    null(@self, key: str) : i64 => @self.raw(key, JSON_NULL)
+
+    /// Finish the object: `{` + the fields + `}`.
+    end(self) : str => "{JSON_LB}{self.body}{JSON_RB}"
+}
+
+/// Byte length of the JSON text `s` (structural scan is code-unit / `byte_at` based).
++json_len(s: str) : i64 => host.sys_byte_len(s)
+
+// --- encoding ------------------------------------------------------------------
+
+/// Control characters below U+0020 have no literal form in a JSON string.
++json_ctl(code: i64) : str {
+    if code == 8 { return "\\b" }
+    if code == 9 { return "\\t" }
+    if code == 10 { return "\\n" }
+    if code == 12 { return "\\f" }
+    if code == 13 { return "\\r" }
+    hex = "0123456789abcdef"
+    hi = code / 16
+    lo = code % 16
+    "\\u00{hex[hi]}{hex[lo]}"
+}
+
+/// `s` with JSON string escapes applied, without surrounding quotes.
++json_escape(s: str) : str {
+    // Offsets count bytes; what is escaped is one byte long, so text is cut between characters.
+    out = ""
+    start = 0
+    for 0..json_len(s) {
+        code = byte_at(s, it)
+        if code < 32 || code == 34 || code == 92 {
+            if it > start { out += byte_slice(s, start, it) }
+            out += code == 34 ? "\\\"" : code == 92 ? "\\\\" : json_ctl(code)
+            start = it + 1
+        }
+    }
+    if start == 0 { return s }
+    out + byte_slice(s, start, json_len(s))
+}
+
+/// JSON string literal for `s`, including quotes.
++json_quote(s: str) : str => "\"{json_escape(s)}\""
+/// Decimal JSON text for the integer `n`.
++json_int(n: i64) : str => "{n}"
+/// NaN and the infinities have no JSON form; they encode as `null` (JSON has no NaN/infinity literals).
++json_float(x: f64) : str {
+    if x != x { return "null" }
+    if x > 1.7976931348623157e308 || x < -1.7976931348623157e308 { return "null" }
+    "{x}"
+}
+
+/// `true` or `false` for `b`.
++json_bool(b: bool) : str {
+    if b { return "true" }
+    "false"
+}
+
+/// `items` are already-encoded JSON fragments.
++json_array(items: _) : str {
+    out = ""
+    for items {
+        if index > 0 { out += "," }
+        out += "{it}"
+    }
+    "[{out}]"
+}
+
+/// Parallel arrays of keys (plain strings) and already-encoded values.
++json_object(keys: _, vals: _) : str {
+    out = ""
+    for keys {
+        if index > 0 { out += "," }
+        v = vals[index]
+        out += "{json_quote(it)}:{v}"
+    }
+    "{JSON_LB}{out}{JSON_RB}"
+}
+
+// --- scanning --------------------------------------------------------------------
+
+/// True when `c` is JSON whitespace.
++json_is_ws(c: str) : bool => c == " " || c == "\n" || c == "\t" || c == "\r"
+
+/// True when byte `b` is JSON whitespace (space / LF / tab / CR).
++json_is_ws_b(b: i64) : bool => b == 32 || b == 10 || b == 9 || b == 13
+
+/// Index of the first non-whitespace character in `s` at or after `i`.
+/// Uses `byte_at` (O(1) code units) — JSON text is ASCII in the structural alphabet.
++json_skip_ws(s: str, i: i64, n: i64) : i64 {
+    pos = i
+    for i..n {
+        if !json_is_ws_b(byte_at(s, it)) { break }
+        pos = it + 1
+    }
+    pos
+}
+
+/// Index just past the string literal starting at `i` (s[i] == '"'), or -1.
++json_is_digit(c: str) : bool {
+    code = ord(c)
+    code >= 48 && code <= 57
+}
+
+/// True when byte `b` is an ASCII digit.
++json_is_digit_b(b: i64) : bool => b >= 48 && b <= 57
+
+/// Index just past the digit run starting at `i` (== i when there is none).
++json_digits_end(s: str, i: i64, n: i64) : i64 {
+    pos = i
+    for i..n {
+        if !json_is_digit_b(byte_at(s, it)) { break }
+        pos = it + 1
+    }
+    pos
+}
+
+/// Index just past the string literal starting at `i` (s[i] == '"'), or -1. Raw control
+/// characters, unknown escapes and malformed `\uXXXX` escapes are rejected (RFC 8259).
++json_string_end(s: str, i: i64, n: i64) : i64 {
+    p = i + 1
+    while p < n {
+        b = byte_at(s, p)
+        if b == 34 { return p + 1 }
+        if b < 32 { return -1 }
+        if b != 92 {
+            p += 1
+        } else {
+            if p + 1 >= n { return -1 }
+            e = byte_at(s, p + 1)
+            if e == 117 {
+                if p + 5 >= n { return -1 }
+                for 2..6 {
+                    if json_hex_val_b(byte_at(s, p + it)) < 0 { return -1 }
+                }
+                p += 6
+            } else {
+                // " \ / b f n r t
+                if e != 34 && e != 92 && e != 47 && e != 98 && e != 102 && e != 110 && e != 114 && e != 116 { return -1 }
+                p += 2
+            }
+        }
+    }
+    -1
+}
+
+/// RFC 8259 number: -?(0|[1-9][0-9]*)(.[0-9]+)?([eE][+-]?[0-9]+)?  Returns the index past it, or -1.
++json_number_end(s: str, i: i64, n: i64) : i64 {
+    p = i
+    if p < n && byte_at(s, p) == 45 { p += 1 }
+    ensure p < n && json_is_digit_b(byte_at(s, p)) else { return -1 }
+    if byte_at(s, p) == 48 {
+        p += 1
+    } else {
+        p = json_digits_end(s, p, n)
+    }
+    if p < n && byte_at(s, p) == 46 {
+        q = json_digits_end(s, p + 1, n)
+        ensure q > p + 1 else { return -1 }
+        p = q
+    }
+    b = if p < n { byte_at(s, p) } else { -1 }
+    if b == 101 || b == 69 {
+        p += 1
+        b2 = if p < n { byte_at(s, p) } else { -1 }
+        if b2 == 43 || b2 == 45 { p += 1 }
+        q = json_digits_end(s, p, n)
+        ensure q > p else { return -1 }
+        p = q
+    }
+    p
+}
+
+/// Index just past the JSON literal that starts at `i` in `s`.
++json_literal_end(s: str, i: i64, n: i64, word: str) : i64 {
+    w = json_len(word)
+    ensure i + w <= n else { return -1 }
+    for 0..w {
+        if byte_at(s, i + it) != byte_at(word, it) { return -1 }
+    }
+    i + w
+}
+
+/// Documents nested deeper than this are refused so hostile input cannot exhaust the stack.
++JSON_MAX_DEPTH = 256
+
+/// Index just past the JSON value starting at or after `i`, or -1 if malformed.
+/// Nesting depth is capped at `JSON_MAX_DEPTH` (checked on each `[` / `{`).
++json_value_end(s: str, i: i64, n: i64) : i64 => json_value_end_at(s, i, n, 0)
+
+json_value_end_at(s: str, i: i64, n: i64, depth: i64) : i64 {
+    j = json_skip_ws(s, i, n)
+    ensure j < n else { return -1 }
+    b = byte_at(s, j)
+    if b == 34 { return json_string_end(s, j, n) }
+    if b == 116 { return json_literal_end(s, j, n, "true") }
+    if b == 102 { return json_literal_end(s, j, n, "false") }
+    if b == 110 { return json_literal_end(s, j, n, "null") }
+    if b == 91 { return json_array_end_at(s, j, n, depth) }
+    if b == 123 { return json_object_end_at(s, j, n, depth) }
+    json_number_end(s, j, n)
+}
+
+/// Index just past the JSON array that starts at `i` in `s`.
++json_array_end(s: str, i: i64, n: i64) : i64 => json_array_end_at(s, i, n, 0)
+
+json_array_end_at(s: str, i: i64, n: i64, depth: i64) : i64 {
+    ensure depth < JSON_MAX_DEPTH else { return -1 }
+    k = json_skip_ws(s, i + 1, n)
+    if k < n && byte_at(s, k) == 93 { return k + 1 }
+    pos = k
+    for 0..n {
+        e = json_value_end_at(s, pos, n, depth + 1)
+        if e < 0 { return -1 }
+        m = json_skip_ws(s, e, n)
+        if m >= n { return -1 }
+        mb = byte_at(s, m)
+        if mb == 93 { return m + 1 }
+        if mb != 44 { return -1 }
+        pos = m + 1
+    }
+    -1
+}
+
+/// Index just past the JSON object that starts at `i` in `s`.
++json_object_end(s: str, i: i64, n: i64) : i64 => json_object_end_at(s, i, n, 0)
+
+json_object_end_at(s: str, i: i64, n: i64, depth: i64) : i64 {
+    ensure depth < JSON_MAX_DEPTH else { return -1 }
+    k = json_skip_ws(s, i + 1, n)
+    if k < n && byte_at(s, k) == 125 { return k + 1 }
+    pos = k
+    for 0..n {
+        ks = json_skip_ws(s, pos, n)
+        if ks >= n || byte_at(s, ks) != 34 { return -1 }
+        ke = json_string_end(s, ks, n)
+        if ke < 0 { return -1 }
+        colon = json_skip_ws(s, ke, n)
+        if colon >= n || byte_at(s, colon) != 58 { return -1 }
+        e = json_value_end_at(s, colon + 1, n, depth + 1)
+        if e < 0 { return -1 }
+        m = json_skip_ws(s, e, n)
+        if m >= n { return -1 }
+        mb = byte_at(s, m)
+        if mb == 125 { return m + 1 }
+        if mb != 44 { return -1 }
+        pos = m + 1
+    }
+    -1
+}
+
+/// Deepest `[` / `{` nesting of `text`, or -1 when a string literal is malformed.
++json_depth(text: str) : i64 {
+    n = json_len(text)
+    depth = 0
+    deepest = 0
+    p = 0
+    while p < n {
+        b = byte_at(text, p)
+        if b == 34 {
+            e = json_string_end(text, p, n)
+            if e < 0 { return -1 }
+            p = e
+        } else {
+            if b == 91 || b == 123 {
+                depth += 1
+                if depth > deepest { deepest = depth }
+            }
+            if b == 93 || b == 125 { depth -= 1 }
+            p += 1
+        }
+    }
+    deepest
+}
+
+/// True when `text` is structurally valid JSON (single pass; depth capped in `json_value_end`).
++json_valid(text: str) : bool {
+    n = json_len(text)
+    e = json_value_end(text, 0, n)
+    ensure e >= 0 else { return false }
+    json_skip_ws(text, e, n) == n
+}
+
+// --- decoding ---------------------------------------------------------------------
+
+/// Value of the hex digit `c`, or -1 when it is not hex.
++json_hex_val(c: str) : i64 {
+    digits = "0123456789abcdef"
+    pos = -1
+    for 0..16 {
+        if digits[it] == c { pos = it }
+    }
+    if pos >= 0 { return pos }
+    upper = "ABCDEF"
+    for 0..6 {
+        if upper[it] == c { pos = 10 + it }
+    }
+    pos
+}
+
+/// Hex digit value of ASCII byte `b`, or -1 (byte-span scanners).
++json_hex_val_b(b: i64) : i64 {
+    if b >= 48 && b <= 57 { return b - 48 }
+    if b >= 97 && b <= 102 { return b - 87 }
+    if b >= 65 && b <= 70 { return b - 55 }
+    -1
+}
+
+/// Decode the contents of a JSON string literal (without the quotes): all RFC 8259 escapes,
+/// including `\uXXXX` surrogate pairs. A lone surrogate becomes U+FFFD; an unknown escape keeps
+/// the escaped character.
++json_unescape(s: str) : str {
+    // Offsets count bytes. An unknown escape leaves its character to the next piece of text.
+    n = json_len(s)
+    out = ""
+    run = 0
+    p = byte_find(s, "\\")
+    while p >= 0 && p + 1 < n {
+        out += byte_slice(s, run, p)
+        run = p + 2
+        e = byte_at(s, p + 1)
+        code = -1
+        if e == 117 { code = json_hex4(s, p + 2) }
+        if e == 110 {
+            out += "\n"
+        } else if e == 116 {
+            out += "\t"
+        } else if e == 114 {
+            out += "\r"
+        } else if e == 98 {
+            out += chr(8)
+        } else if e == 102 {
+            out += chr(12)
+        } else if code >= 0 {
+            run = p + 6
+            if code >= 55296 && code <= 57343 {
+                low = code < 56320 && byte_match_at(s, "\\u", run) ? json_hex4(s, run + 2) : -1
+                if low >= 56320 && low <= 57343 {
+                    code = 65536 + (code - 55296) * 1024 + (low - 56320)
+                    run = p + 12
+                } else {
+                    code = 65533
+                }
+            }
+            out += chr(code)
+        } else {
+            run = p + 1
+        }
+        p = byte_find_from(s, "\\", run > p + 2 ? run : p + 2)
+    }
+    if run == 0 { return s }
+    out + byte_slice(s, run, n)
+}
+
+/// Value of the four hex digits at the byte offset `at` of `s`, or -1.
++json_hex4(s: str, at: i64) : i64 {
+    ensure at + 4 <= json_len(s) else { return -1 }
+    code = 0
+    for 0..4 {
+        d = json_hex_val_b(byte_at(s, at + it))
+        if d < 0 { return -1 }
+        code = code * 16 + d
+    }
+    code
+}
+
+/// Byte span `lo..hi` of a value inside a JSON text; `lo < 0` when absent.
+JsonSpan = {
+    lo: i64 = -1
+    hi: i64 = -1
+}
+
+/// Raw JSON text of `key` in the top-level object of `text`, or none.
++json_get_raw(text: str, key: str) : str? {
+    sp = json_key_span(text, key)
+    ensure sp.lo >= 0 else { return none }
+    byte_slice(text, sp.lo, sp.hi)
+}
+
+/// Raw JSON text of `key` in the top-level object of `text`, or `fallback` when absent.
+/// Non-optional twin of `json_get_raw` for hot paths.
++json_get_raw_or(text: str, key: str, fallback: str) : str {
+    sp = json_key_span(text, key)
+    if sp.lo < 0 { fallback } else { byte_slice(text, sp.lo, sp.hi) }
+}
+
+/// One-pass extract of several top-level keys: returns an array of raw value texts parallel to
+/// `names` (empty string when a key is absent). Prefer this over N× `json_get_raw` on hot paths.
++json_fields(text: str, names) {
+    nnames = names.len
+    out = [""; nnames]
+    hit = [0; nnames]
+    left = nnames
+    n = json_len(text)
+    k = json_skip_ws(text, 0, n)
+    ensure k < n && byte_at(text, k) == 123 else { return out }
+    pos = json_skip_ws(text, k + 1, n)
+    done = false
+    for 0..n {
+        if !done && left > 0 {
+            ks = json_skip_ws(text, pos, n)
+            ke = -1
+            if ks < n && byte_at(text, ks) == 34 { ke = json_string_end(text, ks, n) }
+            if ke < 0 {
+                done = true
+            } else {
+                name = json_unescape(byte_slice(text, ks + 1, ke - 1))
+                colon = json_skip_ws(text, ke, n)
+                vs = json_skip_ws(text, colon + 1, n)
+                ve = json_value_end(text, vs, n)
+                if ve < 0 {
+                    done = true
+                } else {
+                    for i in 0..nnames {
+                        if hit[i] == 0 && names[i] == name {
+                            out[i] = byte_slice(text, vs, ve)
+                            hit[i] = 1
+                            left -= 1
+                        }
+                    }
+                    if left == 0 {
+                        done = true
+                    } else {
+                        m = json_skip_ws(text, ve, n)
+                        if m < n && byte_at(text, m) == 44 { pos = m + 1 } else { done = true }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Span of the first `key` member's value in the top-level object of `text`.
+json_key_span(text: str, key: str) : JsonSpan {
+    n = json_len(text)
+    k = json_skip_ws(text, 0, n)
+    ensure k < n && byte_at(text, k) == 123 else { return JsonSpan.{} }
+    pos = json_skip_ws(text, k + 1, n)
+    found = JsonSpan.{}
+    done = false
+    for 0..n {
+        if !done {
+            ks = json_skip_ws(text, pos, n)
+            ke = -1
+            if ks < n && byte_at(text, ks) == 34 { ke = json_string_end(text, ks, n) }
+            if ke < 0 {
+                done = true
+            } else {
+                name = json_unescape(byte_slice(text, ks + 1, ke - 1))
+                colon = json_skip_ws(text, ke, n)
+                vs = json_skip_ws(text, colon + 1, n)
+                ve = json_value_end(text, vs, n)
+                if ve < 0 {
+                    done = true
+                } else {
+                    // First match wins — stop walking the rest of the object.
+                    if name == key && found.lo < 0 {
+                        found = JsonSpan.{lo: vs, hi: ve}
+                        done = true
+                    } else {
+                        m = json_skip_ws(text, ve, n)
+                        if m < n && byte_at(text, m) == 44 { pos = m + 1 } else { done = true }
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+/// A position in a JSON text that is already known to be valid.
+JsonReader = {
+    text: str
+    n: i64
+    at: i64 = 0
+
+    skip(@self) : i64 {
+        self.at = json_skip_ws(self.text, self.at, self.n)
+        self.at
+    }
+
+    string(@self) : str {
+        from = self.at + 1
+        self.at = json_string_end(self.text, self.at, self.n)
+        json_unescape(byte_slice(self.text, from, self.at - 1))
+    }
+
+    value(@self) : _ {
+        b = byte_at(self.text, @self.skip())
+        if b == 34 { return @self.string() }
+        if b == 91 { return @self.array() }
+        if b == 123 { return @self.object() }
+        from = self.at
+        self.at = json_value_end(self.text, from, self.n)
+        if b == 116 { return true }
+        if b == 102 { return false }
+        if b == 110 { return none }
+        raw = byte_slice(self.text, from, self.at)
+        whole = json_parse_int(raw)
+        if whole != none { return whole }
+        host.sys_parse_float(raw)
+    }
+
+    array(@self) : _ {
+        items = []
+        self.at += 1
+        while byte_at(self.text, @self.skip()) != 93 {
+            if byte_at(self.text, self.at) == 44 { self.at += 1 }
+            items = host.sys_arr_push(items, @self.value())
+        }
+        self.at += 1
+        items
+    }
+
+    object(@self) : _ {
+        fields = {}
+        self.at += 1
+        while byte_at(self.text, @self.skip()) != 125 {
+            if byte_at(self.text, self.at) == 44 {
+                self.at += 1
+                @self.skip()
+            }
+            key = @self.string()
+            @self.skip()
+            self.at += 1
+            fields[key] = @self.value()
+        }
+        self.at += 1
+        fields
+    }
+
+    tree(@self) : Json {
+        b = byte_at(self.text, @self.skip())
+        if b == 34 { return Json.Str(@self.string()) }
+        if b == 91 { return @self.tree_list() }
+        if b == 123 { return @self.tree_object() }
+        from = self.at
+        self.at = json_value_end(self.text, from, self.n)
+        if b == 116 { return Json.Bool(true) }
+        if b == 102 { return Json.Bool(false) }
+        if b == 110 { return Json.Null }
+        raw = byte_slice(self.text, from, self.at)
+        whole = json_parse_int(raw)
+        if whole != none { return Json.Int(whole) }
+        Json.Float(host.sys_parse_float(raw))
+    }
+
+    tree_list(@self) : Json {
+        items: [Json] = []
+        self.at += 1
+        while byte_at(self.text, @self.skip()) != 93 {
+            if byte_at(self.text, self.at) == 44 { self.at += 1 }
+            @items.push(@self.tree())
+        }
+        self.at += 1
+        Json.List(items)
+    }
+
+    tree_object(@self) : Json {
+        keys: [str] = []
+        values: [Json] = []
+        places: {str: i64} = {}
+        self.at += 1
+        while byte_at(self.text, @self.skip()) != 125 {
+            if byte_at(self.text, self.at) == 44 {
+                self.at += 1
+                @self.skip()
+            }
+            key = @self.string()
+            @self.skip()
+            self.at += 1
+            value = @self.tree()
+            known = places[key] or -1
+            if known >= 0 {
+                values[known] = value
+            } else {
+                places[key] = len(keys)
+                @keys.push(key)
+                @values.push(value)
+            }
+        }
+        self.at += 1
+        Json.Object(keys, values)
+    }
+}
+
+/// Parse a whole JSON document: objects become maps (the last of repeated keys wins), arrays
+/// become arrays, `null` becomes `none`. A number is an `i64` when it is written without a
+/// fraction or exponent and fits, else an `f64`. Fails on anything that is not valid JSON.
++json_parse(text: str) : _! {
+    ensure json_valid(text) else { fail "invalid JSON" }
+    r = JsonReader.{text, n: json_len(text)}
+    @r.value()
+}
+
+/// Parse `text` and check it against the struct or enum type `t`:
+/// `user = json_decode(User, text) or err { … }`.
+///
+/// Missing fields take their default, `T?` fields become `none`, unknown keys are ignored and
+/// file-private fields always keep their default. Anything else that does not match fails with
+/// its path, like `address.city: expected str, found i64`. Enums are written as by
+/// `json_encode`: `"Pending"` or `{"Paid": {"amount": 2.5}}`.
++json_decode(t: type, text: str) : t! {
+    value = json_parse(text) or err { fail "{err}" }
+    t(value, "")
+}
+
+/// JSON string at key `key` inside `text`, or `none` when absent.
++json_get_str(text: str, key: str) : str? {
+    raw = json_get_raw(text, key) or none
+    ensure raw != none else { return none }
+    n = json_len(raw)
+    ensure n >= 2 && byte_at(raw, 0) == 34 else { return none }
+    json_unescape(byte_slice(raw, 1, n - 1))
+}
+
+/// Whole number of up to 19 digits that fits in an i64 (no fraction or exponent), or none.
++json_parse_int(raw: str) : i64? {
+    n = json_len(raw)
+    ensure n > 0 else { return none }
+    from = 0
+    neg = false
+    if raw[0] == "-" {
+        neg = true
+        from = 1
+    }
+    ensure from < n else { return none }
+    // Accumulate negatively so i64::MIN is representable; refuse anything that would overflow.
+    limit = 9223372036854775807
+    acc = 0
+    for from..n {
+        c = raw[it]
+        ensure json_is_digit(c) else { return none }
+        d = ord(c) - 48
+        ensure acc >= (-limit - 1 + d) / 10 else { return none }
+        acc = acc * 10 - d
+    }
+    if neg { return acc }
+    ensure acc != -limit - 1 else { return none }
+    0 - acc
+}
+
+/// JSON integer at key `key` inside `text`, or `none` when absent.
++json_get_int(text: str, key: str) : i64? {
+    raw = json_get_raw(text, key) or none
+    ensure raw != none else { return none }
+    json_parse_int(raw)
+}
+
+/// JSON boolean at key `key` inside `text`, or `none` when absent.
++json_get_bool(text: str, key: str) : bool? {
+    raw = json_get_raw(text, key) or none
+    ensure raw != none else { return none }
+    if raw == "true" { return true }
+    if raw == "false" { return false }
+    none
+}
+
+/// Decimal number with optional fraction and exponent (`-1.5e3`) as the nearest double, or none.
++json_parse_float(raw: str) : f64? {
+    n = json_len(raw)
+    ensure n > 0 && json_number_end(raw, 0, n) == n else { return none }
+    host.sys_parse_float(raw)
+}
+
+/// JSON number at key `key` inside `text`, as `f64`, or `none` when absent.
++json_get_float(text: str, key: str) : f64? {
+    raw = json_get_raw(text, key) or none
+    ensure raw != none else { return none }
+    json_parse_float(raw)
+}
+
+/// Number of elements of a raw JSON array, or -1 when `raw` is not an array.
++json_array_len(raw: str) : i64 {
+    n = json_len(raw)
+    k = json_skip_ws(raw, 0, n)
+    ensure k < n && byte_at(raw, k) == 91 else { return -1 }
+    ensure json_array_end(raw, k, n) >= 0 else { return -1 }
+    p = json_skip_ws(raw, k + 1, n)
+    ensure byte_at(raw, p) != 93 else { return 0 }
+    n_elems = 0
+    pos = p
+    done = false
+    for 0..n {
+        if !done {
+            e = json_value_end(raw, pos, n)
+            n_elems += 1
+            m = json_skip_ws(raw, e, n)
+            if byte_at(raw, m) == 44 { pos = m + 1 } else { done = true }
+        }
+    }
+    n_elems
+}
+
+/// Raw JSON text of the i-th element, or none.
++json_array_at(raw: str, i: i64) : str? {
+    n = json_len(raw)
+    k = json_skip_ws(raw, 0, n)
+    ensure k < n && byte_at(raw, k) == 91 else { return none }
+    ensure i >= 0 && i < json_array_len(raw) else { return none }
+    pos = json_skip_ws(raw, k + 1, n)
+    found = none
+    for 0..(i + 1) {
+        vs = json_skip_ws(raw, pos, n)
+        ve = json_value_end(raw, vs, n)
+        if it == i { found = byte_slice(raw, vs, ve) }
+        m = json_skip_ws(raw, ve, n)
+        pos = m + 1
+    }
+    found
+}
+
+// --- structure helpers -----------------------------------------------------------
+
+/// Kind of a raw JSON value: "object", "array", "string", "number", "bool", "null" or "invalid".
++json_type(raw: str) : str {
+    n = json_len(raw)
+    k = json_skip_ws(raw, 0, n)
+    ensure k < n else { return "invalid" }
+    ensure json_value_end(raw, k, n) >= 0 else { return "invalid" }
+    b = byte_at(raw, k)
+    if b == 123 { return "object" }
+    if b == 91 { return "array" }
+    if b == 34 { return "string" }
+    if b == 116 || b == 102 { return "bool" }
+    if b == 110 { return "null" }
+    "number"
+}
+
+/// Raw text of every element of a JSON array in one pass (O(n); `json_array_at` in a loop is
+/// O(n^2)). Empty when `raw` is not a well-formed array.
++json_array_items(raw: str) {
+    items = []
+    n = json_len(raw)
+    k = json_skip_ws(raw, 0, n)
+    ensure k < n && byte_at(raw, k) == 91 else { return items }
+    ensure json_array_end(raw, k, n) >= 0 else { return items }
+    pos = json_skip_ws(raw, k + 1, n)
+    if pos < n && byte_at(raw, pos) == 93 { return items }
+    while pos < n {
+        vs = json_skip_ws(raw, pos, n)
+        ve = json_value_end(raw, vs, n)
+        items = arr_push(items, byte_slice(raw, vs, ve))
+        m = json_skip_ws(raw, ve, n)
+        if byte_at(raw, m) != 44 { break }
+        pos = m + 1
+    }
+    items
+}
+
+/// Decoded top-level keys of a JSON object in document order (duplicates included).
++json_object_keys(text: str) {
+    keys = []
+    n = json_len(text)
+    k = json_skip_ws(text, 0, n)
+    ensure k < n && byte_at(text, k) == 123 else { return keys }
+    ensure json_object_end(text, k, n) >= 0 else { return keys }
+    pos = json_skip_ws(text, k + 1, n)
+    if pos < n && byte_at(text, pos) == 125 { return keys }
+    while pos < n {
+        ks = json_skip_ws(text, pos, n)
+        ke = json_string_end(text, ks, n)
+        keys = arr_push(keys, json_unescape(byte_slice(text, ks + 1, ke - 1)))
+        colon = json_skip_ws(text, ke, n)
+        ve = json_value_end(text, colon + 1, n)
+        m = json_skip_ws(text, ve, n)
+        if byte_at(text, m) != 44 { break }
+        pos = m + 1
+    }
+    keys
+}
+
+/// Follow a dotted path through objects and arrays: `json_get_path(doc, "a.items.0.name")`. A
+/// numeric segment indexes an array; any other segment is an object key (keys that contain a
+/// dot need `json_get_raw` one level at a time). Returns the raw value text, or none.
++json_get_path(text: str, path: str) : str? {
+    ensure path != "" else { return text }
+    cur = text
+    for split(path, ".") {
+        seg = it
+        kind = json_type(cur)
+        if kind == "object" {
+            nxt = json_get_raw(cur, seg) or none
+            ensure nxt != none else { return none }
+            cur = nxt
+        } else {
+            ensure kind == "array" else { return none }
+            idx = json_parse_int(seg) or -1
+            nxt = json_array_at(cur, idx) or none
+            ensure nxt != none else { return none }
+            cur = nxt
+        }
+    }
+    cur
+}
+
+/// `text` without insignificant whitespace, or none when it is not valid JSON.
++json_compact(text: str) : str? {
+    ensure json_valid(text) else { return none }
+    n = json_len(text)
+    out = ""
+    p = 0
+    run = 0
+    while p < n {
+        b = byte_at(text, p)
+        if b == 34 {
+            p = json_string_end(text, p, n)
+        } else {
+            if json_is_ws_b(b) {
+                if p > run { out += byte_slice(text, run, p) }
+                p += 1
+                run = p
+            } else {
+                p += 1
+            }
+        }
+    }
+    if run < n { out += byte_slice(text, run, n) }
+    out
+}
+
+/// Re-indent valid JSON with `indent` spaces per level (`{"a":[1,2]}` becomes a block with one
+/// member per line). Empty arrays and objects stay `[]` / `{}`. none when `text` is not valid.
++json_pretty(text: str, indent: i64) : str? {
+    packed = json_compact(text) or none
+    ensure packed != none else { return none }
+    n = json_len(packed)
+    out = ""
+    depth = 0
+    p = 0
+    run = 0
+    while p < n {
+        b = byte_at(packed, p)
+        if b == 34 {
+            p = json_string_end(packed, p, n)
+        } else {
+            if b == 123 || b == 91 || b == 125 || b == 93 || b == 44 || b == 58 {
+                if p > run { out += byte_slice(packed, run, p) }
+                ch = byte_slice(packed, p, p + 1)
+                close_b = 93
+                if b == 123 { close_b = 125 }
+                if (b == 123 || b == 91) && p + 1 < n && byte_at(packed, p + 1) == close_b {
+                    out += byte_slice(packed, p, p + 2)
+                    p += 2
+                } else {
+                    if b == 123 || b == 91 {
+                        depth += 1
+                        pad = repeat(" ", depth * indent)
+                        out += "{ch}\n{pad}"
+                    }
+                    if b == 125 || b == 93 {
+                        depth -= 1
+                        pad = repeat(" ", depth * indent)
+                        out += "\n{pad}{ch}"
+                    }
+                    if b == 44 {
+                        pad = repeat(" ", depth * indent)
+                        out += ",\n{pad}"
+                    }
+                    if b == 58 { out += ": " }
+                    p += 1
+                }
+                run = p
+            } else {
+                p += 1
+            }
+        }
+    }
+    if run < n { out += byte_slice(packed, run, n) }
+    out
+}
+
+// --- trees --------------------------------------------------------------------------
+
+/// A JSON value that can be changed and written again: objects keep the order of their keys, and a
+/// number knows whether it was written as a whole number.
++Json = {
+    Null
+    Bool(on: bool)
+    Int(n: i64)
+    Float(x: f64)
+    Str(text: str)
+    List(items: [Json])
+    Object(keys: [str], values: [Json])
+
+    /// An object without members.
+    object() : Json => Json.Object([], [])
+
+    /// An object with the members that the pairs in `pairs` name: `Json.of([["a", Json.Int(1)]])`.
+    of(pairs: _) : Json {
+        out = Json.object()
+        for pairs { @out.set(it[0], it[1]) }
+        out
+    }
+
+    /// A list of texts.
+    strings(texts: [str]) : Json {
+        items: [Json] = []
+        for texts { @items.push(Json.Str(it)) }
+        Json.List(items)
+    }
+
+    /// Is this `null`?
+    is_null(self) : bool {
+        when self {
+            Json.Null => true
+            else => false
+        }
+    }
+
+    /// Is this an object?
+    is_object(self) : bool {
+        when self {
+            Json.Object { keys } => len(keys) >= 0
+            else => false
+        }
+    }
+
+    /// Does this object have the member `key`?
+    has(self, key: str) : bool => self.keys_or_none().index_of(key) >= 0
+
+    /// The keys of an object in the order in which they were written; none for other values.
+    keys_or_none(self) : [str] {
+        when self {
+            Json.Object { keys } => keys
+            else => []
+        }
+    }
+
+    /// The elements of a list, or the values of an object; none for other values.
+    items_or_none(self) : [Json] {
+        when self {
+            Json.List { items } => items
+            Json.Object { values } => values
+            else => []
+        }
+    }
+
+    /// The member `key` of an object. `Json.Null` when there is none.
+    get(self, key: str) : Json {
+        when self {
+            Json.Object { keys, values } => {
+                at = keys.index_of(key)
+                at < 0 ? Json.Null : values[at]
+            }
+            else => Json.Null
+        }
+    }
+
+    /// Store `value` as the member `key`: in its old place, or as the last one when it is new. Any
+    /// other value than an object becomes an object first.
+    set(@self, key: str, value: Json) {
+        keys = self.keys_or_none()
+        values = len(keys) > 0 ? self.items_or_none() : []
+        at = keys.index_of(key)
+        if at < 0 {
+            @keys.push(key)
+            @values.push(value)
+        } else {
+            values[at] = value
+        }
+        self = Json.Object(keys, values)
+    }
+
+    /// Store every member of the object `other`, as `set` does.
+    set_all(@self, other: Json) {
+        values = other.items_or_none()
+        for other.keys_or_none() { @self.set(it, values[index]) }
+    }
+
+    /// The text of a string, or `other` for any other value.
+    str_or(self, other: str) : str {
+        when self {
+            Json.Str { text } => text
+            else => other
+        }
+    }
+
+    /// The value of a whole number, or `other` for any other value.
+    int_or(self, other: i64) : i64 {
+        when self {
+            Json.Int { n } => n
+            else => other
+        }
+    }
+
+    /// The value of any number, or none.
+    number(self) : f64? {
+        when self {
+            Json.Int { n } => host.sys_to_float(n)
+            Json.Float { x } => x
+            else => none
+        }
+    }
+
+    /// The value of any number, or `other` for any other value.
+    float_or(self, other: f64) : f64 => self.number() or other
+
+    /// The value of `true` or `false`, or `other` for any other value.
+    bool_or(self, other: bool) : bool {
+        when self {
+            Json.Bool { on } => on
+            else => other
+        }
+    }
+
+    /// JSON text on one line, without spaces.
+    compact(self) : str {
+        out = ""
+        self.write(@out, -1, 0)
+        out
+    }
+
+    /// JSON text with one member or element on each line, indented by `indent` spaces a level. Empty
+    /// objects and lists stay `{}` and `[]`.
+    pretty(self, indent: i64) : str {
+        out = ""
+        self.write(@out, indent < 0 ? 0 : indent, 0)
+        out
+    }
+
+    -write(self, @out: str, indent: i64, depth: i64) {
+        when self {
+            Json.Null => { out += "null" }
+            Json.Bool { on } => { out += json_bool(on) }
+            Json.Int { n } => { out += "{n}" }
+            Json.Float { x } => { out += json_real(x) }
+            Json.Str { text } => { out += json_quote(text) }
+            Json.List { items } => {
+                if len(items) == 0 {
+                    out += "[]"
+                } else {
+                    for items {
+                        out += index == 0 ? "[" : ","
+                        json_new_line(@out, indent, depth + 1)
+                        it.write(@out, indent, depth + 1)
+                    }
+                    json_new_line(@out, indent, depth)
+                    out += "]"
+                }
+            }
+            Json.Object { keys, values } => {
+                if len(keys) == 0 {
+                    out += "\{\}"
+                } else {
+                    for keys {
+                        out += index == 0 ? "\{" : ","
+                        json_new_line(@out, indent, depth + 1)
+                        out += json_quote(it)
+                        out += indent < 0 ? ":" : ": "
+                        values[index].write(@out, indent, depth + 1)
+                    }
+                    json_new_line(@out, indent, depth)
+                    out += "\}"
+                }
+            }
+        }
+    }
+}
+
+/// Begin a line that is `depth` levels deep; nothing for text on one line.
+json_new_line(@out: str, indent: i64, depth: i64) {
+    if indent >= 0 { out += "\n" + repeat(" ", indent * depth) }
+}
+
+/// Parse a whole JSON document into a tree. Of repeated keys the last value wins, in the place of the
+/// first. Fails on anything that is not valid JSON.
++json_tree(text: str) : Json! {
+    ensure json_valid(text) else { fail "invalid JSON" }
+    r = JsonReader.{text, n: json_len(text)}
+    @r.tree()
+}
+
+/// The shortest decimal text that reads back as `x` and shows that it is not a whole number: `1.0`,
+/// `0.25`, `1e-07`, `2.5e+16`. Numbers below 0.0001 and from 1e16 on have an exponent. NaN and the
+/// infinities, which JSON does not know, are `null`.
++json_real(x: f64) : str {
+    if x - x != 0.0 { return "null" }
+    plain = json_float(x)
+    sign = x < 0.0 || (x == 0.0 && 1.0 / x < 0.0) ? "-" : ""
+    size = json_float(host.sys_abs(x))
+    if x == 0.0 { return "{sign}0.0" }
+    point = byte_find(size, ".")
+    whole = point < 0 ? size : byte_slice(size, 0, point)
+    part = point < 0 ? "" : byte_slice(size, point + 1, json_len(size))
+    if host.sys_abs(x) >= 0.0001 && host.sys_abs(x) < 1.0e16 { return part == "" ? "{sign}{whole}.0" : plain }
+    // The digits without the zeros around them, and the power of ten of the first one.
+    all = whole + part
+    first = 0
+    while byte_at(all, first) == 48 { first += 1 }
+    end = json_len(all)
+    while byte_at(all, end - 1) == 48 { end -= 1 }
+    power = json_len(whole) - 1 - first
+    digits = byte_slice(all, first, end)
+    tail = json_len(digits) > 1 ? "." + byte_slice(digits, 1, json_len(digits)) : ""
+    direction = power < 0 ? "-" : "+"
+    exponent = pad_left("{power < 0 ? -power : power}", 2, "0")
+    "{sign}{byte_slice(digits, 0, 1)}{tail}e{direction}{exponent}"
+}
+
+/// `text`, a JSON text, with every character that is not ASCII written as `\uXXXX`. Such characters
+/// occur only inside strings, so the meaning stays the same.
++json_ascii(text: str) : str {
+    out = ""
+    run = 0
+    n = json_len(text)
+    p = 0
+    while p < n {
+        b = byte_at(text, p)
+        if b < 128 {
+            p += 1
+        } else {
+            size = b < 224 ? 2 : (b < 240 ? 3 : 4)
+            out += byte_slice(text, run, p)
+            code = ord(byte_slice(text, p, p + size))
+            if code < 65536 {
+                out += json_hex_escape(code)
+            } else {
+                out += json_hex_escape(55296 + (code - 65536) / 1024)
+                out += json_hex_escape(56320 + (code - 65536) % 1024)
+            }
+            p += size
+            run = p
+        }
+    }
+    if run == 0 { return text }
+    out + byte_slice(text, run, n)
+}
+
+json_hex_escape(code: i64) : str {
+    hex = "0123456789abcdef"
+    "\\u{hex[code / 4096]}{hex[code / 256 % 16]}{hex[code / 16 % 16]}{hex[code % 16]}"
+}
+
+// --- tests -------------------------------------------------------------------------
+
+/// Test that quote and escape.
+test "quote and escape" {
+    assert_eq(json_quote("hi"), "\"hi\"")
+    assert_eq(json_quote("a\"b"), "\"a\\\"b\"")
+    assert_eq(json_quote("a\\b"), "\"a\\\\b\"")
+    assert_eq(json_quote("l1\nl2"), "\"l1\\nl2\"")
+    assert_eq(json_escape("tab\there"), "tab\\there")
+}
+
+/// Test that primitive encoders.
+test "primitive encoders" {
+    assert_eq(json_int(42), "42")
+    assert_eq(json_int(-7), "-7")
+    assert_eq(json_bool(true), "true")
+    assert_eq(json_bool(false), "false")
+    assert_eq(json_float(1.5), "1.5")
+    assert_eq(JSON_NULL, "null")
+}
+
+/// Test that value→JSON encode covers scalars, records, arrays, and dual-mode body.
+test "json_encode values and json_body dual mode" {
+    assert_eq(json_encode(none), "null")
+    assert_eq(json_encode(true), "true")
+    assert_eq(json_encode(42), "42")
+    assert_eq(json_encode("hi"), "\"hi\"")
+    assert_eq(json_encode("a\"b"), "\"a\\\"b\"")
+    assert_eq(json_encode([1, 2, 3]), "[1,2,3]")
+    rec = {id: 7, name: "Amina"}
+    assert_eq(json_encode(rec), "{\"id\":7,\"name\":\"Amina\"}")
+    nested = {error: "empty body"}
+    assert_eq(json_encode(nested), "{\"error\":\"empty body\"}")
+    assert_eq(json_body("raw wire"), "raw wire")
+    assert_eq(json_body({ok: true}), "{\"ok\":true}")
+}
+
+/// Test that arrays and objects.
+test "arrays and objects" {
+    assert_eq(json_array([]), "[]")
+    assert_eq(json_array(["1", "2", "3"]), "[1,2,3]")
+    assert_eq(json_array([json_quote("a"), json_quote("b")]), "[\"a\",\"b\"]")
+    assert_eq(json_object(["a", "b"], ["1", json_quote("x")]), "{\"a\":1,\"b\":\"x\"}")
+    assert_eq(json_object([], []), "{}")
+}
+
+/// Test that object builder.
+test "object builder" {
+    o = JsonObj.new()
+    @o.str("name", "Amina")
+    @o.int("id", 7)
+    @o.bool("active", true)
+    @o.null("gone")
+    @o.raw("tags", json_array([json_quote("a")]))
+    assert_eq(o.end(), "{\"name\":\"Amina\",\"id\":7,\"active\":true,\"gone\":null,\"tags\":[\"a\"]}")
+    assert_eq(JsonObj.new().end(), "{}")
+}
+
+/// Test that validator accepts well-formed documents.
+test "validator accepts well-formed documents" {
+    #assert(json_valid("{}"))
+    #assert(json_valid("[]"))
+    #assert(json_valid("  [1, 2.5, -3e2, true, false, null, \"s\"]  "))
+    #assert(json_valid("{\"a\": {\"b\": [1, {\"c\": []}]}, \"d\": \"x\"}"))
+    #assert(json_valid("\"just a string\""))
+    #assert(json_valid("42"))
+}
+
+/// Test that validator rejects malformed documents.
+test "validator rejects malformed documents" {
+    #assert(!(json_valid("")))
+    #assert(!(json_valid("{")))
+    #assert(!(json_valid("[1,]")))
+    #assert(!(json_valid("{\"a\" 1}")))
+    #assert(!(json_valid("{\"a\":1,}")))
+    #assert(!(json_valid("[1 2]")))
+    #assert(!(json_valid("\"unterminated")))
+    #assert(!(json_valid("tru")))
+    #assert(!(json_valid("{} extra")))
+}
+
+/// Test that get_raw returns nested values verbatim.
+test "get_raw returns nested values verbatim" {
+    doc = "{\"a\": 1, \"b\": {\"c\": [1, 2]}, \"d\": \"x\"}"
+    assert_eq(json_get_raw(doc, "a") or "?", "1")
+    assert_eq(json_get_raw(doc, "b") or "?", "{\"c\": [1, 2]}")
+    assert_eq(json_get_raw(doc, "d") or "?", "\"x\"")
+    assert_eq(json_get_raw(doc, "zzz") or "absent", "absent")
+    assert_eq(json_get_raw("[1]", "a") or "absent", "absent")
+}
+
+/// Test that typed getters.
+test "typed getters" {
+    doc = "{\"name\": \"Amina\", \"id\": 7, \"neg\": -12, \"ok\": true, \"pi\": 3.25, \"bad\": \"x\"}"
+    assert_eq(json_get_str(doc, "name") or "?", "Amina")
+    assert_eq(json_get_int(doc, "id") or -1, 7)
+    assert_eq(json_get_int(doc, "neg") or 0, -12)
+    #assert(json_get_bool(doc, "ok") or false)
+    assert_eq(json_get_float(doc, "pi") or 0.0, 3.25)
+    assert_eq(json_get_int(doc, "bad") or 99, 99)
+    assert_eq(json_get_str(doc, "id") or "not-a-string", "not-a-string")
+    assert_eq(json_get_int(doc, "missing") or 99, 99)
+}
+
+/// Test that string values are unescaped.
+test "string values are unescaped" {
+    doc = "{\"msg\": \"say \\\"hi\\\"\\nbye\", \"k\\\"ey\": 1}"
+    assert_eq(json_get_str(doc, "msg") or "?", "say \"hi\"\nbye")
+    assert_eq(json_get_int(doc, "k\"ey") or 0, 1)
+    assert_eq(json_unescape("a\\\\b"), "a\\b")
+}
+
+/// Test that arrays: len and at.
+test "arrays: len and at" {
+    raw = "[10, {\"k\": 2}, \"s\", [1, 2]]"
+    assert_eq(json_array_len(raw), 4)
+    assert_eq(json_array_at(raw, 0) or "?", "10")
+    assert_eq(json_array_at(raw, 1) or "?", "{\"k\": 2}")
+    assert_eq(json_array_at(raw, 2) or "?", "\"s\"")
+    assert_eq(json_array_at(raw, 3) or "?", "[1, 2]")
+    assert_eq(json_array_at(raw, 4) or "none", "none")
+    assert_eq(json_array_len("[]"), 0)
+    assert_eq(json_array_len("{}"), -1)
+    assert_eq(json_array_len("[1,"), -1)
+}
+
+/// Test that encode then decode round trip.
+test "encode then decode round trip" {
+    o = JsonObj.new()
+    @o.str("user", "a\"b")
+    @o.int("n", 5)
+    body = o.end()
+    #assert(json_valid(body))
+    assert_eq(json_get_str(body, "user") or "?", "a\"b")
+    assert_eq(json_get_int(body, "n") or 0, 5)
+}
+
+/// Test that escape: control characters, quotes, backslashes and passthrough.
+test "escape: control characters, quotes, backslashes and passthrough" {
+    assert_eq(json_escape(""), "")
+    assert_eq(json_escape("plain é 日本"), "plain é 日本")
+    assert_eq(json_escape("a\"b\\c"), "a\\\"b\\\\c")
+    assert_eq(json_escape("\x01\x1f"), "\\u0001\\u001f")
+    assert_eq(json_escape("\x08\x0c\n\r\t"), "\\b\\f\\n\\r\\t")
+    assert_eq(json_escape("x\x00y"), "x\\u0000y")
+    assert_eq(json_escape("/ and \x7f"), "/ and \x7f")
+    assert_eq(json_quote("é\n"), "\"é\\n\"")
+    #assert(json_valid(json_quote("\x01\x02 raw \x1f ctl")))
+}
+
+/// Test that escape then unescape is the identity for every control character.
+test "escape then unescape is the identity for every control character" {
+    for 0..32 {
+        s = "a{chr(it)}z"
+        assert_eq(json_unescape(json_escape(s)), s)
+    }
+    for ["", "\"", "\\", "\\\\\"", "é日本😀", "tab\there", "mixed \"q\" \\ \n end"] {
+        assert_eq(json_unescape(json_escape(it)), it)
+        #assert(json_valid(json_quote(it)))
+    }
+}
+
+/// Test that float encoder refuses what JSON cannot represent.
+test "float encoder refuses what JSON cannot represent" {
+    assert_eq(json_float(0.0 / 0.0), "null")
+    assert_eq(json_float(1.0 / 0.0), "null")
+    assert_eq(json_float(-1.0 / 0.0), "null")
+    assert_eq(json_float(1.5), "1.5")
+    assert_eq(json_float(-0.25), "-0.25")
+    #assert(json_valid(json_float(0.1)))
+    #assert(json_valid(json_float(123456789.125)))
+}
+
+/// Test that number grammar is strict RFC 8259.
+test "number grammar is strict RFC 8259" {
+    for ["0", "-0", "7", "-7", "10", "0.5", "-0.5", "1.25", "1e3", "1E3", "1e+3", "1e-3", "-1.5e+10", "0e0", "123456789012345678901234567890"] {
+        #assert(json_valid(it))
+    }
+    for ["01", "00", "-01", "1.", ".5", "-", "+1", "1e", "1e+", "1.e3", "--1", "1-2", "0x10", "1_000", "Infinity", "NaN", "- 1", "1 .5", "1.5.5", "1ee3"] {
+        #assert(!(json_valid(it)))
+    }
+    #assert(json_valid("[1,-2,3.5,4e2]"))
+    #assert(!(json_valid("[01]")))
+    #assert(!(json_valid("{\"a\":1.}")))
+    #assert(!(json_valid("[1.5e]")))
+}
+
+/// Test that string grammar: control characters, escapes and unicode.
+test "string grammar: control characters, escapes and unicode" {
+    #assert(json_valid("\"plain\""))
+    #assert(json_valid("\"\""))
+    #assert(json_valid("\"a\\nb\\tc\\\\d\\/e\\\"f\\b\\f\\r\""))
+    #assert(json_valid("\"\\u00e9\\u0041\\uD83D\\uDE00\""))
+    #assert(json_valid("\"é日本😀\""))
+    #assert(!(json_valid("\"raw\nnewline\"")))
+    #assert(!(json_valid("\"raw\ttab\"")))
+    #assert(!(json_valid("\"bad \\x escape\"")))
+    #assert(!(json_valid("\"bad \\u12G4 hex\"")))
+    #assert(!(json_valid("\"short \\u12\"")))
+    #assert(!(json_valid("\"trailing backslash\\\"")))
+    #assert(!(json_valid("\"unterminated")))
+    #assert(!(json_valid("'single'")))
+}
+
+/// Test that structure grammar: commas, colons, nesting, trailing text.
+test "structure grammar: commas, colons, nesting, trailing text" {
+    for ["[]", "{}", "[[]]", "[{}]", "{\"a\":[]}", "[1,[2,[3,[4]]]]", "{\"a\":{\"b\":{\"c\":null}}}", " \t\r\n[ 1 , 2 ] \n", "[true,false,null]"] {
+        #assert(json_valid(it))
+    }
+    for ["[", "]", "{", "}", "[,]", "[1,,2]", "[,1]", "[1,]", "{,}", "{\"a\"}", "{\"a\":}", "{\"a\":1,}", "{\"a\":1 \"b\":2}", "{1:2}", "{\"a\":1}}", "[]]", "[] []", "{} {}", "nul", "truee", "falsey", "[1 2]", "{\"a\" 1}", "{\"a\"::1}", "[\"a\" \"b\"]", ""] {
+        #assert(!(json_valid(it)))
+    }
+}
+
+/// Test that nesting depth is capped so hostile input cannot exhaust the stack.
+test "nesting depth is capped so hostile input cannot exhaust the stack" {
+    ok = repeat("[", 200) + repeat("]", 200)
+    #assert(json_valid(ok))
+    assert_eq(json_depth(ok), 200)
+    deep = repeat("[", 400) + repeat("]", 400)
+    #assert(!(json_valid(deep)))
+    assert_eq(json_depth(deep), 400)
+    assert_eq(json_depth("[\"[[[[\"]"), 1)
+    assert_eq(json_depth("{\"a\":{\"b\":[1]}}"), 3)
+    assert_eq(json_depth("\"open"), -1)
+    assert_eq(json_depth("42"), 0)
+}
+
+/// Test that unescape: every RFC escape, surrogate pairs and bad input.
+test "unescape: every RFC escape, surrogate pairs and bad input" {
+    assert_eq(json_unescape("plain"), "plain")
+    assert_eq(json_unescape(""), "")
+    assert_eq(json_unescape("a\\nb\\tc\\rd"), "a\nb\tc\rd")
+    assert_eq(json_unescape("\\b\\f"), "{chr(8)}{chr(12)}")
+    assert_eq(json_unescape("\\\"q\\\" \\\\ \\/"), "\"q\" \\ /")
+    assert_eq(json_unescape("\\u0041\\u00e9\\u65e5"), "Aé日")
+    assert_eq(json_unescape("\\uD83D\\uDE00"), "😀")
+    assert_eq(json_unescape("x\\uD83D\\uDE00y"), "x😀y")
+    assert_eq(json_unescape("\\uD83Dx"), "{chr(65533)}x")
+    assert_eq(json_unescape("\\uDE00"), "{chr(65533)}")
+    assert_eq(json_unescape("\\u12"), "u12")
+    assert_eq(json_unescape("trailing\\"), "trailing\\")
+    assert_eq(json_unescape("é\\u00e9日"), "éé日")
+}
+
+/// Test that integers: bounds, overflow and rejects.
+test "integers: bounds, overflow and rejects" {
+    assert_eq(json_parse_int("0") or -1, 0)
+    assert_eq(json_parse_int("-0") or -1, 0)
+    assert_eq(json_parse_int("42") or -1, 42)
+    assert_eq(json_parse_int("-42") or 0, -42)
+    assert_eq(json_parse_int("9223372036854775807") or 0, 9223372036854775807)
+    assert_eq(json_parse_int("-9223372036854775807") or 0, -9223372036854775807)
+    assert_eq(json_parse_int("-9223372036854775808") or 0, -9223372036854775807 - 1)
+    assert_eq(json_parse_int("9223372036854775808") or 77, 77)
+    assert_eq(json_parse_int("99999999999999999999") or 77, 77)
+    assert_eq(json_parse_int("-9223372036854775809") or 77, 77)
+    for ["", "-", "1.5", "1e3", "+1", "0x1", "1 2", " 1", "abc", "--1"] {
+        assert_eq(json_parse_int(it) or 77, 77)
+    }
+}
+
+/// Test that floats: fractions, exponents, signs and rejects.
+test "floats: fractions, exponents, signs and rejects" {
+    assert_eq(json_parse_float("0") or -9.0, 0.0)
+    assert_eq(json_parse_float("1") or -9.0, 1.0)
+    assert_eq(json_parse_float("-1") or 9.0, -1.0)
+    assert_eq(json_parse_float("3.25") or -9.0, 3.25)
+    assert_eq(json_parse_float("-0.5") or 9.0, -0.5)
+    assert_eq(json_parse_float("0.1") or -9.0, 0.1)
+    assert_eq(json_parse_float("1e3") or -9.0, 1000.0)
+    assert_eq(json_parse_float("1E3") or -9.0, 1000.0)
+    assert_eq(json_parse_float("1e+3") or -9.0, 1000.0)
+    assert_eq(json_parse_float("1.5e-2") or -9.0, 0.015)
+    assert_eq(json_parse_float("2.5E2") or -9.0, 250.0)
+    assert_eq(json_parse_float("-1.25e1") or 9.0, -12.5)
+    assert_eq(json_parse_float("123456.789") or -9.0, 123456.789)
+    assert_eq(json_parse_float("0.000001") or -9.0, 0.000001)
+    for ["", "-", ".5", "1.", "1e", "abc", "1.5.5", "+1", "NaN", "1e+"] {
+        assert_eq(json_parse_float(it) or 77.0, 77.0)
+    }
+    doc = "{\"a\":1e3,\"b\":1.5E-2,\"c\":-7,\"d\":\"x\"}"
+    assert_eq(json_get_float(doc, "a") or -1.0, 1000.0)
+    assert_eq(json_get_float(doc, "b") or -1.0, 0.015)
+    assert_eq(json_get_float(doc, "c") or 0.0, -7.0)
+    assert_eq(json_get_float(doc, "d") or 55.0, 55.0)
+    assert_eq(json_get_float(doc, "zz") or 55.0, 55.0)
+}
+
+/// Test that json_fields one-pass multi-get.
+test "json_fields one-pass multi-get" {
+    fs = json_fields("{\"user\":7,\"qty\":3,\"sku\":\"abcd\"}", ["user", "qty", "sku", "nope"])
+    assert_eq(fs[0], "7")
+    assert_eq(fs[1], "3")
+    assert_eq(fs[2], "\"abcd\"")
+    assert_eq(fs[3], "")
+    early = json_fields("{\"a\":1,\"b\":2,\"c\":3}", ["a"])
+    assert_eq(early[0], "1")
+}
+
+/// Test that decoding: duplicates, nesting, strings that look like keys, whitespace, unicode keys.
+test "decoding: duplicates, nesting, strings that look like keys, whitespace, unicode keys" {
+    assert_eq(json_get_raw("{\"a\":1,\"a\":2}", "a") or "?", "1")
+    assert_eq(json_get_raw("{\"x\":{\"a\":5},\"a\":6}", "a") or "?", "6")
+    assert_eq(json_get_raw("{\"s\":\"\\\"a\\\":1\",\"a\":7}", "a") or "?", "7")
+    assert_eq(json_get_int("  {  \"a\"  :  42  ,  \"b\" : 1 }  ", "a") or -1, 42)
+    assert_eq(json_get_int("  {  \"a\"  :  42  ,  \"b\" : 1 }  ", "b") or -1, 1)
+    assert_eq(json_get_str("{\"é\":\"ü\"}", "é") or "?", "ü")
+    assert_eq(json_get_str("{\"\\u00e9\":\"ok\"}", "é") or "?", "ok")
+    assert_eq(json_get_raw("{\"\":0}", "") or "?", "0")
+    assert_eq(json_get_raw("{}", "a") or "none", "none")
+    assert_eq(json_get_raw("", "a") or "none", "none")
+    assert_eq(json_get_raw("null", "a") or "none", "none")
+    assert_eq(json_get_raw("{\"a\":[1,{\"b\":2}]}", "a") or "?", "[1,{\"b\":2}]")
+    assert_eq(json_get_raw_or("{\"a\":1,\"a\":2}", "a", "?"), "1")
+    assert_eq(json_get_raw_or("{\"x\":{\"a\":5},\"a\":6}", "a", "?"), "6")
+    assert_eq(json_get_raw_or("{\"s\":\"\\\"a\\\":1\",\"a\":7}", "a", "?"), "7")
+    assert_eq(json_get_raw_or(" { \"k\" : \"v w\" } ", "k", "?"), "\"v w\"")
+    assert_eq(json_get_raw_or("{\"a\":1}", "b", "absent"), "absent")
+    assert_eq(json_get_raw_or("{}", "a", ""), "")
+    assert_eq(json_get_raw_or("[1]", "a", "none"), "none")
+    assert_eq(json_get_raw_or("{\"a\":1", "a", "bad"), "1")
+    assert_eq(json_type(json_get_raw_or("{\"q\":3}", "note", "")), "invalid")
+    #assert(json_get_bool("{\"t\":true,\"f\":false,\"n\":null}", "t") or false)
+    #assert(!(json_get_bool("{\"t\":true,\"f\":false,\"n\":null}", "f") or true))
+    assert_eq(json_get_bool("{\"n\":null}", "n") or "none", "none")
+    assert_eq(json_get_str("{\"n\":null}", "n") or "none", "none")
+    assert_eq(json_get_str("{\"s\":\"\"}", "s") or "none", "")
+    assert_eq(json_get_str("{\"s\":\"line1\\nline2\\u0021\"}", "s") or "?", "line1\nline2!")
+}
+
+/// Test that types of raw values.
+test "types of raw values" {
+    assert_eq(json_type("{}"), "object")
+    assert_eq(json_type(" [1] "), "array")
+    assert_eq(json_type("\"s\""), "string")
+    assert_eq(json_type("-1.5e3"), "number")
+    assert_eq(json_type("0"), "number")
+    assert_eq(json_type("true"), "bool")
+    assert_eq(json_type("false"), "bool")
+    assert_eq(json_type("null"), "null")
+    assert_eq(json_type(""), "invalid")
+    assert_eq(json_type("{"), "invalid")
+    assert_eq(json_type("tru"), "invalid")
+    assert_eq(json_type("01"), "number")
+}
+
+/// Test that array_items walks an array in one pass.
+test "array_items walks an array in one pass" {
+    items = json_array_items("[10, {\"k\": [1, 2]}, \"a,b\", [], null, true, -1.5]")
+    assert_eq(len(items), 7)
+    assert_eq(items[0], "10")
+    assert_eq(items[1], "{\"k\": [1, 2]}")
+    assert_eq(items[2], "\"a,b\"")
+    assert_eq(items[3], "[]")
+    assert_eq(items[4], "null")
+    assert_eq(items[5], "true")
+    assert_eq(items[6], "-1.5")
+    assert_eq(len(json_array_items("[]")), 0)
+    assert_eq(len(json_array_items("  [ ]  ")), 0)
+    assert_eq(len(json_array_items("[1,")), 0)
+    assert_eq(len(json_array_items("{}")), 0)
+    assert_eq(len(json_array_items("")), 0)
+    assert_eq(len(json_array_items("[1]")), 1)
+    big = "["
+    for 0..500 {
+        if it > 0 { big = big + "," }
+        big = big + "{it}"
+    }
+    big = big + "]"
+    all = json_array_items(big)
+    assert_eq(len(all), 500)
+    assert_eq(all[0], "0")
+    assert_eq(all[499], "499")
+    assert_eq(json_array_len(big), 500)
+    assert_eq(json_array_at(big, 250) or "?", "250")
+}
+
+/// Test that object_keys lists decoded keys in order.
+test "object_keys lists decoded keys in order" {
+    keys = json_object_keys("{\"b\":1,\"a\":{\"x\":2},\"\\u00e9\":[1,2],\"a\":3}")
+    assert_eq(len(keys), 4)
+    assert_eq(keys[0], "b")
+    assert_eq(keys[1], "a")
+    assert_eq(keys[2], "é")
+    assert_eq(keys[3], "a")
+    assert_eq(len(json_object_keys("{}")), 0)
+    assert_eq(len(json_object_keys(" { } ")), 0)
+    assert_eq(len(json_object_keys("[1]")), 0)
+    assert_eq(len(json_object_keys("{\"a\":")), 0)
+    assert_eq(len(json_object_keys("")), 0)
+    assert_eq(len(json_object_keys("{\"only\":null}")), 1)
+}
+
+/// Test that get_path follows objects and arrays.
+test "get_path follows objects and arrays" {
+    doc = "{\"user\":{\"name\":\"Amina\",\"tags\":[\"a\",\"b\",{\"deep\":[10,20]}]},\"n\":5}"
+    assert_eq(json_get_path(doc, "n") or "?", "5")
+    assert_eq(json_get_path(doc, "user.name") or "?", "\"Amina\"")
+    assert_eq(json_get_path(doc, "user.tags.1") or "?", "\"b\"")
+    assert_eq(json_get_path(doc, "user.tags.2.deep.1") or "?", "20")
+    assert_eq(json_get_path(doc, "user.tags.2.deep") or "?", "[10,20]")
+    assert_eq(json_get_path(doc, "user.tags.9") or "none", "none")
+    assert_eq(json_get_path(doc, "user.tags.x") or "none", "none")
+    assert_eq(json_get_path(doc, "user.missing") or "none", "none")
+    assert_eq(json_get_path(doc, "n.deeper") or "none", "none")
+    assert_eq(json_get_path(doc, "user.tags.-1") or "none", "none")
+    assert_eq(json_get_path(doc, "") or "none", doc)
+    assert_eq(json_get_path("[[1,2],[3,4]]", "1.0") or "?", "3")
+    assert_eq(json_get_path("not json", "a") or "none", "none")
+}
+
+/// Test that compact strips whitespace but never touches strings.
+test "compact strips whitespace but never touches strings" {
+    assert_eq(json_compact("{ \"a\" : 1 , \"b\" : [ 1 , 2 ] }") or "?", "{\"a\":1,\"b\":[1,2]}")
+    assert_eq(json_compact("[ \"a b\" , \" x \" ]") or "?", "[\"a b\",\" x \"]")
+    assert_eq(json_compact("\n\t[ ]\n") or "?", "[]")
+    assert_eq(json_compact("  42  ") or "?", "42")
+    assert_eq(json_compact("[1,]") or "none", "none")
+    assert_eq(json_compact("") or "none", "none")
+    assert_eq(json_compact("{\"k\\\" \":\"v \\\" \"}") or "?", "{\"k\\\" \":\"v \\\" \"}")
+    already = "{\"a\":[1,2,{\"b\":null}]}"
+    assert_eq(json_compact(already) or "?", already)
+}
+
+/// Test that pretty prints with the requested indent and round trips through compact.
+test "pretty prints with the requested indent and round trips through compact" {
+    flat = "{\"a\":1,\"b\":[1,2],\"c\":{},\"d\":[],\"e\":{\"f\":\"x y\"}}"
+    want = "{\n  \"a\": 1,\n  \"b\": [\n    1,\n    2\n  ],\n  \"c\": {},\n  \"d\": [],\n  \"e\": {\n    \"f\": \"x y\"\n  }\n}"
+    assert_eq(json_pretty(flat, 2) or "?", want)
+    assert_eq(json_compact(want) or "?", flat)
+    assert_eq(json_pretty("[1]", 4) or "?", "[\n    1\n]")
+    assert_eq(json_pretty("[]", 2) or "?", "[]")
+    assert_eq(json_pretty("{}", 2) or "?", "{}")
+    assert_eq(json_pretty("7", 2) or "?", "7")
+    assert_eq(json_pretty("\"a, b: \{c\}\"", 2) or "?", "\"a, b: \{c\}\"")
+    assert_eq(json_pretty("{\"a\":1}", 0) or "?", "{\n\"a\": 1\n}")
+    assert_eq(json_pretty("[1,", 2) or "none", "none")
+    messy = "  {\"k\" :[ 1,{\"z\":null} ] }  "
+    assert_eq(json_compact(json_pretty(messy, 3) or "") or "?", json_compact(messy) or "!")
+}
+
+/// Test that encoders compose into documents the decoders read back.
+test "encoders compose into documents the decoders read back" {
+    o = JsonObj.new()
+    @o.str("msg", "tab\there \"quoted\" \\ \x01")
+    @o.int("n", -9223372036854775807)
+    @o.float("f", 0.5)
+    @o.float("nan", 0.0 / 0.0)
+    @o.bool("ok", false)
+    @o.null("none")
+    @o.raw("list", json_array([json_int(1), json_quote("é"), json_array([])]))
+    body = o.end()
+    #assert(json_valid(body))
+    assert_eq(json_get_str(body, "msg") or "?", "tab\there \"quoted\" \\ \x01")
+    assert_eq(json_get_int(body, "n") or 0, -9223372036854775807)
+    assert_eq(json_get_float(body, "f") or 0.0, 0.5)
+    assert_eq(json_get_raw(body, "nan") or "?", "null")
+    #assert(!(json_get_bool(body, "ok") or true))
+    assert_eq(json_type(json_get_raw(body, "none") or ""), "null")
+    assert_eq(json_get_path(body, "list.1") or "?", "\"é\"")
+    assert_eq(len(json_object_keys(body)), 7)
+    assert_eq(json_array_len(json_get_raw(body, "list") or ""), 3)
+}
+
+/// Test that a large document scans correctly.
+test "a large document scans correctly" {
+    doc = "{\"rows\":["
+    for 0..300 {
+        if it > 0 { doc = doc + "," }
+        doc = doc + "\{\"id\":{it},\"name\":\"row {it}\",\"tags\":[\"a\",\"b\"],\"ok\":true\}"
+    }
+    doc = doc + "],\"total\":300}"
+    #assert(json_valid(doc))
+    assert_eq(json_get_int(doc, "total") or 0, 300)
+    rows = json_get_raw(doc, "rows") or ""
+    assert_eq(json_array_len(rows), 300)
+    assert_eq(json_get_int(json_array_at(rows, 299) or "", "id") or -1, 299)
+    assert_eq(json_get_str(json_array_at(rows, 150) or "", "name") or "?", "row 150")
+    assert_eq(json_get_path(doc, "rows.42.tags.1") or "?", "\"b\"")
+    assert_eq(len(json_array_items(rows)), 300)
+    assert_eq(json_compact(doc) or "?", doc)
+}
+
+test "a parsed document has native values" {
+    doc = json_parse(" {\"a\": [1, -2.5, true, null, \"x\\ny\"], \"b\": {}, \"c\": [], \"a b\": {\"k\": 9007199254740993}} ") or err { panic "{err}" }
+    assert_eq(doc["a"][0], 1)
+    assert_eq(doc["a"][1], -2.5)
+    assert_eq(doc["a"][2], true)
+    assert_eq(doc["a"][3], none)
+    assert_eq(doc["a"][4], "x\ny")
+    assert_eq(doc["a"].len(), 5)
+    assert_eq(doc["c"].len(), 0)
+    assert_eq(doc["a b"]["k"], 9007199254740993)
+    assert_eq(json_parse("\"solo\"") or "?", "solo")
+    assert_eq(json_encode(json_parse("[[],[[1]],{\"k\":[{}]}]") or "?"), "[[],[[1]],{\"k\":[{}]}]")
+}
+
+test "broken documents do not parse" {
+    for bad in ["", " ", "{", "[1,]", "{\"a\"}", "{\"a\":}", "[1 2]", "01", "nul", "\"x", "1 2", "{\"a\":1,}", "\t\"a\nb\""] {
+        why = "parsed"
+        json_parse(bad) or err { why = "{err}" }
+        assert_eq("{bad} {why}", "{bad} invalid JSON")
+    }
+}
+
+JsonAddr = {
+    city: str
+    zip: str = "none"
+}
+
+JsonPay = {
+    Pending
+    Paid(amount: f64)
+}
+
+JsonUser = {
+    id: i64
+    name: str
+    age: u8?
+    score: f64 = 1.5
+    active: bool = true
+    addr: JsonAddr
+    pay: JsonPay = JsonPay.Pending
+    tags: _ = []
+    -secret: str = "kept"
+}
+
+json_user_error(text: str) : str {
+    json_decode(JsonUser, text) or err { return "{err}" }
+    "decoded"
+}
+
+test "typed decoding builds the struct with its defaults" {
+    u = json_decode(JsonUser, "{\"id\":7,\"name\":\"Amina\",\"addr\":{\"city\":\"Cairo\"},\"secret\":\"x\",\"more\":1}") or err { panic "{err}" }
+    assert_eq(u.id + 1, 8)
+    assert_eq("{u.name}/{u.addr.city}/{u.addr.zip}", "Amina/Cairo/none")
+    assert_eq(u.age, none)
+    assert_eq(u.score * 2.0, 3.0)
+    assert_eq(u.active, true)
+    assert_eq(u.pay, JsonPay.Pending)
+    assert_eq(u.secret, "kept")
+    v = json_decode(JsonUser, "{\"id\":1,\"name\":\"B\",\"age\":30,\"score\":4,\"active\":false,\"addr\":{\"city\":\"X\",\"zip\":\"9\"},\"pay\":{\"Paid\":{\"amount\":2.5}},\"tags\":[1,2]}") or err { panic "{err}" }
+    assert_eq(v.age or 0, 30)
+    assert_eq(v.score, 4.0)
+    assert_eq(v.active, false)
+    assert_eq(v.tags.len(), 2)
+    assert_eq(v.pay, JsonPay.Paid(2.5))
+}
+
+test "typed decoding names what is wrong" {
+    assert_eq(json_user_error("{}"), "id: missing, expected i64")
+    assert_eq(json_user_error("[1]"), "value: expected JsonUser, found array")
+    assert_eq(json_user_error("{\"id\":\"7\"}"), "id: expected i64, found str")
+    assert_eq(json_user_error("{\"id\":7.5}"), "id: expected i64, found f64")
+    assert_eq(json_user_error("{\"id\":7,\"name\":\"a\",\"age\":300}"), "age: 300 does not fit in u8")
+    assert_eq(json_user_error("{\"id\":7,\"name\":\"a\",\"addr\":{\"city\":1}}"), "addr.city: expected str, found i64")
+    assert_eq(json_user_error("{\"id\":7,\"name\":\"a\",\"addr\":{\"city\":\"c\"},\"pay\":\"Nope\"}"), "pay: expected JsonPay, found str")
+    assert_eq(json_user_error("not json"), "invalid JSON")
+}
+
+test "decimals are the nearest double over the whole range" {
+    for text in ["0.1", "1.7976931348623157e308", "2.2250738585072014e-308", "5e-324", "0.30000000000000004", "123456789.12345679"] {
+        x = json_parse_float(text) or -1.0
+        ensure x > 0.0 else { panic "{text} parsed as {x}" }
+        assert_eq(json_parse_float("{x}") or -2.0, x)
+    }
+    assert_eq(json_parse_float("1.7976931348623157e308") or 0.0, 1.7976931348623157e308)
+    assert_eq(json_parse_float("inf") or -1.0, -1.0)
+    assert_eq(json_parse_float("0x10") or -1.0, -1.0)
+}
+
+/// Test escapes that JSON does not know, and long texts.
+test "unknown escapes keep their character and long texts take linear time" {
+    assert_eq(json_unescape("\\é\\u00zz\\u12é4\\\\n\\q\\\\"), "éu00zzu12é4\\nq\\")
+    assert_eq(json_unescape("\\"), "\\")
+    assert_eq(json_unescape("\\x\\\\"), "x\\")
+    long = ""
+    for 0..100000 { long += it % 3 == 0 ? "\"é" : "日\n" }
+    #assert(json_unescape(json_escape(long)) == long)
+    #assert(json_parse(json_quote(long)) == long)
+}
+
+test "a tree keeps the order of keys and the kind of numbers" {
+    text = "\{\"z\": 1, \"a\": 1.0, \"m\": [true, null, \"x\", [], \{\}], \"z\": 2\}"
+    doc = json_tree(text) or err { panic "{err}" }
+    assert_eq(doc.compact(), "\{\"z\":2,\"a\":1.0,\"m\":[true,null,\"x\",[],\{\}]\}")
+    assert_eq(doc.keys_or_none(), ["z", "a", "m"])
+    @doc.set("a", Json.Int(5))
+    @doc.set("new", Json.strings(["p", "q"]))
+    assert_eq(doc.compact(), "\{\"z\":2,\"a\":5,\"m\":[true,null,\"x\",[],\{\}],\"new\":[\"p\",\"q\"]\}")
+    assert_eq(doc.pretty(1), json_pretty(doc.compact(), 1) or "")
+    #assert(json_tree(doc.pretty(2)) == doc)
+    #assert_err(json_tree("\{\"a\":\}"), "invalid JSON")
+}
+
+test "reading a tree" {
+    doc = json_tree("\{\"n\": 3, \"x\": 2.5, \"s\": \"t\", \"ok\": true, \"none\": null, \"list\": [1, 2]\}") or err { panic "{err}" }
+    assert_eq(doc.get("n").int_or(0), 3)
+    assert_eq(doc.get("n").float_or(0.0), 3.0)
+    assert_eq(doc.get("x").float_or(0.0), 2.5)
+    assert_eq(doc.get("x").int_or(-1), -1)
+    assert_eq(doc.get("s").number(), none)
+    assert_eq(doc.get("s").str_or("?"), "t")
+    assert_eq(doc.get("ok").bool_or(false), true)
+    #assert(doc.get("none").is_null() && doc.has("none"))
+    #assert(doc.get("absent").is_null() && !doc.has("absent"))
+    assert_eq(len(doc.get("list").items_or_none()), 2)
+    #assert(doc.is_object() && Json.object().is_object() && !doc.get("list").is_object())
+    fresh = Json.Null
+    @fresh.set("a", Json.Null)
+    assert_eq(fresh.compact(), "\{\"a\":null\}")
+    @fresh.set_all(Json.of([["b", Json.Int(1)], ["a", Json.Bool(true)]]))
+    assert_eq(fresh.compact(), "\{\"a\":true,\"b\":1\}")
+}
+
+test "real numbers show that they are no whole numbers" {
+    for [
+        [1.0, "1.0"], [-0.0, "-0.0"], [0.25, "0.25"], [100.0, "100.0"], [0.0001, "0.0001"], [0.00001, "1e-05"], [-0.0000123, "-1.23e-05"],
+        [9999999999999998.0, "9999999999999998.0"], [1.0e16, "1e+16"], [1.25e22, "1.25e+22"], [5.0e-324, "5e-324"], [1.7976931348623157e308, "1.7976931348623157e+308"], [123456.789, "123456.789"],
+    ] { assert_eq(json_real(it[0]), it[1]) }
+    assert_eq(json_real(1.0 / 0.0), "null")
+}
+
+test "JSON text in ASCII" {
+    assert_eq(json_ascii("\"plain\""), "\"plain\"")
+    assert_eq(json_ascii("\"é — 日 😀.\""), "\"\\u00e9 \\u2014 \\u65e5 \\ud83d\\ude00.\"")
+    assert_eq(json_parse(json_ascii("\"é — 日 😀.\"")), "é — 日 😀.")
+}

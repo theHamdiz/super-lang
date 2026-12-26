@@ -1,0 +1,341 @@
+//! A whole program: the files that belong to it, and what every name in them means.
+
+use std.core.str
+use std.sys.fs
+use std.sys.path
+use condition
+use lexer
+use parser
+use tree
+
+/// What a name stands for. The number counts within `Program.functions` and so on.
++Meaning = {
+    /// Several when they differ in the number of their parameters.
+    Functions(ids: _)
+    Value(id: i64)
+    Type(id: i64)
+    Unit(id: i64)
+    /// A type with parameters, which is not in the part of Super that this compiler translates.
+    Pattern
+}
+
+/// A file.
++Unit = {
+    path: str
+    source: str
+    tree: Module
+    /// Pairs of an `Import` and the units that it names.
+    imports: _ = []
+    /// Meanings by name: of what the file defines, and of all that it can use.
+    own: _ = {}
+    scope: _ = {}
+    /// What the files that import this one see.
+    exports: _ = {}
+}
+
++FunctionEntry = {
+    unit: i64
+    /// The type whose method it is, or -1.
+    owner: i64
+    item: Function
+}
+
++ValueEntry = {
+    unit: i64
+    name: str
+    type: TypeExpr?
+    value: Expr
+    is_state: bool
+}
+
++TypeEntry = {
+    unit: i64
+    name: str
+    is_sum: bool
+    /// Array of `FieldType`, for a struct.
+    fields: _
+    /// Array of `CaseType`, for a sum.
+    cases: _
+    traits: _
+    /// Numbers of functions, by name.
+    methods: _ = {}
+
+    /// Position of a field or a case, or -1.
+    position(self, name: str) : i64 {
+        members = self.is_sum ? self.cases : self.fields
+        for members {
+            if it.name == name { return index }
+        }
+        -1
+    }
+}
+
+/// A mistake and the file it is in.
++Trouble = {
+    unit: i64
+    problem: Problem
+}
+
+HINTS = ["inline", "simd", "unroll", "law", "proof", "inspect", "assert_size"]
+
++Program = {
+    /// Where the standard library is.
+    library: str
+    units: _ = []
+    functions: _ = []
+    values: _ = []
+    types: _ = []
+    troubles: _ = []
+    /// Numbers of units, by path.
+    known: _ = {}
+
+    report(@self, unit: i64, lo: i64, hi: i64, message: str) {
+        @self.troubles.push(Trouble{unit, problem: Problem{lo, hi, message}})
+    }
+
+    /// Reads a file and all that it imports. Gives the number of its unit, or -1.
+    load(@self, path: str) : i64 {
+        before = self.known[path]
+        if before != none { return before }
+        source = fs_read_str(path) or return -1
+        parsed = parse(source)
+        id = len(self.units)
+        self.known[path] = id
+        @self.units.push(Unit{path, source, tree: parsed.module})
+        for problem in parsed.problems { @self.troubles.push(Trouble{unit: id, problem}) }
+        items = @self.chosen(id, parsed.module.items)
+        parsed.module.items = items
+        @self.units[id].tree.items = items
+        imports = []
+        for item in items {
+            when item {
+                Item.Use { item: import } => { @imports.push([import, @self.imported(id, import)]) }
+                else => {}
+            }
+        }
+        unit = self.units[id]
+        unit.imports = imports
+        unit.own = @self.defined(id, parsed.module)
+        self.units[id] = unit
+        id
+    }
+
+    /// The items without those whose `#cfg(…)` does not hold here.
+    chosen(@self, unit: i64, items: _) : _ {
+        target = Target.here()
+        kept = []
+        wanted = true
+        for item in items {
+            conditions = when item {
+                Item.Note { item: note } => note.attributes.keep(it.name == "cfg")
+                else => []
+            }
+            if len(conditions) == 0 {
+                if wanted { @kept.push(item) }
+                wanted = true
+                continue
+            }
+            for condition in conditions {
+                holds_here = holds(condition.args[0], target) or err {
+                    @self.report(unit, condition.lo, condition.hi, err)
+                    false
+                }
+                wanted = wanted && holds_here
+            }
+        }
+        kept
+    }
+
+    /// The units that an import names: one, or with `use a.{b, c}` perhaps several.
+    imported(@self, unit: i64, import: Import) : _ {
+        path = import.path
+        base = path_dirname(self.units[unit].path)
+        if path[0] == "std" {
+            base = self.library
+            path = path.skip(1)
+        }
+        file = path_join(base, path.join("/"))
+        whole = @self.load(file + ".sr")
+        if whole >= 0 { return [whole] }
+        units = []
+        for name in import.names or [] {
+            id = @self.load(path_join(file, name + ".sr"))
+            if id < 0 { @self.report(unit, import.lo, import.hi, "there is no module `{dotted(import.path)}.{name}`") }
+            @units.push(id)
+        }
+        if len(units) == 0 {
+            @self.report(unit, import.lo, import.hi, "there is no module `{dotted(import.path)}`")
+        }
+        units.keep(it >= 0)
+    }
+
+    /// Meanings of what the file itself defines.
+    defined(@self, unit: i64, module: Module) : _ {
+        own = {}
+        for item in module.items {
+            when item {
+                Item.Fn { item: function } => {
+                    if len(function.generics) > 0 {
+                        own[function.name] = Meaning.Pattern
+                        continue
+                    }
+                    @self.only_hints(unit, function.attributes)
+                    id = len(self.functions)
+                    @self.functions.push(FunctionEntry{unit, owner: -1, item: function})
+                    ids = when own[function.name] {
+                        Meaning.Functions { ids: others } => others
+                        else => []
+                    }
+                    @ids.push(id)
+                    own[function.name] = Meaning.Functions(ids)
+                }
+                Item.Bind { item: binding } => {
+                    @self.only_hints(unit, binding.attributes)
+                    own[binding.name] = Meaning.Value(len(self.values))
+                    @self.values.push(ValueEntry{
+                        unit, name: binding.name, type: binding.type, value: binding.value, is_state: false
+                    })
+                }
+                Item.State { item: state } => {
+                    own[state.name] = Meaning.Value(len(self.values))
+                    @self.values.push(ValueEntry{unit, name: state.name, type: state.type, value: state.value, is_state: true})
+                }
+                Item.Struct { item: struct } => {
+                    if len(struct.generics) > 0 {
+                        own[struct.name] = Meaning.Pattern
+                        continue
+                    }
+                    @self.no_members(unit, struct.members)
+                    own[struct.name] = Meaning.Type(@self.type_entry(TypeEntry{
+                        unit, name: struct.name, is_sum: false, fields: struct.fields, cases: [], traits: struct.traits
+                    }, struct.methods))
+                }
+                Item.Sum { item: sum } => {
+                    if len(sum.generics) > 0 {
+                        own[sum.name] = Meaning.Pattern
+                        continue
+                    }
+                    @self.no_members(unit, sum.members)
+                    own[sum.name] = Meaning.Type(@self.type_entry(TypeEntry{
+                        unit, name: sum.name, is_sum: true, fields: [], cases: sum.cases, traits: sum.traits
+                    }, sum.methods))
+                }
+                Item.Conditional { item: type } => {
+                    @self.report(unit, type.lo, type.hi, "a type with a condition is not in the part of Super that this compiler translates")
+                }
+                Item.Extend { item: extension } => {
+                    @self.report(unit, extension.lo, extension.hi, "an extension is not in the part of Super that this compiler translates")
+                }
+                Item.Trait { item: trait_def } => {
+                    @self.no_members(unit, trait_def.members)
+                    for method in trait_def.methods {
+                        if method.body != none {
+                            @self.report(unit, method.lo, method.hi, "a method that a trait gives is not in the part of Super that this compiler translates")
+                        }
+                    }
+                }
+                Item.Note { item: note } => @self.only_hints(unit, note.attributes)
+                Item.Code { item: code } => {
+                    @self.report(unit, code.lo, code.hi, "code that runs at compile time is not in the part of Super that this compiler translates")
+                }
+                else => {}
+            }
+        }
+        own
+    }
+
+    no_members(@self, unit: i64, members: _) {
+        for member in members {
+            @self.report(unit, member.lo, member.hi, "a type or constant of a type is not in the part of Super that this compiler translates")
+        }
+    }
+
+    /// Without the attributes in `HINTS` a program does the same.
+    only_hints(@self, unit: i64, attributes: _) {
+        for attribute in attributes {
+            if !HINTS.contains(attribute.name) {
+                @self.report(unit, attribute.lo, attribute.hi, "`#{attribute.name}` is not in the part of Super that this compiler translates")
+            }
+        }
+    }
+
+    type_entry(@self, type: TypeEntry, methods: _) : i64 {
+        id = len(self.types)
+        for method in methods {
+            type.methods[method.name] = len(self.functions)
+            @self.functions.push(FunctionEntry{unit: type.unit, owner: id, item: method})
+        }
+        @self.types.push(type)
+        id
+    }
+
+    /// Fill in what the names in every file mean, once all files are there.
+    resolve(@self) {
+        for 0..len(self.units) { self.units[it].exports = self.exported(it, {}) }
+        for 0..len(self.units) {
+            unit = self.units[it]
+            scope = {}
+            for pair in unit.imports { scope = self.bring(scope, pair[0], pair[1]) }
+            for name in unit.own { scope[name] = unit.own[name] }
+            unit.scope = scope
+            self.units[it] = unit
+        }
+    }
+
+    /// `scope` with what an import adds to it.
+    bring(self, scope: _, import: Import, units: _) : _ {
+        renamed = {}
+        for pair in import.renames { renamed[pair[0]] = pair[1] }
+        single = len(units) == 1
+        path = import.path
+        for unit in units {
+            name = path_stem(self.units[unit].path)
+            if single { name = import.alias or path[len(path) - 1] }
+            scope[name] = Meaning.Unit(unit)
+            exports = self.units[unit].exports
+            if single && import.names != none {
+                for chosen in import.names {
+                    if exports[chosen] != none { scope[renamed[chosen] or chosen] = exports[chosen] }
+                }
+            } else {
+                for exported in exports { scope[exported] = exports[exported] }
+            }
+        }
+        scope
+    }
+
+    /// What others see of a unit, also through it. `seen` holds the units on the way here.
+    exported(self, id: i64, seen: _) : _ {
+        found = {}
+        if seen["{id}"] == true { return found }
+        seen["{id}"] = true
+        unit = self.units[id]
+        for pair in unit.imports {
+            if pair[0].exported {
+                for source in pair[1] {
+                    passed = self.exported(source, seen)
+                    for name in passed { found[name] = passed[name] }
+                }
+            }
+        }
+        for item in unit.tree.items {
+            name = exported_name(item)
+            if name != "" { found[name] = unit.own[name] }
+        }
+        found
+    }
+}
+
+/// The name that an item gives to other files, or nothing.
+exported_name(entry: Item) : str {
+    when entry {
+        Item.Fn { item } => item.exported ? item.name : ""
+        Item.Bind { item } => item.exported ? item.name : ""
+        Item.Struct { item } => item.exported ? item.name : ""
+        Item.Conditional { item } => item.exported ? item.name : ""
+        Item.Sum { item } => item.exported ? item.name : ""
+        else => ""
+    }
+}
+
+dotted(names: _) : str => names.join(".")

@@ -1,0 +1,179 @@
+//! More laws for `std.db.sql`, next to the locked ones in `sql.law.sr`.
+//!
+//! Quoting, parameter binding, decoding, statements and urls.
+
+/// Text made of the characters that matter to a reader of SQL.
+law_sql_text(xs: _) : str {
+    marks = ["'", "\"", "$", "1", "-", "/", "*", "\n", "`", "a", "é", " "]
+    out = ""
+    for xs { out = out + marks[(it & 65535) % 12] }
+    out
+}
+
+/// What an SQL reader makes of `src`, which starts with the quote `q`: a doubled quote is one
+/// character, a single one ends the text. `{text, rest}`.
+law_sql_read(src: str, q: str) : _ {
+    n = host.sys_str_len(src)
+    text = ""
+    i = 1
+    while i < n {
+        if src[i] == q {
+            if i + 1 >= n || src[i + 1] != q { break }
+            i += 1
+        }
+        text = text + src[i]
+        i += 1
+    }
+    ensure i < n && src[0] == q else { return {text: "unterminated", rest: ""} }
+    {text, rest: src[(i + 1)..n]}
+}
+
+#law("quoted text reads back as the text, and what follows it stays outside")
+sql_quote_reads_back(xs: _, s: str) {
+    for [law_sql_text(xs), s] {
+        got = law_sql_read(sql_quote(it) + "; rest", "'")
+        #assert(got.text == it && got.rest == "; rest")
+        name = law_sql_read(sql_ident(it) + "; rest", "\"")
+        #assert(name.text == it && name.rest == "; rest")
+    }
+}
+
+#law("a path quotes each of its parts, so only its dots separate")
+sql_path_parts(xs: _, ys: _) {
+    a = replace(law_sql_text(xs), ".", "")
+    b = replace(law_sql_text(ys), ".", "")
+    first = law_sql_read(sql_ident_path(a + "." + b), "\"")
+    #assert(first.text == a && first.rest[0] == ".")
+    second = law_sql_read(first.rest[1..host.sys_str_len(first.rest)], "\"")
+    #assert(second.text == b && second.rest == "")
+}
+
+/// The pieces a query is put together from in `sql_bind_replaces_only_parameters`: what is written
+/// and, for parameters `p = ["<$2>", "'b'"]`, what must come out.
+law_sql_pieces() : _ => [
+    ["$1", "<$2>"], ["$2", "'b'"], ["'it''s $1'", "'it''s $1'"], ["\"o'k $2\"", "\"o'k $2\""],
+    ["-- don't $1\n", "-- don't $1\n"], ["/* it's -- $9 */", "/* it's -- $9 */"], [" a - b ", " a - b "],
+    [" x / y * z ", " x / y * z "], ["`it's $1`", "`it's $1`"], ["é", "é"],
+]
+
+#law("bind replaces parameters, and nothing in quotes, comments or the values themselves")
+sql_bind_replaces_only_parameters(xs: _) {
+    query = ""
+    want = ""
+    for xs {
+        piece = law_sql_pieces()[(it & 65535) % 10]
+        // The space keeps `$1` and a digit, or two quotes, from growing together.
+        query = query + piece[0] + " "
+        want = want + piece[1] + " "
+    }
+    #assert((sql_bind(query, ["<$2>", "'b'"]) or "error") == want)
+}
+
+#law("bind accepts exactly the parameter numbers there are")
+sql_bind_checks_numbers(n: i64, count: i64) {
+    ensure n >= 0 && count >= 0 && count <= 12 else { return }
+    params = (0..count).map("<{it + 1}>")
+    want = "error"
+    if n >= 1 && n <= count { want = "a <{n}>;" }
+    #assert((sql_bind("a ${n};", params) or "error") == want)
+    // Larger by 2^64, which must not come round to the same number.
+    #assert((sql_bind("$1844674407370955161{n % 10}", params) or "error") == "error")
+    #assert((sql_bind("$ {n}", params) or "error") == "error")
+}
+
+#law("a digit is worth its distance from zero, and nothing else is a digit")
+sql_digit_values() {
+    wrong = 0
+    for 0..256 {
+        want = it - 48
+        if want < 0 || want > 9 { want = -1 }
+        if sql_digit(host.sys_chr(it)) != want { wrong += 1 }
+    }
+    #assert(wrong == 0)
+}
+
+#law("number literals read back as the number, and a float is never written as an integer")
+sql_numbers_read_back(n: i64, x: f64) {
+    #assert((to_i64(sql_int(n)) or 0) == n)
+    text = sql_float(x)
+    if x - x == 0.0 {
+        #assert((to_f64(text) or -1.0) == x && contains(text, "."))
+    } else {
+        #assert(text == SQL_NULL)
+    }
+    #assert(sql_bool(n > 0) == if n > 0 { "TRUE" } else { "FALSE" })
+}
+
+#law("joined items split again, and their number is counted")
+sql_join_splits(xs: _) {
+    items = xs.map("{it}")
+    n = sql_count(items)
+    #assert(n == host.sys_arr_len(items))
+    text = sql_join(items, ", ")
+    #assert(n > 0 || text == "")
+    #assert(n == 0 || split(text, ", ") == items)
+}
+
+#law("statements keep columns, values and predicate in their places")
+sql_statements(a: i64, b: i64, filtered: bool) {
+    where = ""
+    tail = ""
+    if filtered {
+        where = "id = {a}"
+        tail = " WHERE id = {a}"
+    }
+    #assert(sql_select("t", ["x{a}", "y"], where) == "SELECT x{a}, y FROM t" + tail)
+    #assert(sql_select("t", [], where) == "SELECT * FROM t" + tail)
+    #assert(sql_update("t", ["x", "y"], ["{a}", "{b}"], where) == "UPDATE t SET x = {a}, y = {b}" + tail)
+    #assert(sql_delete("t", where) == "DELETE FROM t" + tail)
+    #assert(sql_insert("t", ["x", "y"], ["{a}", "{b}"]) == "INSERT INTO t (x, y) VALUES ({a}, {b})")
+}
+
+LawRow = {
+    id: i64 = 0
+    name: str = "unnamed"
+}
+
+#law("rows decode in order, and the first that does not fit is named")
+sql_rows_decode(xs: _, bad: i64) {
+    rows = xs.map({id: it, name: "n{it}"})
+    n = host.sys_arr_len(rows)
+    got = sql_decode_rows(LawRow, rows) or err { panic "{err}" }
+    #assert(sql_count(got) == n)
+    for got { #assert(it.id == xs[index] && it.name == "n{xs[index]}") }
+    ensure bad >= 0 && bad < n else { return }
+    for bad..n { rows = host.sys_arr_set(rows, it, {id: "x"}) }
+    why = ""
+    sql_decode_rows(LawRow, rows) or err { why = "{err}" }
+    #assert(why == "row {bad}.id: expected i64, found str")
+}
+
+#law("no part of a password is left in a redacted url, however it was written")
+sql_redacts_passwords(xs: _, s: str) {
+    marks = ["@", ":", "/", "?", "#", "&", "=", "x", "%40", "é"]
+    odd = ""
+    for xs { odd = odd + marks[(it & 65535) % 10] }
+    for [odd, s] {
+        #assert(sql_redact_url("pg://me:" + it + "@db:1/x?a=b") == "pg://me:***@db:1/x?a=b")
+        value = replace(replace(it, "&", ""), "@", "")
+        #assert(sql_redact_url("pg://db/x?a=b&password=" + value + "&c=d") == "pg://db/x?a=b&password=***&c=d")
+        #assert(sql_redact_url("pg://db/x?SslPassword=" + value) == "pg://db/x?SslPassword=***")
+    }
+}
+
+#law("a url without a password is not changed")
+sql_redact_keeps_the_rest(port: i64) {
+    for ["pg://db:{port}/x?user=me&a=b", "pg://me@db:{port}", "db:{port}", "pg://me@db/a:b@c"] {
+        #assert(sql_redact_url(it) == it)
+    }
+}
+
+#law("the first row and value are the first, and without rows the given failure")
+sql_first_of_rows(xs: _) {
+    want = "none"
+    if sql_count(xs) > 0 { want = "{xs[0]}" }
+    row = sql_first(xs.map({n: it}), "none") or err { {n: err} }
+    #assert("{row.n}" == want)
+    value = sql_first_value(xs.map([it, "other"]), "none") or err { err }
+    #assert("{value}" == want)
+}

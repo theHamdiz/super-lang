@@ -1,0 +1,421 @@
+//! std.net.ratelimit — how often something may happen, for one caller or for each of many
+//!
+//! Import with:
+//!   use std.net.ratelimit
+//!
+//! A `Rate` says how many requests come back in what time, and how many may come at once:
+//!
+//!   rate = Rate.new(100, Duration.min(1), 20) or err { … }   // 100 a minute, 20 at once
+//!   limits = KeyedLimiter.new(rate, 100000)
+//!   answer = @limits.take(client_ip, monotonic_ns(), 1)
+//!   if !answer.allowed { … 429 with answer.headers() … }
+//!
+//! `TokenBucket` counts what is left, and `Gcra` (the generic cell rate algorithm) stores the one
+//! moment at which everything will be back. Both give the same answers, to the nanosecond: they
+//! count in whole numbers and keep the rest of every division, so that nothing is lost or gained
+//! however long they run.
+//!
+//! No method looks at a clock. The time is a number of nanoseconds, 0 or more, from a clock that
+//! does not go back, such as `monotonic_ns()`. If it does go back, no time has passed for a
+//! `TokenBucket`, and a `Gcra` waits for at most the time that a full burst takes to come back.
+
+use std.core.collections
+use std.math.core
+use std.sys.time
+
+/// Largest product of numbers in a `Rate`, so that sums of two of them fit an integer.
+RATE_TOP = 4611686018427387903
+
+/// `count` requests come back every `per_ns` nanoseconds, spread evenly, up to `burst` of them.
++Rate = {
+    /// Everything is counted in parts of a request, of which `per` make one and `gain` come back
+    /// each nanosecond, so that `gain / per` is the rate in lowest terms. `new` sets both.
+    gain: i64 = 1
+    /// Parts that make one request.
+    per: i64 = 1000000000
+    /// Requests that may come at once after a pause.
+    burst: i64 = 1
+
+    /// `count` requests for each `per`, and at most `burst` at once. Fails if one of them is not
+    /// above zero, or if `burst` times `per` in nanoseconds exceeds 2^62 after `count` and `per` were
+    /// divided by what they have in common. That is a burst of 50,000 at 1 a day.
+    new(count: i64, per: Duration, burst: i64) : Rate! {
+        ensure count > 0 && per.ns > 0 && burst > 0 else { fail "ratelimit: count, time and burst must be above zero" }
+        common = i_gcd(count, per.ns)
+        gain, unit = count / common, per.ns / common
+        ensure burst <= RATE_TOP / unit && gain <= RATE_TOP / 2 else { fail "ratelimit: a burst of {burst} in {per.ns} ns is too large to count" }
+        .{gain, per: unit, burst}
+    }
+
+    /// `count` requests a second, and as many at once.
+    per_second(count: i64) : Rate! {
+        Rate.new(count, Duration.s(1), count) or err { fail err }
+    }
+
+    /// `count` requests a minute, and as many at once.
+    per_minute(count: i64) : Rate! {
+        Rate.new(count, Duration.min(1), count) or err { fail err }
+    }
+
+    /// Time in which an empty burst comes back whole, rounded up.
+    refill(self) : Duration => Duration.ns(self.wait_for(self.burst * self.per))
+
+    /// Nanoseconds until `parts` have come back, rounded up. None for zero or below.
+    -wait_for(self, parts: i64) : i64 {
+        if parts <= 0 { return 0 }
+        (parts - 1) / self.gain + 1
+    }
+
+    /// The answer for `n` requests when `used` parts of the burst have not come back yet.
+    -decide(self, used: i64, n: i64) : RateDecision {
+        whole = self.burst * self.per
+        if n > self.burst {
+            return RateDecision{allowed: false, limit: self.burst, remaining: (whole - used) / self.per, reset_ns: self.wait_for(used)}
+        }
+        after = used + n * self.per
+        if after > whole {
+            return RateDecision{
+                allowed: false,
+                limit: self.burst,
+                remaining: (whole - used) / self.per,
+                retry_ns: self.wait_for(after - whole),
+                reset_ns: self.wait_for(used)
+            }
+        }
+        RateDecision{
+            allowed: true,
+            limit: self.burst,
+            remaining: (whole - after) / self.per,
+            retry_ns: 0,
+            reset_ns: self.wait_for(after)
+        }
+    }
+}
+
+/// The answer to a request, with what a client may be told.
++RateDecision = {
+    /// May it go on? A request that may not has used nothing.
+    allowed: bool
+    /// Requests that may come at once after a pause.
+    limit: i64
+    /// Single requests that would be allowed right after this one.
+    remaining: i64
+    /// Nanoseconds until the same request is allowed if no other one comes first: 0 if it was, and
+    /// `none` if it never will be, because it is larger than the burst.
+    retry_ns: i64? = none
+    /// Nanoseconds until all requests have come back.
+    reset_ns: i64
+
+    /// `retry_ns` as a duration.
+    retry_after(self) : Duration? {
+        ns = self.retry_ns or return none
+        Duration.ns(ns)
+    }
+
+    /// The response headers `RateLimit-Limit`, `RateLimit-Remaining` and `RateLimit-Reset`, and
+    /// `Retry-After` for a refused request that may be tried again. Times are whole seconds,
+    /// rounded up, so that a client that waits as long is not too early.
+    headers(self) : {str: str} {
+        out: {str: str} = {
+            "RateLimit-Limit": "{self.limit}",
+            "RateLimit-Remaining": "{self.remaining}",
+            "RateLimit-Reset": "{whole_seconds(self.reset_ns)}"
+        }
+        wait = self.retry_ns or -1
+        if !self.allowed && wait >= 0 { out["Retry-After"] = "{whole_seconds(wait)}" }
+        out
+    }
+
+    /// The value of the one-line form of these headers, `RateLimit: "name";r=4;t=30`: what remains,
+    /// and the seconds until all is back. Fails for a name that is not printable ASCII.
+    field(self, name: str) : str! {
+        quoted = rate_quoted(name) or err { fail err }
+        "{quoted};r={self.remaining};t={whole_seconds(self.reset_ns)}"
+    }
+}
+
+/// The value of the header `RateLimit-Policy` for `rate`: `"name";q=20;w=12` says that 20 requests
+/// come back in 12 seconds. Fails for a name that is not printable ASCII.
++rate_policy(name: str, rate: Rate) : str! {
+    quoted = rate_quoted(name) or err { fail err }
+    "{quoted};q={rate.burst};w={whole_seconds(rate.refill().ns)}"
+}
+
+whole_seconds(ns: i64) : i64 => ns / 1000000000 + (ns % 1000000000 > 0 ? 1 : 0)
+
+/// `name` in double quotes, as header fields write a text.
+rate_quoted(name: str) : str! {
+    out = "\""
+    for host.sys_str_to_bytes(name) {
+        ensure it >= 32 && it < 127 else { fail "ratelimit: a policy name must be printable ASCII" }
+        if it == 34 || it == 92 { out += "\\" }
+        out += host.sys_chr(it)
+    }
+    out + "\""
+}
+
+/// A bucket that holds `burst` requests at most. Each one takes a token, and tokens come back at the
+/// rate. The fields are its whole state, for a program that keeps it somewhere else.
++TokenBucket = {
+    /// What comes back, and how much fits.
+    rate: Rate
+    /// Parts of the burst that were missing at `at_ns`. Counting what is missing makes 0 a full
+    /// bucket.
+    used: i64 = 0
+    /// The last time at which something was taken.
+    at_ns: i64 = 0
+
+    /// A full bucket.
+    new(rate: Rate) : TokenBucket => .{rate}
+
+    /// The parts still missing at `now_ns`.
+    -used_at(self, now_ns: i64) : i64 {
+        passed = now_ns - self.at_ns
+        if passed <= 0 { return self.used }
+        // Compared before it is multiplied, since a long pause times the rate may not fit.
+        if passed >= self.rate.wait_for(self.used) { 0 } else { self.used - passed * self.rate.gain }
+    }
+
+    /// Ask for `n` requests at once, and take them if the answer is yes. An `n` of 0 or below takes
+    /// nothing and is always allowed.
+    take(@self, now_ns: i64, n: i64) : RateDecision {
+        answer = self.peek(now_ns, n)
+        if answer.allowed {
+            self.used = self.used_at(now_ns) + (n > 0 ? n * self.rate.per : 0)
+            if now_ns > self.at_ns { self.at_ns = now_ns }
+        }
+        answer
+    }
+
+    /// The answer that `take` would give, without taking anything.
+    peek(self, now_ns: i64, n: i64) : RateDecision => self.rate.decide(self.used_at(now_ns), n > 0 ? n : 0)
+}
+
+/// The generic cell rate algorithm: the same limit with a state of one moment, the one at which all
+/// requests will have come back. The fields are its whole state, for a program that keeps it
+/// somewhere else.
++Gcra = {
+    /// What comes back, and how much at once.
+    rate: Rate
+    /// The moment at which nothing is missing any more.
+    full_ns: i64 = 0
+    /// What is to be added to it, in parts of a nanosecond of which `rate.gain` make one.
+    full_part: i64 = 0
+
+    /// Nothing used.
+    new(rate: Rate) : Gcra => .{rate}
+
+    /// Ask for `n` requests at once, and take them if the answer is yes. An `n` of 0 or below takes
+    /// nothing and is always allowed.
+    take(@self, now_ns: i64, n: i64) : RateDecision {
+        count = n > 0 ? n : 0
+        used = self.used_at(now_ns)
+        answer = self.rate.decide(used, count)
+        if answer.allowed && count > 0 {
+            parts = used + count * self.rate.per
+            self.full_ns = now_ns + parts / self.rate.gain
+            self.full_part = parts % self.rate.gain
+        }
+        answer
+    }
+
+    /// The answer that `take` would give, without taking anything.
+    peek(self, now_ns: i64, n: i64) : RateDecision => self.rate.decide(self.used_at(now_ns), n > 0 ? n : 0)
+
+    /// Is everything back? Then this is no different from a new one.
+    idle(self, now_ns: i64) : bool => self.used_at(now_ns) == 0
+
+    /// The parts of the burst still missing at `now_ns`.
+    -used_at(self, now_ns: i64) : i64 {
+        if now_ns > self.full_ns { return 0 }
+        whole = self.rate.burst * self.rate.per
+        ahead = self.full_ns - now_ns
+        // More than a whole burst can only be missing if the time went back.
+        if ahead > whole / self.rate.gain { return whole }
+        used = ahead * self.rate.gain + self.full_part
+        if used > whole { whole } else { used }
+    }
+}
+
+/// A limit for each key: a client address, a user, an API key.
+///
+/// Keys that have not been used for as long as a burst takes to come back are forgotten, which
+/// changes no answer. If more than `max_keys` are in use at the same time, the half that is nearest
+/// to that point is forgotten too, and each of these starts again with a full burst: memory stays
+/// bounded, at the price of being more generous than the rate.
++KeyedLimiter = {
+    -rate: Rate
+    -max_keys: i64
+    -keys: Dict[str, Gcra]
+    /// Look for idle keys when there are this many.
+    -sweep_at: i64
+
+    /// Limits of `rate` for up to `max_keys` keys, at least 2.
+    new(rate: Rate, max_keys: i64) : KeyedLimiter {
+        most = max_keys < 2 ? 2 : max_keys
+        KeyedLimiter{rate, max_keys: most, keys: Dict[str, Gcra].new(), sweep_at: most < 64 ? most : 64}
+    }
+
+    /// Ask for `n` requests of `key`, and take them if the answer is yes. Costs the same for every
+    /// key; now and then a call also removes the idle ones.
+    take(@self, key: str, now_ns: i64, n: i64) : RateDecision {
+        limit = self.keys.get(key) or {
+            if self.keys.len() >= self.sweep_at { @self.sweep(now_ns) }
+            Gcra.new(self.rate)
+        }
+        answer = @limit.take(now_ns, n)
+        // A key that has used nothing needs no memory.
+        if answer.allowed && n > 0 { _ = @self.keys.put(key, limit) }
+        answer
+    }
+
+    /// The answer that `take` would give, without taking anything.
+    peek(self, key: str, now_ns: i64, n: i64) : RateDecision {
+        limit = self.keys.get(key) or Gcra.new(self.rate)
+        limit.peek(now_ns, n)
+    }
+
+    /// How many keys are remembered.
+    len(self) : i64 => self.keys.len()
+
+    /// Give `key` its full burst back. Was it remembered?
+    reset(@self, key: str) : bool => @self.keys.remove(key) != none
+
+    /// Forget all idle keys now. `take` does this on its own.
+    sweep(@self, now_ns: i64) {
+        busy = self.keys.keys().keep(|key| => !self.limit_of(key).idle(now_ns))
+        if len(busy) >= self.max_keys {
+            order = busy.sorted_by(|a, b| => self.limit_of(a).full_ns > self.limit_of(b).full_ns)
+            busy = order.take(self.max_keys / 2)
+        }
+        kept = Dict[str, Gcra].new()
+        for key in busy { _ = @kept.put(key, self.limit_of(key)) }
+        self.keys = kept
+        next = len(busy) * 2
+        self.sweep_at = next > self.max_keys ? self.max_keys : next < 64 && self.max_keys >= 64 ? 64 : next < 2 ? 2 : next
+    }
+
+    -limit_of(self, key: str) : Gcra => self.keys.get(key) or Gcra.new(self.rate)
+}
+
+// --- tests ----------------------------------------------------------------------
+
+/// A rate that a test knows to be fine.
+rate_of(count: i64, per: Duration, burst: i64) : Rate => Rate.new(count, per, burst) or Rate{}
+
+test "a burst goes through, the next one waits, and time brings requests back" {
+    ms = 1000000
+    bucket = TokenBucket.new(rate_of(10, Duration.s(1), 3))
+    for left in [2, 1, 0] {
+        answer = @bucket.take(5 * ms, 1)
+        #assert(answer.allowed)
+        assert_eq(answer.remaining, left)
+    }
+    refused = @bucket.take(5 * ms, 1)
+    #assert(!refused.allowed)
+    assert_eq(refused.retry_ns, 100 * ms)
+    assert_eq(refused.retry_after(), Duration.ms(100))
+    assert_eq(refused.reset_ns, 300 * ms)
+    // A refused request uses nothing, and one nanosecond too early is too early.
+    #assert(!@bucket.take(105 * ms - 1, 1).allowed)
+    #assert(@bucket.take(105 * ms, 1).allowed)
+    #assert(!@bucket.take(105 * ms, 1).allowed)
+    assert_eq(bucket.peek(1000 * ms, 0).remaining, 3)
+    #assert(@bucket.take(1000 * ms, 3).allowed)
+    #assert(!@bucket.take(1000 * ms, 1).allowed)
+}
+
+test "rates that do not divide evenly lose nothing" {
+    // 7 in 3 ns: after 3,000,000 ns exactly 7,000,000 have come back.
+    for burst in [1, 5] {
+        bucket, gcra = TokenBucket.new(rate_of(7, Duration.us(3), burst)), Gcra.new(rate_of(7, Duration.us(3), burst))
+        taken = 0
+        for now in 0..30000 {
+            a, b = @bucket.take(now, 1), @gcra.take(now, 1)
+            if a != b { assert_eq(a, b) }
+            if a.allowed { taken += 1 }
+        }
+        // 29,999 ns bring back 69.99, and the burst was there from the start.
+        assert_eq(taken, burst + 69)
+    }
+}
+
+test "requests larger than the burst are never allowed" {
+    gcra = Gcra.new(rate_of(1, Duration.s(1), 5))
+    answer = @gcra.take(0, 6)
+    #assert(!answer.allowed && answer.retry_ns == none && answer.retry_after() == none)
+    #assert(!answer.headers().has("Retry-After"))
+    assert_eq(answer.remaining, 5)
+    #assert(@gcra.take(0, 5).allowed && !gcra.idle(4999999999) && gcra.idle(5000000000))
+    #assert(@gcra.take(0, 0).allowed && @gcra.take(0, -3).allowed)
+    assert_eq(@gcra.take(0, 5).retry_ns, 5000000000)
+}
+
+test "a clock that goes back does not lock anybody out for long" {
+    late = 9000000000000000000
+    bucket, gcra = TokenBucket.new(rate_of(1, Duration.s(1), 2)), Gcra.new(rate_of(1, Duration.s(1), 2))
+    #assert(@bucket.take(late, 2).allowed && @gcra.take(late, 2).allowed)
+    assert_eq(bucket.peek(0, 1).retry_ns, 1000000000)
+    assert_eq(gcra.peek(0, 1).retry_ns, 1000000000)
+    assert_eq(gcra.peek(0, 0).reset_ns, 2000000000)
+}
+
+test "rates that cannot be counted are refused" {
+    #assert_err(Rate.new(0, Duration.s(1), 1), "ratelimit: count, time and burst must be above zero")
+    #assert_err(Rate.new(1, Duration.s(0), 1))
+    #assert_err(Rate.new(1, Duration.s(1), 0))
+    #assert_err(Rate.new(-5, Duration.s(-1), 1))
+    #assert_err(Rate.new(1, Duration.min(1440), 60000))
+    #assert((Rate.new(1, Duration.min(1440), 50000) or Rate{}).burst == 50000)
+    #assert((Rate.per_second(1000000) or Rate{}).refill() == Duration.s(1))
+    #assert((Rate.per_minute(60) or Rate{}).refill() == Duration.min(1))
+    #assert_err(Rate.per_second(0))
+    #assert_err(Rate.per_minute(-1))
+}
+
+test "headers for a client" {
+    rate = rate_of(1, Duration.s(2), 4)
+    gcra = Gcra.new(rate)
+    ok = @gcra.take(0, 3)
+    assert_eq(ok.headers(), {"RateLimit-Limit": "4", "RateLimit-Remaining": "1", "RateLimit-Reset": "6"})
+    // 5.5 seconds are left, and 1.5 until two are there again.
+    no = @gcra.take(500000000, 2)
+    assert_eq(no.headers(), {"RateLimit-Limit": "4", "RateLimit-Remaining": "1", "RateLimit-Reset": "6", "Retry-After": "2"})
+    assert_eq(no.field("default") or "?", "\"default\";r=1;t=6")
+    assert_eq(rate_policy("a\"b\\", rate) or "?", "\"a\\\"b\\\\\";q=4;w=8")
+    #assert_err(rate_policy("naïve", rate))
+    #assert_err(no.field("a\nb"))
+}
+
+test "each key has its own limit, and idle ones are forgotten" {
+    second = 1000000000
+    limits = KeyedLimiter.new(rate_of(1, Duration.s(1), 2), 1000)
+    #assert(@limits.take("a", 0, 2).allowed && !@limits.take("a", 0, 1).allowed)
+    #assert(@limits.take("b", 0, 1).allowed && limits.peek("b", 0, 1).allowed)
+    #assert(!limits.peek("a", 0, 1).allowed && limits.peek("c", 0, 2).allowed)
+    assert_eq(limits.len(), 2)
+    #assert(@limits.reset("a") && !@limits.reset("a") && @limits.take("a", 0, 2).allowed)
+    allowed = 0
+    // One new key each second, each busy for a second: there are never many.
+    for 0..5000 {
+        if @limits.take("k{it}", it * second, 1).allowed { allowed += 1 }
+    }
+    assert_eq(allowed, 5000)
+    #assert(limits.len() <= 64)
+    @limits.sweep(6000 * second)
+    assert_eq(limits.len(), 0)
+}
+
+test "too many busy keys at once do not fill the memory" {
+    for max in [1, 2, 3, 10, 100] {
+        limits = KeyedLimiter.new(rate_of(1, Duration.min(1), 1), max)
+        most = 0
+        for 0..1000 {
+            _ = @limits.take("k{it}", it, 1)
+            if limits.len() > most { most = limits.len() }
+        }
+        assert_eq(most, max < 2 ? 2 : max)
+        // The last one is remembered.
+        #assert(!limits.peek("k999", 1000, 1).allowed)
+    }
+}

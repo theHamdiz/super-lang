@@ -1,0 +1,298 @@
+//! Contracts of functions. What `#requires(…)` says is checked at the start of a call. From
+//! `#ensures(…)` comes a law beside the function, `name.contract`: for all arguments that meet the
+//! requirements, the call ends and the conditions hold for its `result`.
+
+use std.core.str
+use lexer
+use tree
+
+/// In front of the name of an `@` parameter: its value before the call.
+BEFORE = "old_"
+
+/// A function with its contract built in, the law about it, and what is wrong with the contract.
++Agreed = {
+    function: Function
+    law: Function?
+    problem: str?
+    lo: i64 = 0
+    hi: i64 = 0
+}
+
+/// A law needs values. That of generic code is about `i64`, which has every trait of the language
+/// itself: `i64` for every type parameter, `Box[i64]` for `Box`.
++Integers = {
+    /// The names of the type parameters are the keys.
+    names: _ = {}
+    /// The generic type that the function belongs to, and how many parameters it has.
+    type: str = ""
+    type_count: i64 = 0
+    /// The generic function itself.
+    function: str = ""
+    function_count: i64 = 0
+
+    /// Is there anything to replace?
+    needed(self) : bool => self.type != "" || self.function != "" || len(self.names) > 0
+
+    args(self, count: i64, lo: i64, hi: i64) : _ {
+        [TypeExpr{kind: TypeKind.Named("i64"), lo, hi}; count]
+    }
+
+    /// The type `name`.
+    named(self, name: str, lo: i64, hi: i64) : TypeKind {
+        if self.names[name] == true { return TypeKind.Named("i64") }
+        if name == self.type && name != "" { return TypeKind.Apply(name, self.args(self.type_count, lo, hi)) }
+        TypeKind.Named(name)
+    }
+
+    in_type(self, type: TypeExpr) : TypeExpr {
+        type.kind = when type.kind {
+            TypeKind.Named { name } => self.named(name, type.lo, type.hi)
+            TypeKind.Path { names } => TypeKind.Path(names)
+            TypeKind.Optional { inner } => TypeKind.Optional(self.in_type(inner))
+            TypeKind.Fallible { inner } => TypeKind.Fallible(self.in_type(inner))
+            TypeKind.Chan { inner } => TypeKind.Chan(self.in_type(inner))
+            TypeKind.Quoted { inner } => TypeKind.Quoted(self.in_type(inner))
+            TypeKind.Type => TypeKind.Type
+            TypeKind.Apply { name, args } => {
+                changed = []
+                for arg in args { @changed.push(self.in_type(arg)) }
+                TypeKind.Apply(name, changed)
+            }
+            TypeKind.Member { of, name } => TypeKind.Member(self.in_type(of), name)
+            TypeKind.List { item } => TypeKind.List(self.in_type(item))
+            TypeKind.Map { key, value } => TypeKind.Map(self.in_type(key), self.in_type(value))
+        }
+        type
+    }
+
+    /// `Box[i64].new(3)` for `Box.new(3)`. What is inside of `expr` has been looked at.
+    in_value(self, expr: Expr) : Expr {
+        count = when expr.kind {
+            ExprKind.Struct { module: _, name, fields: _ } => self.count_of_type(name or "")
+            ExprKind.Case { sum, name: _, args: _ } => self.count_of_type(sum)
+            ExprKind.Method { base, name: _, args: _ } => self.count_of_type(plain_name(base))
+            ExprKind.Field { base, name: _ } => self.count_of_type(plain_name(base))
+            ExprKind.Call { callee, args: _, fill: _ } => {
+                name = plain_name(callee)
+                name != "" && name == self.function ? self.function_count : 0
+            }
+            else => 0
+        }
+        if count == 0 { return expr }
+        lo = expr.lo
+        hi = expr.hi
+        Expr{kind: ExprKind.Applied(self.args(count, lo, hi), expr), lo, hi}
+    }
+
+    count_of_type(self, name: str) : i64 => name != "" && name == self.type ? self.type_count : 0
+}
+
+plain_name(expr: Expr) : str {
+    when expr.kind {
+        ExprKind.Name { name } => name
+        else => ""
+    }
+}
+
+/// The traits of the language itself.
+CORE_TRAITS = {
+    Display: true, Debug: true, ToString: true, Eq: true, Ord: true, Hash: true, Clone: true, Copy: true, Default: true, From: true, Into: true, AsRef: true, Borrow: true, Iter: true, Add: true, Sub: true, Mul: true, Div: true, Rem: true, Neg: true, Not: true, Index: true, Error: true, Drop: true, AssociativeReducer: true, Iterable: true, ParIterable: true
+}
+
+/// What to put for the type parameters of `function`, a method of a type with the parameters `of`.
++integers(function: Function, of: _) : Integers {
+    found = Integers{}
+    for param in of + function.generics { found.names[param.name] = true }
+    if len(of) > 0 {
+        found.type = function.owner or ""
+        found.type_count = len(of)
+    }
+    if len(function.generics) > 0 && function.owner == none {
+        found.function = function.name
+        found.function_count = len(function.generics)
+    }
+    found
+}
+
+/// Why there can be no law about `i64`, or nothing.
+too_special(function: Function, of: _) : str? {
+    for param in of + function.generics {
+        for bound in param.bounds {
+            if CORE_TRAITS[bound] != true {
+                return "`#ensures` in generic code is checked for `i64`, which has no `{bound}`; write a `#law` about a type that has it"
+            }
+        }
+    }
+    none
+}
+
+/// `raw` as one line, with single spaces.
++on_single_line(raw: str) : str {
+    words = []
+    for word in split(replace(replace(replace(raw, "\n", " "), "\t", " "), "\r", " "), " ") {
+        if word != "" { @words.push(word) }
+    }
+    words.join(" ")
+}
+
+/// Build the contract into `function`, a method of a type with the parameters `of`. `about` has
+/// the attributes as the law needs them. `taken` holds the names of the laws so far: functions
+/// of one name differ in their parameters only.
++agreed(function: Function, of: _, about: _, @taken: _) : Agreed {
+    requires = function.attributes.keep(it.name == "requires")
+    ensures = function.attributes.keep(it.name == "ensures")
+    contract = function.attributes.keep(it.name == "requires" || it.name == "ensures")
+    if len(contract) == 0 { return Agreed{function, law: none, problem: none} }
+    // The law sees the function as it was written, and calls the one with the checks.
+    written = function
+    function.attributes = function.attributes.keep(it.name != "requires" && it.name != "ensures")
+    lines = [function.docs].keep(it != "")
+    for attribute in contract { @lines.push("`#" + attribute.raw + "`") }
+    function.docs = lines.join("\n")
+    if len(requires) > 0 { function.body = checked(function, requires) }
+    if len(ensures) == 0 { return Agreed{function, law: none, problem: none} }
+    for param in written.params {
+        problem = unclear(written, param)
+        if problem != none { return Agreed{function, law: none, problem, lo: param.lo, hi: param.hi} }
+    }
+    first = contract[0]
+    problem = too_special(written, of)
+    if problem != none { return Agreed{function, law: none, problem, lo: first.lo, hi: first.hi} }
+    values = integers(written, of)
+    for i in 0..len(written.params) { written.params[i].type = values.in_type(written.params[i].type) }
+    requires = about.keep(it.name == "requires")
+    ensures = about.keep(it.name == "ensures")
+    Agreed{function, law: law(written, values, requires, ensures, first, @taken), problem: none}
+}
+
+/// Every contract has a condition; this stands for one that is missing.
+no_condition(attribute: Attribute) : Expr => Expr{kind: ExprKind.Bool(false), lo: attribute.lo, hi: attribute.hi}
+
+/// Why `#ensures` cannot speak about `param`, or nothing.
+unclear(function: Function, param: Param) : str? {
+    name = param.name
+    is_type = when param.type.kind {
+        TypeKind.Type => true
+        else => false
+    }
+    if param.comptime || is_type { return "`#ensures` cannot speak about the compile-time parameter `{name}`" }
+    if name == "result" { return "`result` is the returned value in `#ensures`; name the parameter differently" }
+    if name == function.name && function.owner == none {
+        return "`#ensures` needs a parameter name other than that of the function, `{name}`"
+    }
+    for other in function.params {
+        if other.changes && name == BEFORE + other.name {
+            return "`{name}` is `{other.name}` before the call in `#ensures`; name the parameter differently"
+        }
+    }
+    none
+}
+
+/// The body with the requirements in front.
+checked(function: Function, requires: _) : Body {
+    stmts = []
+    for attribute in requires {
+        cond = attribute.cond or no_condition(attribute)
+        message = Expr{
+            kind: ExprKind.Text(escaped("{function.name}: {attribute.raw} is false")), lo: cond.lo, hi: cond.hi
+        }
+        panics = Stmt{kind: StmtKind.Panic(message), lo: cond.lo, hi: cond.hi}
+        otherwise = Block{stmts: [panics], lo: cond.lo, hi: cond.hi}
+        @stmts.push(Stmt{kind: StmtKind.Ensure(cond, otherwise), lo: cond.lo, hi: cond.hi})
+    }
+    when function.body {
+        Body.Value { value } => {
+            @stmts.push(Stmt{kind: StmtKind.Value(value), lo: value.lo, hi: value.hi})
+            block = Block{stmts, lo: value.lo, hi: value.hi}
+            Body.Value(Expr{kind: ExprKind.Block(block), lo: value.lo, hi: value.hi})
+        }
+        Body.Steps { block } => Body.Steps(Block{stmts: stmts + block.stmts, lo: block.lo, hi: block.hi})
+    }
+}
+
+law(function: Function, values: Integers, requires: _, ensures: _, first: Attribute, @taken: _) : Function {
+    lo = first.lo
+    hi = first.hi
+    params = []
+    body = []
+    args = []
+    for param in function.params {
+        value = Expr{kind: ExprKind.Name(param.name), lo, hi}
+        if param.changes {
+            old = param
+            old.changes = false
+            old.name = BEFORE + param.name
+            @params.push(old)
+            @body.push(bound(param.name, Expr{kind: ExprKind.Name(old.name), lo, hi}, lo, hi))
+            value = Expr{kind: ExprKind.Unary("@", value), lo, hi}
+        } else {
+            @params.push(param)
+        }
+        @args.push(value)
+    }
+    then = [bound("result", values.in_value(call(function, args, lo, hi)), lo, hi)]
+    for attribute in ensures {
+        cond = attribute.cond or no_condition(attribute)
+        // `!` accepts a bool only.
+        broken = Expr{kind: ExprKind.Unary("!", cond), lo: cond.lo, hi: cond.hi}
+        no = Expr{kind: ExprKind.Bool(false), lo: cond.lo, hi: cond.hi}
+        callee = Expr{kind: ExprKind.Name("assert_eq"), lo: cond.lo, hi: cond.hi}
+        test = Expr{kind: ExprKind.Call(callee, [broken, no], false), lo: cond.lo, hi: cond.hi}
+        @then.push(Stmt{kind: StmtKind.Value(test), lo: cond.lo, hi: cond.hi})
+    }
+    if len(requires) > 0 {
+        test = requires[0].cond or no_condition(first)
+        for attribute in requires.skip(1) {
+            test = Expr{kind: ExprKind.Binary("&&", test, attribute.cond or no_condition(first)), lo, hi}
+        }
+        test = Expr{kind: ExprKind.If(test, Block{stmts: then, lo, hi}, none), lo, hi}
+        then = [Stmt{kind: StmtKind.Value(test), lo, hi}]
+    }
+    body = body + then
+    owner = function.owner == none ? "" : "{function.owner}."
+    Function{
+        exported: false, name: unused(owner + function.name + ".contract", @taken), owner: none, params,
+        result: none, body: Body.Steps(Block{stmts: body, lo, hi}),
+        attributes: [Attribute{name: "law", args: [], raw: "law", lo, hi}], lo, hi
+    }
+}
+
+/// `function(args)`, for a method `self.function(args)`.
+call(function: Function, args: _, lo: i64, hi: i64) : Expr {
+    if function.owner == none {
+        return Expr{kind: ExprKind.Call(Expr{kind: ExprKind.Name(function.name), lo, hi}, args, false), lo, hi}
+    }
+    if len(function.params) == 0 || function.params[0].name != "self" {
+        // `Account.open(id)`: a function in the type, without a value of it.
+        owner = Expr{kind: ExprKind.Name(function.owner or ""), lo, hi}
+        return Expr{kind: ExprKind.Method(owner, function.name, args), lo, hi}
+    }
+    receiver = Expr{kind: ExprKind.Name("self"), lo, hi}
+    whole = Expr{kind: ExprKind.Method(receiver, function.name, args.skip(1)), lo, hi}
+    function.params[0].changes ? Expr{kind: ExprKind.Unary("@", whole), lo, hi} : whole
+}
+
+bound(name: str, value: Expr, lo: i64, hi: i64) : Stmt =>
+    Stmt{kind: StmtKind.Bind(Binding{name, type: none, value, lo, hi}), lo, hi}
+
+unused(name: str, @taken: _) : str {
+    unique = name
+    number = 1
+    while taken[unique] == true {
+        number += 1
+        unique = "{name}{number}"
+    }
+    taken[unique] = true
+    unique
+}
+
+test "the text of a condition is one line" {
+    assert_eq(on_single_line("a  >\n\t 0"), "a > 0")
+}
+
+test "the names of laws differ" {
+    taken = {}
+    assert_eq(unused("f.contract", @taken), "f.contract")
+    assert_eq(unused("f.contract", @taken), "f.contract2")
+    assert_eq(unused("f.contract", @taken), "f.contract3")
+}

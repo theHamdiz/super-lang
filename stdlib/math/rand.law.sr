@@ -1,0 +1,276 @@
+//! Laws for `std.math.rand`: published vectors, one sequence per seed, ranges that are kept and
+//! evenly filled, jumps that land where drawing would, and point sets that are balanced.
+
+law_sorted(a: _) : _ {
+    s = a
+    for i in 1..host.sys_arr_len(s) {
+        j = i
+        while j > 0 && s[j] < s[j - 1] {
+            t = s[j]
+            s[j] = s[j - 1]
+            s[j - 1] = t
+            j -= 1
+        }
+    }
+    s
+}
+
+law_sobol(d: i64) : Sobol {
+    s = Sobol.new(d) or panic "dimension"
+    s
+}
+
+#law("Philox4x32-10 gives the published vectors")
+rand_vectors() {
+    // Random123, kat_vectors: zero, all ones, and the digits of pi.
+    ones = 0xFFFFFFFF
+    #assert(philox4x32_10(0, 0, 0, 0, 0, 0) == [0x6627E8D5, 0xE169C58D, 0xBC57AC4C, 0x9B00DBD8])
+    #assert(philox4x32_10(ones, ones, ones, ones, ones, ones) == [0x408F276D, 0x41C83B0E, 0xA20BC7C6, 0x6D5451FD])
+    #assert(philox4x32_10(0x243F6A88, 0x85A308D3, 0x13198A2E, 0x03707344, 0xA4093822, 0x299F31D0) == [0xD16CFE09, 0x94FDCCEB, 0x5001E420, 0x24126EA1])
+}
+
+#law("the two halves of a 32-bit product")
+rand_mul(i: i64, j: i64) {
+    // The text sends the law to the fuzzer: generators are too deep for the solver.
+    ensure host.sys_str_len("{i}") > 0 else { return }
+    a = i & 0x7FFFFFFF
+    b = j & PHILOX_MASK
+    // 31 by 32 bits still fit an integer; one more bit is one more `b`.
+    #assert(philox_mulhi(a, b) == (a * b) >>> 32 && philox_mullo(a, b) == ((a * b) & PHILOX_MASK))
+    #assert(philox_mullo(a + 0x80000000, b) == ((philox_mullo(a, b) + (b << 31)) & PHILOX_MASK))
+}
+
+#law("MRG32k3a follows its two recurrences and stays in range")
+rand_recurrence(seed: i64) {
+    r = Rng.new(seed)
+    words = [r.a0, r.a1, r.a2, r.b0, r.b1, r.b2]
+    for 1..6 { #assert(words[it] == (words[it - 1] * 48271) % 2147483647 + 1) }
+    #assert(Rng.new(0).a0 == 48272 && Rng.new(-7) == Rng.new(7))
+    x = [r.a0, r.a1, r.a2]
+    y = [r.b0, r.b1, r.b2]
+    q = r
+    wrong = 0
+    for 0..20 {
+        v = @r.next()
+        // The remainders are taken of non-negative numbers here.
+        a = (1403580 * x[it + 1] + 810728 * (4294967087 - x[it])) % 4294967087
+        b = (527612 * y[it + 2] + 1370589 * (4294944443 - y[it])) % 4294944443
+        x = host.sys_arr_push(x, a)
+        y = host.sys_arr_push(y, b)
+        if v < 1 || v > RNG_M1 || (v - (a - b)) % RNG_M1 != 0 { wrong += 1 }
+        f = @q.float()
+        if f <= 0.0 || f >= 1.0 { wrong += 1 }
+    }
+    #assert(wrong == 0)
+}
+
+#law("one seed is one sequence, and neighbouring seeds and streams are different ones")
+rand_seeds(seed: i64, stream: i64) {
+    ensure seed < 9223372036854775807 && stream < 9223372036854775807 && host.sys_str_len("{seed}") > 0 else { return }
+    a = Rng.new(seed)
+    b = Rng.new(seed)
+    p = Philox4x32.with_stream(seed, stream)
+    q = Philox4x32.new(seed).substream(stream)
+    c = Philox4x32.with_stream(seed + 1, stream)
+    d = Philox4x32.with_stream(seed, stream + 1)
+    same = 0
+    for 0..12 {
+        u = @a.next()
+        v = @p.next()
+        #assert(u == @b.next() && v == @q.next())
+        if v == @c.next() { same += 1 }
+        if v == @d.next() { same += 1 }
+    }
+    #assert(same < 2)
+}
+
+#law("a stream is a function of its position: seek, skip, block and float agree with drawing")
+rand_position(seed: i64, stream: i64, k: i64) {
+    ensure host.sys_str_len("{seed}") > 0 else { return }
+    n = k & 63
+    p = Philox4x32.with_stream(seed, stream)
+    drawn = []
+    for 0..80 { drawn = host.sys_arr_push(drawn, @p.next()) }
+    #assert(p.position() == 80)
+    q = Philox4x32.with_stream(seed, stream)
+    @q.seek(n)
+    #assert(q.position() == n && @q.next() == drawn[n])
+    @q.skip(9)
+    #assert(q.position() == n + 10 && @q.next() == drawn[n + 10])
+    #assert(philox_block(seed, stream, n / 4)[n % 4] == drawn[n])
+    @q.seek(2 * (n / 2))
+    f = @q.float()
+    #assert(f >= 0.0 && f < 1.0 && philox_float(seed, stream, n / 2) == f)
+    at = 2 * (n / 2)
+    #assert(f == host.sys_to_float((drawn[at] >>> 5) * 67108864 + (drawn[at + 1] >>> 6)) / 9007199254740992.0)
+    @q.seek(n)
+    #assert(@q.wide() == drawn[n] * 2147483648 + drawn[n + 1] / 2)
+}
+
+#law("a range holds every value it gives, also when its size does not fit an integer")
+rand_ranges(seed: i64, lo: i64, hi: i64) {
+    ensure host.sys_str_len("{seed}") > 0 else { return }
+    r = Rng.new(seed)
+    p = Philox4x32.new(seed)
+    wrong = 0
+    for 0..8 {
+        a = @r.range(lo, hi)
+        b = @p.range(lo, hi)
+        if hi <= lo && (a != lo || b != lo) { wrong += 1 }
+        if hi > lo && (a < lo || a >= hi || b < lo || b >= hi) { wrong += 1 }
+        c = @r.float_range(-2.5, 7.0)
+        d = @p.float_range(-2.5, 7.0)
+        if c < -2.5 || c >= 7.0 || d < -2.5 || d >= 7.0 { wrong += 1 }
+        t = @r.roll(3, 6)
+        if t < 3 || t > 18 || @r.chance(0.0) || !@r.chance(1.0) || @p.chance(0.0) || !@p.chance(1.0) { wrong += 1 }
+    }
+    #assert(wrong == 0)
+}
+
+#law("ranges are filled evenly, small ones and ones near the size of a draw")
+rand_even(seed: i64, k: i64) {
+    ensure host.sys_str_len("{seed}") > 0 else { return }
+    r = Rng.new(seed)
+    p = Philox4x32.new(seed)
+    // From 2 values to 6e18; the lower half must get half of the draws.
+    half = 1 << ((k & 63) % 62)
+    half = half + half / 2
+    low = 0
+    other = 0
+    for 0..400 {
+        if @r.range(0, 2 * half) < half { low += 1 }
+        if @p.range(0, 2 * half) < half { other += 1 }
+    }
+    // Seven standard deviations.
+    #assert(low > 130 && low < 270 && other > 130 && other < 270)
+}
+
+#law("shuffles and samples are permutations and choices without repeats")
+rand_shuffles(ks: _, seed: i64, k: i64) {
+    r = Rng.new(seed)
+    p = Philox4x32.new(seed)
+    #assert(law_sorted(@r.shuffle(ks)) == law_sorted(ks) && law_sorted(@p.shuffle(ks)) == law_sorted(ks))
+    n = host.sys_arr_len(ks)
+    take = k & 15
+    s = law_sorted(@r.sample(n, take))
+    #assert(host.sys_arr_len(s) == (take < n ? take : n))
+    wrong = 0
+    for 0..host.sys_arr_len(s) {
+        if s[it] < 0 || s[it] >= n || (it > 0 && s[it] == s[it - 1]) { wrong += 1 }
+    }
+    #assert(wrong == 0)
+    if n > 0 {
+        v = @r.pick(ks)
+        found = false
+        for ks { if it == v { found = true } }
+        #assert(found)
+    }
+}
+
+#law("a shuffle of three takes each of the six orders equally often")
+rand_shuffle_even(seed: i64) {
+    ensure host.sys_str_len("{seed}") > 0 else { return }
+    r = Rng.new(seed)
+    p = Philox4x32.new(seed)
+    a = host.sys_arr_new(9, 0)
+    b = host.sys_arr_new(9, 0)
+    for 0..300 {
+        s = @r.shuffle([0, 1, 2])
+        t = @p.shuffle([0, 1, 2])
+        a[s[0] * 3 + s[1]] = a[s[0] * 3 + s[1]] + 1
+        b[t[0] * 3 + t[1]] = b[t[0] * 3 + t[1]] + 1
+    }
+    wrong = 0
+    for [1, 2, 3, 5, 6, 7] { if a[it] < 8 || a[it] > 95 || b[it] < 8 || b[it] > 95 { wrong += 1 } }
+    #assert(wrong == 0)
+}
+
+#law("weighted picks never take weight zero and follow the shares")
+rand_weighted(seed: i64) {
+    ensure host.sys_str_len("{seed}") > 0 else { return }
+    r = Rng.new(seed)
+    hits = [0, 0, 0, 0]
+    for 0..400 {
+        k = @r.weighted([0.0, 1.0, 0.0, 3.0])
+        hits[k] = hits[k] + 1
+    }
+    #assert(hits[0] == 0 && hits[2] == 0 && hits[1] > 40 && hits[1] < 165 && @r.weighted([]) == -1 && @r.weighted([0.0, 0.0]) == -1)
+}
+
+#law("normal draws have the mean, the spread and the tails asked for")
+rand_normal(seed: i64) {
+    ensure host.sys_str_len("{seed}") > 0 else { return }
+    r = Rng.new(seed)
+    p = Philox4x32.new(seed)
+    a = [0.0, 0.0, 0.0]
+    b = [0.0, 0.0, 0.0]
+    for 0..250 {
+        x = @r.normal(3.0, 2.0) - 3.0
+        y = @p.normal(3.0, 2.0) - 3.0
+        a = [a[0] + x, a[1] + x * x, a[2] + (host.sys_abs(x) < 2.0 ? 1.0 : 0.0)]
+        b = [b[0] + y, b[1] + y * y, b[2] + (host.sys_abs(y) < 2.0 ? 1.0 : 0.0)]
+    }
+    // 68.3 % lie within one spread. All bounds are about six standard deviations wide.
+    #assert(host.sys_abs(a[0]) < 190.0 && host.sys_abs(b[0]) < 190.0 && a[1] > 460.0 && a[1] < 1540.0 && b[1] > 460.0 && b[1] < 1540.0)
+    #assert(a[2] > 127.0 && a[2] < 215.0 && b[2] > 127.0 && b[2] < 215.0)
+}
+
+#law("the radical inverse mirrors the digits of its index at the point")
+rand_radical(i: i64, pick: i64) {
+    n = i & 1048575
+    base = HALTON_PRIMES[pick & 15]
+    // Read the digits off the fraction again.
+    f = halton_radical_inverse(n, base)
+    #assert(f >= 0.0 && f < 1.0)
+    back = 0
+    place = 1
+    rest = f
+    while place <= n {
+        rest = rest * host.sys_to_float(base)
+        digit = host.sys_to_int(host.sys_floor(rest + 1.0e-6))
+        rest -= host.sys_to_float(digit)
+        back += digit * place
+        place = place * base
+    }
+    #assert(back == n)
+}
+
+#law("Halton and Sobol points: drawing, jumping and looking up agree")
+rand_points(k: i64, d: i64) {
+    ensure host.sys_str_len("{k}") > 0 else { return }
+    dim = 1 + (d & 1023) % 12
+    n = k & 1023
+    s = law_sobol(dim)
+    t = law_sobol(dim)
+    @t.skip(n)
+    for 0..20 { @s.next() }
+    @s.skip(n - 20)
+    for 0..5 {
+        point = @s.next()
+        #assert(point == @t.next() && point == s.at(n + it) && host.sys_arr_len(point) == dim)
+    }
+    h = Halton.new(dim) or panic "dimension"
+    @h.skip(n)
+    point = @h.next()
+    #assert(point == h.at(n + 1) && point[0] == halton_radical_inverse(n + 1, 2) && host.sys_arr_len(point) == dim)
+    #assert_err(Sobol.new(0))
+    #assert_err(Sobol.new(13))
+    #assert_err(Halton.new(17))
+}
+
+#law("each block of 2^m Sobol points puts one point into every interval of size 2^-m")
+rand_sobol_balance(k: i64, m: i64) {
+    ensure m >= 0 && m <= 6 && host.sys_str_len("{k}") > 0 else { return }
+    size = 1 << m
+    s = law_sobol(12)
+    @s.skip((k & 255) * size)
+    hits = host.sys_arr_new(12 * size, 0)
+    for 0..size {
+        point = @s.next()
+        for point {
+            cell = index * size + host.sys_to_int(it * host.sys_to_float(size))
+            hits[cell] = hits[cell] + 1
+        }
+    }
+    #assert(hits == host.sys_arr_new(12 * size, 1))
+}

@@ -1,0 +1,127 @@
+//! A compiler for Super, written in Super.
+//!
+//! super_in_super parse FILE…          check the syntax of files
+//! super_in_super tree FILE…           print their syntax trees
+//! super_in_super emit FILE            print the program as C
+//! super_in_super build FILE OUTPUT    make an executable with the C compiler of `$CC`, or `cc`
+//!
+//! `emit` and `build` find the standard library in `$SUPER_STD`.
+//!
+//! `parse` and `tree` take the whole language. `emit` and `build` take what this compiler needs:
+//! modules, functions, structs and sums with methods, closures, all loops but the parallel ones,
+//! `when`, optionals and errors, arrays, maps and text, with values that own their memory. Of the
+//! host functions behind the standard library they have those in `host_table.sr`. Anything else
+//! is an error that says where it stands: tasks and channels, traits that change what an operator
+//! or `print` does, destructors, macros and code that runs at compile time. Types are not checked;
+//! that is left to `super check`. So a whole number only becomes a float where it goes straight to a
+//! place declared as `f64`, and not inside a list or a branch.
+
+use std.core.str
+use std.io.stdio
+use std.sys.cli
+use std.sys.env
+use std.sys.fs
+use std.sys.path
+use std.sys.proc
+use dump
+use emitter
+use lexer
+use parser
+use program
+
+HELP = "usage: super_in_super parse|tree FILE… | emit FILE | build FILE OUTPUT"
+RUNTIME = embed "runtime.c"
+C_FLAGS = ["-std=gnu23", "-O2", "-fno-strict-aliasing", "-w", "-lm"]
+
++main() : i64 {
+    args = cli_args().skip(1)
+    command = args.first() or ""
+    when len(args) {
+        2 => {
+            if command == "emit" {
+                code = compiled(args[1]) or return 1
+                stdout.write_str(code) or return 1
+                return 0
+            }
+        }
+        3 => { if command == "build" { return build(args[1], args[2]) } }
+        else => {}
+    }
+    if len(args) < 2 || command != "parse" && command != "tree" {
+        complain(HELP)
+        return 2
+    }
+    status = 0
+    for path in args.skip(1) {
+        source = fs_read_str(path) or err {
+            complain("error: {err}")
+            status = 1
+            continue
+        }
+        parsed = parse(source)
+        for problem in parsed.problems { complain(described(path, source, problem)) }
+        if len(parsed.problems) > 0 { status = 1 }
+        if command == "tree" {
+            print("File {path}")
+            print(dump(parsed.module))
+        } else if len(parsed.problems) == 0 {
+            print("ok {path}")
+        }
+    }
+    status
+}
+
+/// The program that begins in the file `path`, as C; its mistakes go to standard error.
+compiled(path: str) : str? {
+    program = Program{library: env_get("SUPER_STD") or "stdlib"}
+    entry = @program.load(path)
+    if entry < 0 {
+        complain("error: cannot read `{path}`")
+        return none
+    }
+    // The methods of arrays and maps, which every program has without importing them.
+    if @program.load(path_join(program.library, "core/list.sr")) < 0 {
+        complain("error: there is no standard library in `{program.library}`; set SUPER_STD to where it is")
+        return none
+    }
+    if len(program.troubles) == 0 {
+        @program.resolve()
+        emitted = emit(program, entry, RUNTIME)
+        if emitted.code != none { return emitted.code }
+        program = emitted.program
+    }
+    for trouble in program.troubles {
+        unit = program.units[trouble.unit]
+        complain(described(unit.path, unit.source, trouble.problem))
+    }
+    none
+}
+
+build(path: str, output: str) : i64 {
+    code = compiled(path) or return 1
+    file = output + ".c"
+    fs_write_str(file, code) or err {
+        complain("error: {err}")
+        return 1
+    }
+    compiler = env_get("CC") or "cc"
+    result = proc_run(compiler, ["-o", output, file] + C_FLAGS) or err {
+        complain("error: {err}")
+        return 1
+    }
+    _ = eprint(result.stderr)
+    if proc_ok(result) { fs_remove(file) or false }
+    result.code
+}
+
+/// Nothing is left to do when even this fails.
+complain(text: str) { _ = eprintln(text) }
+
+/// `file.sr:3:14: error: …`, as editors like it.
+described(path: str, source: str, problem: Problem) : str {
+    line = line_at(source, problem.lo)
+    start = problem.lo
+    while start > 0 && byte_at(source, start - 1) != 10 { start -= 1 }
+    column = char_count(byte_slice(source, start, problem.lo)) + 1
+    "{path}:{line}:{column}: error: {problem.message}"
+}

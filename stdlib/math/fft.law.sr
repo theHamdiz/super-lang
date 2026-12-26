@@ -1,0 +1,133 @@
+//! Laws for `std.math.fft`: every transform agrees with the defining sum evaluated here, inverts,
+//! and turns convolution into multiplication.
+
+law_reals(ks: _, shift: i64) : _ {
+    out = []
+    for ks { out = host.sys_arr_push(out, host.sys_to_float((it >> shift) & 1023) / 64.0 - 8.0) }
+    out
+}
+
+law_signal(ks: _) : FftBuf => FftBuf.new(law_reals(ks, 0), law_reals(ks, 10))
+
+/// The first `n` numbers of `ks`, repeated as often as needed.
+law_cycle(ks: _, n: i64) : _ {
+    out = []
+    for 0..n { out = host.sys_arr_push(out, ks[it % host.sys_arr_len(ks)] >> (it / host.sys_arr_len(ks))) }
+    out
+}
+
+/// The defining sum: X[k] = sum of x[j] * exp(-2 pi i j k / n).
+law_sum(x: FftBuf) : FftBuf {
+    n = x.size()
+    re = []
+    im = []
+    for k in 0..n {
+        a = 0.0
+        b = 0.0
+        for j in 0..n {
+            turn = -2.0 * 3.141592653589793 * host.sys_to_float((j * k) % n) / host.sys_to_float(n)
+            a += x.re[j] * host.sys_cos(turn) - x.im[j] * host.sys_sin(turn)
+            b += x.re[j] * host.sys_sin(turn) + x.im[j] * host.sys_cos(turn)
+        }
+        re = host.sys_arr_push(re, a)
+        im = host.sys_arr_push(im, b)
+    }
+    FftBuf.new(re, im)
+}
+
+law_none() : FftBuf => FftBuf.new([], [])
+
+#law("every transform is the defining sum, for any length")
+fft_is_dft(ks: _, n: i64) {
+    ensure host.sys_arr_len(ks) > 0 && n >= 1 && n <= 40 else { return }
+    x = law_signal(law_cycle(ks, n))
+    want = law_sum(x)
+    #assert(fft_close(fft_forward(x) or law_none(), want, 1.0e-10) && fft_close(fft_dft(x), want, 1.0e-10))
+    #assert(fft_close(fft_bluestein(x) or law_none(), want, 1.0e-10))
+    if fft_is_pow2(n) { #assert(fft_close(fft_radix2(x) or law_none(), want, 1.0e-10)) } else { #assert_err(fft_radix2(x)) }
+}
+
+#law("the inverse gives the signal back, and energy is the same on both sides")
+fft_inverts(ks: _) {
+    n = host.sys_arr_len(ks)
+    ensure n > 0 else { return }
+    x = law_signal(ks)
+    spec = fft_forward(x) or law_none()
+    #assert(fft_close(fft_inverse(spec) or law_none(), x, 1.0e-11))
+    energy = fft_energy(x)
+    #assert(host.sys_abs(fft_spectral_energy(spec) - energy) <= 1.0e-12 * energy)
+    m = fft_magnitudes(spec)
+    #assert(host.sys_arr_len(m) == n && host.sys_abs(m[0] - host.sys_hypot(x.re.sum(), x.im.sum())) < 1.0e-10)
+}
+
+#law("half a spectrum is enough for a real signal")
+fft_real(ks: _) {
+    n = host.sys_arr_len(ks)
+    ensure n > 0 else { return }
+    xs = law_reals(ks, 0)
+    half = fft_rfft(xs) or law_none()
+    full = law_sum(FftBuf.from_real(xs))
+    back = fft_irfft(half, n) or []
+    #assert(half.size() == n / 2 + 1 && host.sys_arr_len(back) == n)
+    wrong = 0
+    for 0..half.size() {
+        if host.sys_abs(half.re[it] - full.re[it]) > 1.0e-9 || host.sys_abs(half.im[it] - full.im[it]) > 1.0e-9 { wrong += 1 }
+    }
+    for 0..n {
+        if host.sys_abs(back[it] - xs[it]) > 1.0e-11 { wrong += 1 }
+    }
+    #assert(wrong == 0)
+    #assert_err(fft_irfft(half, n + 2))
+    #assert_err(fft_irfft(half, 0))
+}
+
+#law("convolution multiplies polynomials")
+fft_convolution(ks: _, js: _) {
+    ensure host.sys_arr_len(ks) > 0 && host.sys_arr_len(js) > 0 && host.sys_arr_len(ks) < 30 && host.sys_arr_len(js) < 30 else { return }
+    a = law_reals(ks, 0)
+    b = law_reals(js, 0)
+    want = host.sys_arr_new(host.sys_arr_len(a) + host.sys_arr_len(b) - 1, 0.0)
+    for i in 0..host.sys_arr_len(a) {
+        for j in 0..host.sys_arr_len(b) { want[i + j] = want[i + j] + a[i] * b[j] }
+    }
+    got = fft_convolve(a, b) or []
+    #assert(host.sys_arr_len(got) == host.sys_arr_len(want) && fft_close(FftBuf.from_real(got), FftBuf.from_real(want), 1.0e-10))
+    #assert_err(fft_convolve(a, []))
+}
+
+#law("a tone peaks in the bin of its frequency, however weak it is")
+fft_tone(n: i64, k: i64, power: i64) {
+    ensure n >= 4 && n <= 64 && k > 0 && k < n / 2 && power >= -200 && power <= 200 else { return }
+    xs = []
+    for 0..n { xs = host.sys_arr_push(xs, host.sys_pow(2.0, host.sys_to_float(power)) * host.sys_cos(6.283185307179586 * host.sys_to_float((k * it) % n) / host.sys_to_float(n) + 0.3)) }
+    spec = fft_forward(FftBuf.from_real(xs)) or law_none()
+    #assert(fft_peak_bin(spec) == k)
+    #assert(host.sys_abs(fft_bin_freq(k, n, 48000.0) * host.sys_to_float(n) - 48000.0 * host.sys_to_float(k)) < 1.0e-6)
+}
+
+#law("powers of two: test, logarithm and the next one agree")
+fft_powers(n: i64) {
+    ensure n > 0 && n < 4611686018427387904 else { return }
+    p = fft_next_pow2(n)
+    #assert(fft_is_pow2(p) && p >= n && p / 2 < n && fft_is_pow2(n) == (p == n))
+    #assert((1 << fft_log2(p)) == p && fft_log2(n) == (p == n ? fft_log2(p) : fft_log2(p) - 1) && !fft_is_pow2(-n) && !fft_is_pow2(0))
+}
+
+#law("reversing the bits twice changes nothing, and moves bit k to the mirrored place")
+fft_bits(i: i64, bits: i64, k: i64) {
+    ensure bits > 0 && bits <= 20 && i >= 0 && i < (1 << bits) && k >= 0 && k < bits else { return }
+    r = fft_bit_reverse(i, bits)
+    #assert(r >= 0 && r < (1 << bits) && fft_bit_reverse(r, bits) == i && ((i >> k) & 1) == ((r >> (bits - 1 - k)) & 1))
+}
+
+#law("buffers with parts of different lengths, and empty ones, are refused")
+fft_refused() {
+    odd = FftBuf.new([1.0, 2.0], [0.0])
+    #assert(!odd.is_valid() && FftBuf.from_real([1.0]).is_valid() && !fft_close(odd, law_none(), 1.0))
+    #assert_err(fft_forward(odd))
+    #assert_err(fft_radix2(odd))
+    #assert_err(fft_bluestein(odd))
+    #assert_err(fft_inverse(odd))
+    #assert_err(fft_forward(law_none()))
+    #assert_err(fft_rfft([]))
+}

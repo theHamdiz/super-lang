@@ -1,0 +1,391 @@
+//! std.db.mysql — MySQL and MariaDB client: pools, transactions, prepared statements
+//!
+//! Import with:
+//!   use std.db.mysql
+//!
+//!   db = Mysql.open("mysql://app:secret@localhost:3306/shop", 8) or err { return print(err) }
+//!   id = db.insert("INSERT INTO users (name) VALUES (?)", ["Amina"]) or err { return print(err) }
+//!   rows = db.query("SELECT id, name FROM users WHERE id = ?", [id]) or err { return print(err) }
+//!   for rows { print("{it.id} {it.name}") }
+//!
+//! `Mysql.open` answers a pool that any number of tasks may share; `Mysql.connect` answers one
+//! session. Both have the same methods. A `Mysql` is a handle, so copies are the same connection.
+//!
+//! Statements are prepared on the server and parameters are bound there, never pasted into the SQL.
+//! NULL is `none`; integers, floats, BOOLEAN and binary columns arrive as Super values; decimals,
+//! dates and unsigned numbers too large for `i64` arrive as the server's exact text. Arrays and maps
+//! are sent as JSON.
+//!
+//! Url settings: `sslmode` (`disable`, `prefer` by default, `require`), `sslrootcert=<file>`,
+//! `connect_timeout` and `pool_timeout` in seconds, `statement_cache`, and
+//! `allow_public_key_retrieval=true` to log in without TLS over a network you trust.
+//! `sslmode=require` always verifies the certificate and the host name. Logins use
+//! `caching_sha2_password` or `mysql_native_password`.
+//!
+//! A pool hands a connection on without the settings, variables, locks and temporary tables of its last
+//! user. It does so after every `session` and `tx`, and after a single statement that shows such a
+//! change. It cannot see what a function of yours changes inside a plain `SELECT f()`: call such a
+//! function in a `session`.
+
+use sql
+use std.core.collections
+use std.core.str
+use std.sys.env
+use std.sys.time
+
+/// Server error numbers, for `mysql_last_error().number`.
++MYSQL_DUPLICATE_ENTRY = 1062
++MYSQL_NO_SUCH_TABLE = 1146
++MYSQL_BAD_COLUMN = 1054
++MYSQL_SYNTAX_ERROR = 1064
++MYSQL_FOREIGN_KEY_PARENT = 1451
++MYSQL_FOREIGN_KEY_CHILD = 1452
++MYSQL_NOT_NULL_VIOLATION = 1048
++MYSQL_LOCK_TIMEOUT = 1205
++MYSQL_DEADLOCK = 1213
++MYSQL_ACCESS_DENIED = 1045
+
+/// The failure of `query_one` and `value` when the query answers no row.
++MYSQL_NO_ROW = "mysql: no row"
+
+/// A pool of connections, or one session.
++Mysql: Drop = {
+    handle: i64 = 0
+    pooled: bool = false
+
+    /// A pool of at most `size` connections. One is opened at once, so a wrong url or password
+    /// fails here.
+    open(url: str, size: i64) : Mysql! {
+        handle = host.sys_mysql_pool(url, size) or err { fail err }
+        Mysql.{handle, pooled: true}
+    }
+
+    /// One session of its own.
+    connect(url: str) : Mysql! {
+        handle = host.sys_mysql_connect(url) or err { fail err }
+        Mysql.{handle, pooled: false}
+    }
+
+    /// Pin one of the pool's connections, for session settings or statements that must share a
+    /// session. `close` gives it back.
+    session(self) : Mysql! {
+        handle = host.sys_mysql_acquire(self.handle, -1) or err { fail err }
+        Mysql.{handle, pooled: false}
+    }
+
+    /// Close the pool or session. Statements still running in other tasks finish first.
+    close(@self) : bool {
+        done = host.sys_mysql_close(self.handle)
+        self.handle = 0
+        done
+    }
+
+    /// Run any number of `;`-separated statements that take no parameters; answers how many rows
+    /// they changed.
+    exec(self, script: str) : i64! => host.sys_mysql_exec(self.handle, script)
+
+    /// Run one statement; answers how many rows it matched. `params` is `[]` when it takes none.
+    run(self, sql: str, params: _) : i64! => host.sys_mysql_run(self.handle, sql, params)
+
+    /// Run an INSERT; answers the AUTO_INCREMENT id it generated (the first, for several rows).
+    insert(self, sql: str, params: _) : i64! {
+        t = self.table(sql, params) or err { fail err }
+        t.last_id
+    }
+
+    /// Every row, as an array of maps.
+    query(self, sql: str, params: _) : _! => host.sys_mysql_query(self.handle, sql, params)
+
+    /// Every row decoded as the struct `t`: `users = db.query(User, "SELECT id, name FROM users", [])`.
+    /// A field without a column keeps its default; a column that does not fit fails with its
+    /// place, like `row 3.age: expected i64, found str`.
+    query(self, t: type, sql: str, params: _) : _! {
+        rows = self.query(sql, params) or err { fail err }
+        sql_decode_rows(t, rows)
+    }
+
+    /// The first row. Fails with `MYSQL_NO_ROW` when there is none.
+    query_one(self, sql: str, params: _) : _! {
+        rows = self.query(sql, params) or err { fail err }
+        sql_first(rows, MYSQL_NO_ROW)
+    }
+
+    /// The first row decoded as the struct `t`:
+    /// `user = db.query_one(User, "SELECT * FROM users WHERE id = …", …) or return none`.
+    query_one(self, t: type, sql: str, params: _) : t! {
+        row = self.query_one(sql, params) or err { fail err }
+        t(row, "")
+    }
+
+    /// The first column of the first row, as in `db.value("SELECT count(*) FROM users", []) or 0`.
+    value(self, sql: str, params: _) : _! {
+        t = self.table(sql, params) or err { fail err }
+        sql_first_value(t.rows, MYSQL_NO_ROW)
+    }
+
+    /// `{cols, rows, affected, last_id}` with rows as arrays: keeps column order and repeated names.
+    table(self, sql: str, params: _) : _! => host.sys_mysql_table(self.handle, sql, params)
+
+    /// Run `body` in a transaction: commit when it returns a value, roll back when it fails, and
+    /// answer what it answered. Inside another `tx` it uses a savepoint, so only its own work is
+    /// undone. Use the connection handed to `body`; `db` itself is outside the transaction.
+    ///
+    /// CREATE, ALTER and DROP commit on their own in MySQL, so they cannot be rolled back; `tx`
+    /// fails when a statement ended the transaction early.
+    ///
+    ///   db.tx(|tx| {
+    ///       tx.run("UPDATE accounts SET balance = balance - ? WHERE id = ?", [10, 1]) or err { fail err }
+    ///       tx.run("UPDATE accounts SET balance = balance + ? WHERE id = ?", [10, 2]) or err { fail err }
+    ///   }) or err { print("nothing changed: {err}") }
+    tx(self, body: _) : _! => mysql_tx(self, body)
+
+    /// True while the session has a transaction open.
+    in_tx(self) : bool! {
+        st = host.sys_mysql_status(self.handle) or err { fail err }
+        st.in_tx
+    }
+
+    /// Tables of the current database, sorted.
+    tables(self) : _! {
+        rows = self.query("SELECT table_name AS name FROM information_schema.tables WHERE table_schema = database() AND table_type = 'BASE TABLE' ORDER BY 1", []) or err { fail err }
+        rows.map(it.name)
+    }
+
+    /// Columns of `table` in order: `{name, kind, required, key}`. Empty for an unknown table.
+    columns(self, table: str) : _! {
+        rows = self.query("SELECT column_name AS name, column_type AS kind, is_nullable AS nullable, column_key AS part FROM information_schema.columns WHERE table_schema = database() AND table_name = ? ORDER BY ordinal_position", [table]) or err { fail err }
+        rows.map({name: it.name, kind: it.kind, required: it.nullable == "NO", key: it.part == "PRI"})
+    }
+
+    /// `{in_tx, tls, thread_id, version}` of the session, or of one of the pool's.
+    status(self) : _! => host.sys_mysql_status(self.handle)
+
+    /// A forgotten pool or session is closed when its last holder goes away.
+    drop(@self) { @self.close() }
+}
+
+/// Details of the last failure in this task: `number` is the server's error number, `code` the
+/// SQLSTATE (`08006` when the connection failed), and `message` its text.
++mysql_last_error() : _ => host.sys_mysql_last_error()
+
+/// `name` quoted as MySQL expects by default, in backticks.
++mysql_ident(name: str) : str => "`" + replace(name, "`", "``") + "`"
+
+mysql_tx(db: Mysql, body: _) : _! {
+    if db.pooled {
+        s = db.session() or err { fail err }
+        out = mysql_tx(s, body) or err {
+            @s.close()
+            fail err
+        }
+        @s.close()
+        return out
+    }
+    nested = db.in_tx() or err { fail err }
+    db.exec(nested ? "SAVEPOINT super_tx" : "START TRANSACTION") or err { fail err }
+    out = body(db) or err {
+        db.exec(nested ? "ROLLBACK TO super_tx" : "ROLLBACK") or 0
+        fail err
+    }
+    // A deadlock rolls everything back, and DDL commits; either way there is nothing to commit now.
+    open = db.in_tx() or err { fail err }
+    ensure open else { fail "mysql: a statement ended the transaction early (a deadlock, or DDL, which commits by itself)" }
+    db.exec(nested ? "RELEASE SAVEPOINT super_tx" : "COMMIT") or err { fail err }
+    out
+}
+
+// --- tests ----------------------------------------------------------------------------------------
+//
+// The live tests need a server and a database they may create tables in:
+// SUPER_TEST_MYSQL_URL=mysql://user:password@host:port/db.
+
+mysql_with(url: str, setting: str) : str => url + (contains(url, "?") ? "&" : "?") + setting
+
+/// A pool with no table `t`, or `none` without a test server.
+live(name: str, size: i64) : _ {
+    url = env_get_or("SUPER_TEST_MYSQL_URL", "")
+    ensure url != "" else {
+        print("skipped (set SUPER_TEST_MYSQL_URL): mysql {name}")
+        return none
+    }
+    db = Mysql.open(mysql_with(url, "pool_timeout=2"), size) or err { panic "{err}" }
+    db.exec("DROP TABLE IF EXISTS super_{name}") or err { panic "{err}" }
+    db
+}
+
+done(@db: Mysql, name: str) {
+    db.exec("DROP TABLE super_{name}") or err { panic "{err}" }
+    #assert(@db.close())
+}
+
+test "bad urls and closed handles are errors" {
+    why = ""
+    Mysql.connect("postgres://localhost/x") or err { why = "{err}" }
+    #assert(contains(why, "mysql://"))
+    Mysql.connect("mysql://127.0.0.1:1/x?connect_timeout=1") or err { why = "{err}" }
+    #assert(contains(why, "127.0.0.1:1"))
+    assert_eq(mysql_last_error().code, "08006")
+    Mysql.{handle: 0}.query("SELECT 1", []) or err { why = "{err}" }
+    #assert(contains(why, "closed"))
+    assert_eq(mysql_ident("a`b"), "`a``b`")
+}
+
+test "live: values make the round trip" {
+    db = live("types", 2) or none
+    ensure db != none else { return }
+    db.exec("CREATE TABLE super_types (id BIGINT AUTO_INCREMENT PRIMARY KEY, name MEDIUMTEXT CHARACTER SET utf8mb4, ok BOOLEAN,
+        x DOUBLE, f FLOAT, raw VARBINARY(100), doc JSON, price DECIMAL(10,4), at DATETIME(3), day DATE, span TIME,
+        huge BIGINT UNSIGNED, small TINYINT, big BIGINT, bits BIT(12), kind ENUM('a','b'))") or err { panic "{err}" }
+    evil = "'); DROP TABLE super_types; -- \\ \" 日本 ☕"
+    params = [evil, none, 1.5, 1.1, host.sys_bytes_concat([0, 1, 0, 255], "")]
+    params = arr_push(params, {k: [1, 2]})
+    for ["12.3400", "2026-12-23 01:02:03.456", "2026-12-23", "-26:03:04", "18446744073709551615", -5, -9223372036854775807 - 1, 2730, "b"] {
+        params = arr_push(params, it)
+    }
+    sql = "INSERT INTO super_types (name, ok, x, f, raw, doc, price, at, day, span, huge, small, big, bits, kind) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    id = db.insert(sql, params) or err { panic "{err}" }
+    assert_eq(id, 1)
+    row = db.query_one("SELECT * FROM super_types WHERE name = ?", [evil]) or err { panic "{err}" }
+    assert_eq(row.name, evil)
+    #assert(row.ok == none)
+    assert_eq(row.x, 1.5)
+    assert_eq(row.f, 1.1)
+    assert_eq(host.sys_io_bytes_to_array(row.raw), [0, 1, 0, 255])
+    #assert(contains(row.doc, "\"k\""))
+    assert_eq(row.price, "12.3400")
+    assert_eq(row.at, "2026-12-23 01:02:03.456")
+    assert_eq(row.day, "2026-12-23")
+    assert_eq(row.span, "-26:03:04")
+    assert_eq(row.huge, "18446744073709551615")
+    assert_eq(row.small, -5)
+    assert_eq(row.big, -9223372036854775807 - 1)
+    assert_eq(row.bits, 2730)
+    assert_eq(row.kind, "b")
+    assert_eq(db.run("UPDATE super_types SET ok = true WHERE id = ?", [id]) or 0, 1)
+    assert_eq(db.value("SELECT ok FROM super_types", []) or false, true)
+    long = repeat("x", 70000)
+    db.run("UPDATE super_types SET name = ?", [long]) or err { panic "{err}" }
+    #assert((db.value("SELECT name FROM super_types", []) or "") == long)
+    why = ""
+    db.query_one("SELECT * FROM super_types WHERE id = 5", []) or err { why = "{err}" }
+    assert_eq(why, MYSQL_NO_ROW)
+    cols = db.columns("super_types") or err { panic "{err}" }
+    #assert(cols[0].name == "id" && cols[0].key && cols[0].required)
+    #assert(cols[1].kind == "mediumtext" && !cols[1].key && !cols[1].required)
+    #assert(len((db.tables() or []).keep(it == "super_types")) == 1)
+    done(@db, "types")
+}
+
+test "live: errors carry their number and state" {
+    db = live("errors", 1) or none
+    ensure db != none else { return }
+    db.exec("CREATE TABLE super_errors (email VARCHAR(50) UNIQUE)") or err { panic "{err}" }
+    db.run("INSERT INTO super_errors VALUES (?)", ["a@b"]) or err { panic "{err}" }
+    why = ""
+    db.run("INSERT INTO super_errors VALUES (?)", ["a@b"]) or err { why = "{err}" }
+    #assert(contains(why, "mysql: 1062: Duplicate entry"))
+    assert_eq(mysql_last_error().number, MYSQL_DUPLICATE_ENTRY)
+    assert_eq(mysql_last_error().code, "23000")
+    db.query("SELEC", []) or err { why = "{err}" }
+    assert_eq(mysql_last_error().number, MYSQL_SYNTAX_ERROR)
+    db.query("SELECT ?", []) or err { why = "{err}" }
+    #assert(contains(why, "takes 1 parameter"))
+    assert_eq(db.value("SELECT count(*) FROM super_errors", []) or 0, 1)
+    Mysql.connect(replace(env_get_or("SUPER_TEST_MYSQL_URL", ""), "@", "x@")) or err { why = "{err}" }
+    assert_eq(mysql_last_error().number, MYSQL_ACCESS_DENIED)
+    done(@db, "errors")
+}
+
+test "live: transactions commit, roll back and nest" {
+    db = live("tx", 3) or none
+    ensure db != none else { return }
+    db.exec("CREATE TABLE super_tx (n INT UNIQUE)") or err { panic "{err}" }
+    got = db.tx(|tx| {
+        tx.run("INSERT INTO super_tx VALUES (1)", []) or err { fail err }
+        tx.tx(|inner| {
+            inner.run("INSERT INTO super_tx VALUES (2)", []) or err { fail err }
+            fail "changed my mind"
+        }) or none
+        tx.value("SELECT count(*) FROM super_tx", []) or err { fail err }
+    }) or err { panic "{err}" }
+    assert_eq(got, 1)
+    why = ""
+    db.tx(|tx| {
+        tx.run("INSERT INTO super_tx VALUES (3)", []) or err { fail err }
+        tx.run("INSERT INTO super_tx VALUES (1)", []) or err { fail err }
+    }) or err { why = "{err}" }
+    #assert(contains(why, "1062"))
+    assert_eq(db.value("SELECT count(*) FROM super_tx", []) or 0, 1)
+    db.tx(|tx| { tx.exec("CREATE TEMPORARY TABLE super_tmp (a INT); ALTER TABLE super_tx ADD COLUMN m INT") or err { fail err } }) or err { why = "{err}" }
+    #assert(contains(why, "ended the transaction early"))
+    // Neither an open transaction nor a session setting reaches the next user of a connection.
+    s = db.session() or err { panic "{err}" }
+    s.exec("SET @leak = 1; START TRANSACTION") or err { panic "{err}" }
+    @s.close()
+    for 0..4 {
+        st = db.status() or err { panic "{err}" }
+        #assert(!st.in_tx)
+        #assert((db.value("SELECT @leak", []) or none) == none)
+    }
+    done(@db, "tx")
+}
+
+test "live: a full pool fails after its timeout, a killed connection is replaced" {
+    db = live("kill", 1) or none
+    ensure db != none else { return }
+    db.exec("CREATE TABLE super_kill (n INT)") or err { panic "{err}" }
+    s = db.session() or err { panic "{err}" }
+    why = ""
+    db.query("SELECT 1", []) or err { why = "{err}" }
+    #assert(contains(why, "all 1 pool connections are busy"))
+    st = s.status() or err { panic "{err}" }
+    scope {
+        spawn {
+            admin = Mysql.connect(env_get_or("SUPER_TEST_MYSQL_URL", "")) or err { panic "{err}" }
+            sleep_ms(200)
+            admin.exec("KILL {st.thread_id}") or err { print("{err}") }
+            @admin.close()
+        }
+        s.query("SELECT sleep(20)", []) or err { why = "{err}" }
+    }
+    #assert(contains(why, "mysql: "))
+    @s.close()
+    for 0..5 { assert_eq(db.value("SELECT 7", []) or 0, 7) }
+    done(@db, "kill")
+}
+
+test "live: many tasks share one pool" {
+    db = live("tasks", 4) or none
+    ensure db != none else { return }
+    db.exec("CREATE TABLE super_tasks (n INT)") or err { panic "{err}" }
+    scope {
+        for 0..16 {
+            spawn {
+                for 0..25 { db.run("INSERT INTO super_tasks VALUES (?)", [it]) or err { print("{err}") } }
+            }
+        }
+    }
+    assert_eq(db.value("SELECT count(*) FROM super_tasks", []) or 0, 400)
+    rows = db.query("SELECT a.n, b.n AS m FROM super_tasks a CROSS JOIN super_tasks b", []) or err { panic "{err}" }
+    assert_eq(len(rows), 160000)
+    done(@db, "tasks")
+}
+
+MySqlItem = {
+    id: i64 = 0
+    sku: str = ""
+    note: str? = none
+    missing: i64 = 7
+}
+
+test "live: rows as structs" {
+    db = live("typed", 1) or none
+    ensure db != none else { return }
+    items = db.query(MySqlItem, "SELECT 1 AS id, 'a' AS sku, NULL AS note UNION ALL SELECT 2, 'b', 'n' ORDER BY id", []) or err { panic "{err}" }
+    assert_eq(items, [MySqlItem{id: 1, sku: "a"}, MySqlItem{id: 2, sku: "b", note: "n"}])
+    b = db.query_one(MySqlItem, "SELECT 2 AS id, 'b' AS sku", []) or err { panic "{err}" }
+    assert_eq(b, MySqlItem{id: 2, sku: "b"})
+    why = ""
+    db.query(MySqlItem, "SELECT 'x' AS id", []) or err { why = err }
+    assert_eq(why, "row 0.id: expected i64, found str")
+}

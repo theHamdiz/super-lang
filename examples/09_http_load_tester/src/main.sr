@@ -1,0 +1,209 @@
+// HTTP load tester: concurrent workers, measured latencies, percentiles, a histogram
+//
+// Run:  super run examples/09_http_load_tester/src/main.sr                 (tests a server of its own)
+//       super run examples/09_http_load_tester/src/main.sr -- -n 5000 -c 20 http://127.0.0.1:8080/
+// Test: super test examples/09_http_load_tester/
+
+use std.cli.cmd
+use std.core.str
+use std.io.stdio
+use std.math.core
+use std.math.rand
+use std.net.http
+use std.sys.signal
+use std.sys.time
+
+/// What one worker, or all of them, saw.
++Report = {
+    /// Time of each answer in nanoseconds, whatever its status.
+    times: _ = []
+    /// How often each status or failure occurred.
+    outcomes: _ = {}
+
+    add(@self, outcome: str) { self.outcomes[outcome] = (self.outcomes[outcome] or 0) + 1 }
+
+    include(@self, other: Report) {
+        @self.times.extend(other.times)
+        for name in other.outcomes.keys() {
+            self.outcomes[name] = (self.outcomes[name] or 0) + other.outcomes[name]
+        }
+    }
+
+    /// Everything but answers with a status below 400.
+    errors(self) : i64 {
+        bad = self.outcomes.keys().keep(!it.starts_with("2") && !it.starts_with("3"))
+        bad.map(self.outcomes[it]).sum()
+    }
+}
+
+/// Send `requests` GETs to `url` from `workers` tasks. Each worker has its own connection and
+/// sends its next request when the last answer is in.
++load(url: str, workers: i64, requests: i64, timeout_ms: i64) : Report {
+    tickets = chan[i64](requests)
+    for 0..requests { tickets.send(it) }
+    tickets.close()
+    tasks = (0..workers).map(spawn worker(url, tickets, timeout_ms))
+    report = Report{}
+    for tasks { @report.include(await it) }
+    @report.times.sort()
+    report
+}
+
+worker(url: str, tickets: chan[i64], timeout_ms: i64) : Report {
+    client = Client.new()
+    client.timeout_ms = timeout_ms
+    report = Report{}
+    for _ticket in tickets {
+        start = monotonic_ns()
+        res = @client.get(url) or err {
+            @report.add(err)
+            continue
+        }
+        @report.times.push(monotonic_ns() - start)
+        @report.add("{res.status}")
+    }
+    @client.close_idle()
+    report
+}
+
+/// The smallest of the sorted `times` that at least `p` percent of them do not exceed.
++percentile(times: _, p: f64) : i64 {
+    ensure len(times) > 0 else { return 0 }
+    rank = ceil(p * len(times) / 100.0).to_int()
+    times[rank < 1 ? 0 : rank - 1]
+}
+
+/// `[limit, count]` for each power of two microseconds: how many of the sorted `times` are below
+/// it and not below the one before.
++buckets(times: _) : _ {
+    out = []
+    limit, seen = 1, 0
+    while seen < len(times) {
+        below = len(times.keep(it < limit * 1000))
+        if below > 0 { @out.push([limit, below - seen]) }
+        limit, seen = limit * 2, below
+    }
+    out
+}
+
++show(report: Report, elapsed_ns: i64) : str {
+    n = len(report.times)
+    ensure n > 0 else { return "no answers\n" }
+    out = "{n} answers in {elapsed_ns / 1000000} ms\n"
+    for p in [50.0, 90.0, 99.0, 100.0] { out += "{p}% within {percentile(report.times, p) / 1000} us\n" }
+    for pair in buckets(report.times) {
+        out += "{column(pair[0])} us {column(pair[1])} {bar(pair[1] * 40 / n)}\n"
+    }
+    out
+}
+
+column(n: i64) : str => "{n}".pad_left(9, " ")
+bar(n: i64) : str => "#".repeat(n)
+
+/// A server on a free local port while `visit` runs, given its URL.
+with_server(app: App, visit: _) {
+    srv = Server.listen("127.0.0.1:0") or err { panic err }
+    stop = Notify.graceful() or err { panic err }
+    server = spawn { Server.serve(@srv, @app, stop) }
+    visit("http://127.0.0.1:{srv.port()}")
+    stop.inject(SIGTERM) or err { panic err }
+    await server or err { panic err }
+    @stop.close()
+}
+
+/// The counts go to stdout. Times differ from run to run and go to stderr.
+measure(url: str, workers: i64, requests: i64) {
+    start = monotonic_ns()
+    report = load(url, workers, requests, 10000)
+    elapsed = monotonic_ns() - start
+    print("{requests} requests, {report.errors()} errors, by outcome {report.outcomes}")
+    eprint(show(report, elapsed))
+}
+
++main() {
+    cmd = Command.new("load")
+        .opt("requests", "n", "N", "1000", "requests in total", false).as_int()
+        .opt("concurrency", "c", "N", "8", "workers at a time", false).as_int()
+        .pos("url", false, "what to GET; without it, a server of its own")
+    m = cmd.parse_env() or err { return print(err) }
+    workers, requests = m.get_int("concurrency", 8), m.get_int("requests", 1000)
+    url = m.pos(0, "")
+    if url != "" { return measure(url, workers, requests) }
+    app = App.new()
+    @app.get("/", |_req| { ok("hello") })
+    with_server(app, |own| { measure("{own}/", workers, requests) })
+}
+
+test "a percentile is the smallest time that covers enough of the others" {
+    rng = Rng.new(5)
+    for n in [1, 2, 7, 100, 333] {
+        times = (0..n).map(@rng.range(0, 50))
+        @times.sort()
+        for p in [1.0, 25.0, 50.0, 90.0, 99.0, 100.0] {
+            value = percentile(times, p)
+            #assert(times.contains(value))
+            #assert(len(times.keep(it <= value)) * 100.0 >= p * n)
+            #assert(len(times.keep(it < value)) * 100.0 < p * n)
+        }
+    }
+    assert_eq(percentile((1..101).map(it), 99.0), 99)
+    assert_eq(percentile([], 50.0), 0)
+}
+
+test "buckets hold every time once" {
+    assert_eq(buckets([500, 1000, 1999, 2000, 9000]), [[1, 1], [2, 2], [4, 1], [8, 0], [16, 1]])
+}
+
+test "the report agrees with what the server counted" {
+    hits = shared 0
+    app = App.new()
+    @app.get("/busy", |_req| {
+        @hits += 1
+        hits.load() % 4 == 0 ? response(503, "busy", "text/plain") : ok("fine")
+    })
+    with_server(app, |url| {
+        report = load("{url}/busy", 5, 200, 5000)
+        assert_eq(hits.load(), 200)
+        assert_eq(report.outcomes, {"200": 150, "503": 50})
+        assert_eq(report.errors(), 50)
+        assert_eq(len(report.times), 200)
+        assert_eq(load("{url}/nowhere", 2, 10, 5000).outcomes, {"404": 10})
+    })
+}
+
+test "workers overlap, and times include the wait" {
+    busy, seen = shared 0, chan[i64](100)
+    app = App.new()
+    @app.get("/slow", |req| {
+        takeover(|conn| {
+            @busy += 1
+            seen.send(busy.load())
+            sleep_ms(20)
+            @busy -= 1
+            @conn.write_response(req, ok("done")) or -1
+        })
+    })
+    with_server(app, |url| {
+        report = load("{url}/slow", 6, 30, 5000)
+        assert_eq(report.outcomes, {"200": 30})
+        #assert(report.times[0] >= 20 * 1000000)
+    })
+    seen.close()
+    peak = 0
+    for seen { if it > peak { peak = it } }
+    #assert(peak > 1 && peak <= 6)
+}
+
+test "no answer is an error, not a time" {
+    app = App.new()
+    @app.get("/stuck", |_req| { takeover(|_conn| { sleep_ms(300) }) })
+    with_server(app, |url| {
+        report = load("{url}/stuck", 2, 4, 50)
+        assert_eq([report.errors(), len(report.times)], [4, 0])
+    })
+    srv = Server.listen("127.0.0.1:0") or err { panic err }
+    port = srv.port()
+    @srv.shutdown()
+    report = load("http://127.0.0.1:{port}/", 2, 6, 1000)
+    assert_eq([report.errors(), len(report.times)], [6, 0])
+}

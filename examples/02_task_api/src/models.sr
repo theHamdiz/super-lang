@@ -1,0 +1,126 @@
+//! Users and tasks, and the SQLite tables they live in. All SQL of the program is here.
+
+use std.core.str
+use std.db.sqlite
+use std.sec.crypto
+use std.sys.fs
+
+SCHEMA = "
+CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS tasks (
+    id INTEGER PRIMARY KEY,
+    owner_id INTEGER NOT NULL REFERENCES users (id),
+    title TEXT NOT NULL,
+    done BOOLEAN NOT NULL DEFAULT FALSE
+);
+CREATE INDEX IF NOT EXISTS tasks_by_owner ON tasks (owner_id, id);"
+
+/// What `/register` and `/login` take.
++Login = {
+    name: str
+    password: str
+
+    check(self) : bool! {
+        ensure self.name != "" && self.name == trim(self.name) else { fail "a name is required" }
+        ensure char_count(self.password) >= 10 else { fail "a password has at least 10 characters" }
+        true
+    }
+}
+
++CreateTask = {
+    title: str
+}
+
++UpdateTask = {
+    title: str
+    done: bool
+}
+
++Task = {
+    id: i64
+    title: str
+    done: bool
+}
+
+/// Everybody who has registered. The password hashes stay in this file.
++Users = {
+    -db: Sqlite
+
+    of(db: Sqlite) : Users => Users.{db}
+
+    /// False when the name is taken.
+    register(self, who: Login) : bool! {
+        hash = argon2id_hash(who.password, pw_new_salt())
+        added = self.db.run("INSERT INTO users (name, password_hash) VALUES ($1, $2) ON CONFLICT DO NOTHING", [who.name, hash]) or err { fail err }
+        added == 1
+    }
+
+    /// The id of the user with this name and password, or 0. A name that nobody has takes as long as a
+    /// wrong password, so the time does not tell which names exist.
+    login(self, who: Login) : i64! {
+        users = self.db.query("SELECT id, password_hash FROM users WHERE name = $1", [who.name]) or err { fail err }
+        if len(users) == 0 {
+            argon2id_hash(who.password, pw_new_salt())
+            return 0
+        }
+        argon2id_verify(who.password, users[0].password_hash) ? users[0].id : 0
+    }
+}
+
+/// The tasks of one user. Every statement names the owner, so nobody reaches the tasks of another.
++TaskList = {
+    -db: Sqlite
+    -owner: i64
+
+    of(db: Sqlite, owner: i64) : TaskList => TaskList.{db, owner}
+
+    every(self) : _! => self.db.query(Task, "SELECT id, title, done FROM tasks WHERE owner_id = $1 ORDER BY id", [self.owner])
+
+    create(self, title: str) : Task! {
+        self.db.query_one(Task, "INSERT INTO tasks (owner_id, title) VALUES ($1, $2) RETURNING id, title, done", [self.owner, title])
+    }
+
+    /// These three find no row when the task is not there, or not this user's.
+    find(self, id: i64) : _! {
+        self.db.query(Task, "SELECT id, title, done FROM tasks WHERE id = $1 AND owner_id = $2", [id, self.owner])
+    }
+
+    change(self, id: i64, to: UpdateTask) : _! {
+        self.db.query(Task, "UPDATE tasks SET title = $3, done = $4 WHERE id = $1 AND owner_id = $2 RETURNING id, title, done", [id, self.owner, to.title, to.done])
+    }
+
+    remove(self, id: i64) : _! {
+        self.db.query(Task, "DELETE FROM tasks WHERE id = $1 AND owner_id = $2 RETURNING id, title, done", [id, self.owner])
+    }
+}
+
+/// The database in the file at `path`, with its tables. `:memory:` is one that is gone afterwards.
++open_db(path: str) : Sqlite! {
+    db = Sqlite.open(path) or err { fail err }
+    db.exec(SCHEMA) or err { fail err }
+    db
+}
+
+test "a password is stored as a hash, and two equal ones as different hashes" {
+    db = open_db(":memory:") or err { panic "{err}" }
+    users = Users.of(db)
+    for ["amina", "omar"] { #assert(users.register(Login{name: it, password: "correct horse"}) or false) }
+    rows = db.query("SELECT password_hash FROM users ORDER BY id", []) or err { panic "{err}" }
+    for rows { #assert(starts_with(it.password_hash, "$argon2id$") && !contains(it.password_hash, "horse")) }
+    #assert(rows[0].password_hash != rows[1].password_hash)
+    assert_eq(users.login(Login{name: "omar", password: "correct horse"}) or -1, 2)
+    assert_eq(users.login(Login{name: "omar", password: "correct horsE"}) or -1, 0)
+}
+
+test "tasks are still there when the file is opened again" {
+    path = fs_temp_dir() + "/task_api_test.db"
+    fs_remove(path) or false
+    db = open_db(path) or err { panic "{err}" }
+    #assert(Users.of(db).register(Login{name: "amina", password: "correct horse"}) or false)
+    made = TaskList.of(db, 1).create("Ship") or err { panic "{err}" }
+    @db.close()
+    again = open_db(path) or err { panic "{err}" }
+    assert_eq(TaskList.of(again, 1).every() or [], [made])
+    @again.close()
+    fs_remove(path) or false
+}

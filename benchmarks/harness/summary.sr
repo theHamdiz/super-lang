@@ -1,0 +1,192 @@
+//! The report as Markdown for `REPORT.md`, and as a plain page for `report.pdf`.
+
+use loc
+use protocol
+use samples
+use std.core.str
+use std.fmt.json
+
+/// A value of the report as text: numbers with a point as `json_real` writes them, a missing one as
+/// `None`.
++shown(value: Json) : str {
+    when value {
+        Json.Null => "None"
+        Json.Str { text } => text
+        Json.Bool { on } => on ? "True" : "False"
+        else => value.compact()
+    }
+}
+
+/// The member `key` of an object as text.
++member(object: Json, key: str) : str => shown(object.get(key))
+
+/// The report with its composite scores as Markdown.
++markdown_report(report: Json, protocol: Protocol) : str {
+    machine = report.get("machine")
+    composite = report.get("composite_scores")
+    julia = report.get("toolchains").items_or_none().find(it.get("name").str_or("") == "julia") or Json.Null
+    weights = "Weights: Speed 40% · Memory 25% · Reliability 15% · Cycle 10% · LoC 10%."
+    winner = report.get("overall_winner").str_or("")
+    out = [
+        "# Super Multi-Language Benchmark Report",
+        "",
+        "Generated: " + member(report, "generated_at"),
+        "Host: " + member(machine, "hostname") + " · " + member(machine, "cpus") + " CPUs",
+        "Julia: " + julia.get("version").str_or(""),
+        "",
+        "## Timing protocol `{protocol.version}`",
+        "",
+        "- Warm-ups: **{protocol.warmups}** (timed but excluded from aggregation)",
+        "- Timed runs: **{protocol.timed_runs}** interleaved round-robin across languages",
+        "- Estimator: **{protocol.estimator}** (primary wall); mean retained in `stats.*`",
+        "- Spread: stdev, min/max, and {protocol.ci_z.fixed(2)}σ CI on the mean",
+        "- Overlapping CIs ⇒ ranking **within noise** (no hard order)",
+        "",
+        "## Composite Language Score (0–100)",
+        "",
+        weights,
+        "",
+        "| Language | Score | Speed | Memory | Reliability | Cycle | LoC | Geo wall | Geo RSS | Geo cycle | Pass | Code LoC |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    order = protocol.targets.sorted_by(|a, b| { score_of(composite, a) > score_of(composite, b) })
+    for order { @out.push(score_row(it, composite.get(it))) }
+    best = member(composite.get(winner), "score")
+    @out.extend(["", "**Overall winner: `{winner}`** ({best})", "", "### Category winners"])
+    winners = report.get("category_winners")
+    for winners.keys_or_none() { @out.push("- **{it}**: `{member(winners, it)}`") }
+    out.join("\n") + "\n"
+}
+
+score_of(composite: Json, target: str) : f64 => composite.get(target).get("score").float_or(0.0)
+
+score_row(target: str, scores: Json) : str {
+    raw = scores.get("raw")
+    score = member(scores, "score")
+    memory = raw.get("geo_rss_kb").float_or(0.0).to_int()
+    lines = raw.get("loc_code").int_or(0)
+    rate = raw.get("pass_rate").number()
+    cells = ["speed", "memory", "reliability", "cycle", "loc"].map(member(scores, it)) + [
+        raw.get("geo_mean_s").float_or(0.0).fixed(4) + "s",
+        memory > 0 ? "{memory}" : "—",
+        raw.get("geo_cycle_s").float_or(0.0).fixed(4) + "s",
+        rate == none ? "—" : (100.0 * rate).fixed(0) + "%",
+        lines > 0 ? "{lines}" : "—",
+    ]
+    "| `{target}` | **{score}** | " + cells.join(" | ") + " |"
+}
+
+/// The lines of `report.pdf`.
++pdf_lines(report: Json, protocol: Protocol) : [str] {
+    machine, loc = report.get("machine"), report.get("loc")
+    out = [
+        "Super 20-Algo Benchmark Suite",
+        "Generated: " + member(report, "generated_at"),
+        "Host: " + member(machine, "hostname") + " cpus=" + member(machine, "cpus"),
+        "",
+        "LOC by language (code):",
+    ]
+    by_language = loc.get("by_language")
+    for by_language.keys_or_none() { @out.push("  {it}: {line_counts(by_language.get(it))}") }
+    @out.extend(["  GRAND: " + line_counts(loc.get("grand")), "", "Standings (geo-mean vs C):"])
+    standings = report.get("standings")
+    for standings.keys_or_none().sorted_by(|a, b| { standings.get(a).float_or(0.0) > standings.get(b).float_or(0.0) }) {
+        @out.push("  {it}: {standings.get(it).float_or(0.0).fixed(3)}x")
+    }
+    @out.push("")
+    for algo in report.get("algorithms").items_or_none() {
+        name, gate, checksum = member(algo, "name"), member(algo, "gate"), member(algo, "reference_checksum")
+        lines = loc.get("per_algo").get(name)
+        counts = LOC_SOURCES.map("{it[0]}={code_lines(lines.get(it[0]))}").join(" ")
+        @out.push("{name} gate={gate} cs={checksum} LOC[{counts}]")
+        for algo.get("targets").items_or_none() { @out.push("  {pdf_result(it, protocol)}") }
+    }
+    out
+}
+
+code_lines(counts: Json) : i64 => counts.get("code").int_or(0)
+
+line_counts(counts: Json) : str {
+    total = counts.get("total").int_or(0)
+    "total={total} code={code_lines(counts)}"
+}
+
+pdf_result(result: Json, protocol: Protocol) : str {
+    status = member(result, "status")
+    head = member(result, "target") + ": " + status
+    if status != "ok" { return "{head} " + result.get("detail").str_or("").truncate(60) }
+    wall = wall_primary(result.get("stats"), protocol)
+    wall == none ? head : "{head} {protocol.wall_primary()}={wall.fixed(4)}s"
+}
+
+/// A PDF file of one page with the first 90 of `lines` in Helvetica.
++pdf(title: str, lines: [str]) : [i64] {
+    text = ["BT", "/F1 10 Tf", "50 780 Td", "14 TL"]
+    for lines.take(90) { @text.push("({pdf_text(it.truncate(110))}) Tj T*") }
+    @text.push("ET")
+    stream = latin1(text.join("\n"))
+    objects = [
+        ascii("1 0 obj<< /Type /Catalog /Pages 2 0 R >>endobj\n"),
+        ascii("2 0 obj<< /Type /Pages /Kids [3 0 R] /Count 1 >>endobj\n"),
+        ascii("3 0 obj<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>endobj\n"),
+        ascii("4 0 obj<< /Length {len(stream)} >>stream\n") + stream + ascii("\nendstream\nendobj\n"),
+        ascii("5 0 obj<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>endobj\n"),
+    ]
+    // The second line has bytes above 127, so that programs treat the file as binary.
+    out = ascii("%PDF-1.4\n%") + [226, 227, 207, 211, 10]
+    offsets: [i64] = []
+    for objects {
+        @offsets.push(len(out))
+        @out.extend(it)
+    }
+    table = len(out)
+    size = len(offsets) + 1
+    @out.extend(ascii("xref\n0 {size}\n0000000000 65535 f \n"))
+    for offsets { @out.extend(ascii("{it}".pad_left(10, "0") + " 00000 n \n")) }
+    @out.extend(ascii("trailer<< /Size {size} /Root 1 0 R /Info << /Title ({pdf_text(title)}) >> >>\nstartxref\n{table}\n%%EOF\n"))
+    out
+}
+
+pdf_text(text: str) : str => text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+/// The bytes of a text; those of ASCII characters are their codes.
+ascii(text: str) : [i64] {
+    out: [i64] = []
+    for 0..byte_len(text) { @out.push(byte_at(text, it)) }
+    out
+}
+
+/// The text in Latin-1, as the font wants it, with `?` for what that does not have.
+latin1(text: str) : [i64] {
+    out: [i64] = []
+    for 0..char_count(text) {
+        code = ord(text[it])
+        @out.push(code < 256 ? code : 63)
+    }
+    out
+}
+
+// --- tests ---------------------------------------------------------------------------------------------
+
+test "values as text" {
+    assert_eq([Json.Null, Json.Float(1.0), Json.Int(1), Json.Str("a"), Json.Bool(true)].map(shown(it)), ["None", "1.0", "1", "a", "True"])
+}
+
+test "a row of the table" {
+    raw = Json.of([["geo_mean_s", Json.Float(0.12345)], ["geo_rss_kb", Json.Float(2048.9)], ["pass_rate", Json.Float(0.95)], ["loc_code", Json.Int(12)]])
+    row = Json.of([["speed", Json.Float(100.0)], ["score", Json.Float(89.25)], ["raw", raw]])
+    assert_eq(score_row("c", row), "| `c` | **89.25** | 100.0 | None | None | None | None | 0.1235s | 2048 | 0.0000s | 95% | 12 |")
+}
+
+test "the table of a PDF points to its objects" {
+    bytes = pdf("T (1)", ["a (b) \\", "é —"])
+    text = ""
+    for bytes { text += chr(it) }
+    #assert(text.contains("(a \\(b\\) \\\\) Tj T*") && text.contains("/Title (T \\(1\\))"))
+    #assert(bytes.contains(233) && text.contains(" ?) Tj"))
+    at = text.find("0000000000 65535 f \n") + 20
+    for 0..5 {
+        offset = to_i64(text[at + it * 20..at + it * 20 + 10]) or -1
+        assert_eq(text[offset..offset + 7], "{it + 1} 0 obj")
+    }
+}

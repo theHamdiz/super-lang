@@ -1,0 +1,172 @@
+//! Laws for `std.ai.tensor`: views against plain index arithmetic, shapes, the matrix product and
+//! int8 quantization. The values are small multiples of 1/8, so sums of products are exact.
+
+/// `n` values from an array of integers: multiples of 1/8 below 64, so sums of products are exact.
+law_values(ks: _, n: i64) {
+    out = []
+    have = host.sys_arr_len(ks)
+    for 0..n {
+        k = 0
+        if have > 0 { k = ks[it % have] + 97 * it }
+        out = host.sys_arr_push(out, host.sys_to_float((k & 1023) - 512) / 8.0)
+    }
+    out
+}
+
+law_tensor(ks: _, shape: _) : Tensor {
+    n = 1
+    for shape { n = n * it }
+    Tensor.new(law_values(ks, n), shape) or Tensor.zeros([0])
+}
+
+/// A view with an offset and swapped strides: rows `lo..hi` of `t`, transposed.
+law_view(t: Tensor, lo: i64, hi: i64) : Tensor => (t.slice0(lo, hi) or t).transpose()
+
+#law("an element of a view is the element of the tensor it was taken from")
+tensor_views(ks: _, i: i64, j: i64) {
+    m = (i & 3) + 1
+    n = (j & 3) + 1
+    t = law_tensor(ks, [m, n, 2])
+    raw = law_values(ks, m * n * 2)
+    lo = ((i % m) + m) % m
+    view = law_view(t, lo, m)
+    #assert(view.shape == [2, n, m - lo] && view.ndim() == 3 && view.numel() == 2 * n * (m - lo))
+    flat = []
+    for a in 0..2 {
+        for b in 0..n {
+            for c in lo..m {
+                want = raw[c * n * 2 + b * 2 + a]
+                #assert(t.at([c, b, a]) == want && view.at([a, b, c - lo]) == want)
+                #assert(((t.row(c) or t).row(b) or t).at([a]) == want && t.data[tn_index(t, [c, b, a])] == want)
+                flat = host.sys_arr_push(flat, want)
+            }
+        }
+    }
+    #assert(view.to_array() == flat && view.contiguous().to_array() == flat && view.contiguous().is_contiguous())
+    #assert(view.transpose().transpose().to_array() == flat && t.is_contiguous() && t.to_array() == raw)
+}
+
+#law("an index outside the shape reaches nothing")
+tensor_bounds(ks: _, i: i64, j: i64) {
+    t = law_view(law_tensor(ks, [4, 3]), 1, 3)
+    r = (i & 7) - 2
+    c = (j & 7) - 2
+    inside = r >= 0 && r < 3 && c >= 0 && c < 2
+    #assert(t.in_bounds([r, c]) == inside && (t.flat_index([r, c]) >= 0) == inside && host.__is_err(t.at([r, c])) == !inside)
+    #assert(!t.in_bounds([r]) && !t.in_bounds([r, c, 0]) && t.flat_index([]) == -1)
+    before = t.to_array()
+    was = t.at2(r, c)
+    #assert(@t.set([r, c], 1000.0) == inside && t.at2(r, c) == (inside ? 1000.0 : 0.0))
+    // Only that element changed.
+    if inside { @t.set([r, c], was) }
+    #assert(t.to_array() == before)
+    #assert(host.__is_err(t.row(r)) == (r < 0 || r >= 3) && host.__is_err(t.slice0(r, c)) == (r < 0 || c < r || c > 3))
+}
+
+#law("a tensor is made only from a shape that counts its elements")
+tensor_shapes(xs: _, i: i64) {
+    shape = []
+    size = 1
+    for xs {
+        if index < 4 {
+            d = (it & 7) - 1
+            shape = host.sys_arr_push(shape, d)
+            size = d < 0 || size < 0 ? -1 : size * d
+        }
+    }
+    have = i & 63
+    if size >= 0 && i % 2 == 0 { have = size }
+    data = law_values(xs, have)
+    made = Tensor.new(data, shape) or err { Tensor.zeros([]) }
+    #assert(host.__is_err(Tensor.new(data, shape)) == (size != have))
+    line = Tensor.new(data, [have]) or Tensor.zeros([])
+    #assert(host.__is_err(line.reshape(shape)) == (size != have))
+    if size == have {
+        #assert(made.to_array() == data && (line.reshape(shape) or line).to_array() == data && made.shape == shape)
+        #assert((made.reshape([have]) or made).to_array() == data)
+    }
+    full = Tensor.full(shape, 2.5)
+    #assert(host.sys_arr_len(full.data) == full.numel() && tn_sum(full) == 2.5 * host.sys_to_float(full.numel()))
+}
+
+#law("a tensor whose elements do not follow each other has to be copied before a reshape")
+tensor_reshape(ks: _, i: i64) {
+    m = (i & 3) + 1
+    t = law_tensor(ks, [m, 3])
+    turned = t.transpose()
+    #assert(host.__is_err(turned.reshape([3 * m])) == (m > 1) && turned.is_contiguous() == (m == 1))
+    line = turned.contiguous().reshape([3 * m]) or t
+    #assert(line.to_array() == turned.to_array() && line.shape == [3 * m])
+}
+
+#law("addition and scaling work element by element on any view")
+tensor_arithmetic(ks: _, js: _, i: i64) {
+    a = law_view(law_tensor(ks, [4, 3]), i & 3, 4)
+    b = law_view(law_tensor(js, [4, 3]), i & 3, 4)
+    s = tn_add(a, b) or a
+    xs, ys, zs = a.to_array(), b.to_array(), s.to_array()
+    peak = 0.0
+    for xs {
+        #assert(zs[index] == it + ys[index])
+        if host.sys_abs(it) > peak { peak = host.sys_abs(it) }
+    }
+    #assert(tn_same_shape(a, s) && tn_sum(s) == tn_sum(a) + tn_sum(b) && tn_max_abs(a) == peak)
+    #assert(tn_scale(a, -0.5).to_array() == xs.map(it * -0.5) && host.__is_err(tn_add(a, a.transpose())) == ((i & 3) != 1))
+    k = (i % 12).abs() % host.sys_arr_len(xs)
+    c = a.contiguous()
+    c.data[k] = c.data[k] + 0.5
+    #assert(tn_close(a, c, 0.5) && !tn_close(a, c, 0.49) && tn_close(c, c, 0.0) && !tn_close(a, a.transpose(), 1.0e9) == ((i & 3) != 1))
+}
+
+#law("the matrix product is the row by column sum, on views as well")
+tensor_matmul(ks: _, js: _, i: i64) {
+    m = (i & 3) + 1
+    n = ((i >> 2) & 3) + 1
+    a = law_view(law_tensor(ks, [4, m]), (i >> 4) & 3, 4)
+    k = a.shape[1]
+    b = law_tensor(js, [n, k]).transpose()
+    p = tn_matmul(a, b) or a
+    #assert(p.shape == [m, n])
+    for r in 0..m {
+        for c in 0..n {
+            want = 0.0
+            for 0..k { want += a.at2(r, it) * b.at2(it, c) }
+            #assert(p.at2(r, c) == want && tn_dot(a.row(r) or a, b.transpose().row(c) or b) == want)
+        }
+    }
+    #assert(tn_close(tn_matmul_naive(a, b), p, 0.0) && tn_close(tn_matmul_or(a, b, a), p, 0.0))
+    // The transposed product is the product of the transposed factors in reverse.
+    #assert(tn_close(tn_matmul(b.transpose(), a.transpose()) or a, p.transpose(), 0.0))
+    wide = Tensor.zeros([k + 1, 2])
+    #assert(host.__is_err(tn_matmul(a, wide)) && tn_matmul_or(a, wide, b).to_array() == b.to_array())
+    #assert(host.__is_err(tn_dot(Tensor.zeros([k]), Tensor.zeros([k + 1]))) && host.__is_err(tn_dot(a, a)))
+}
+
+#law("a quantized tensor is off by at most half a step and keeps its largest element")
+tensor_quantize(ks: _, i: i64, power: i64) {
+    k = host.sys_pow(2.0, host.sys_to_float((power & 255) - 128))
+    t = tn_scale(law_view(law_tensor(ks, [4, 3]), i & 3, 4), k)
+    q = tn_quantize_i8(t)
+    back = tn_dequant(q)
+    peak = tn_max_abs(t)
+    #assert(q.shape == t.shape && tn_close(back, t, 0.5000001 * q.scale))
+    #assert(tn_quant_error(t) <= 0.5000001 * q.scale && tn_max_abs(back) <= peak * 1.0000001)
+    if peak == 0.0 {
+        #assert(q.scale == 1.0 && tn_max_abs(back) == 0.0)
+        return
+    }
+    #assert(host.sys_abs(q.scale * 127.0 / peak - 1.0) < 1.0e-15 && host.sys_abs(tn_max_abs(back) / peak - 1.0) < 1.0e-15)
+    top = 0
+    for q.data { if host.sys_abs(it) > top { top = host.sys_abs(it) } }
+    #assert(top == TN_QMAX)
+}
+
+#law("a matrix product needs two matrices whose inner sizes agree")
+tensor_product_shapes(i: i64, j: i64) {
+    m = (i & 3) + 1
+    n = (j & 3) + 1
+    a = Tensor.ones([2, m])
+    b = Tensor.ones([n, 3])
+    #assert(host.__is_err(tn_matmul(a, b)) == (m != n))
+    #assert(host.__is_err(tn_matmul(a, Tensor.ones([m]))) && host.__is_err(tn_matmul(Tensor.ones([m]), Tensor.ones([m, 2]))))
+}

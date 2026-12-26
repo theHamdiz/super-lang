@@ -1,0 +1,1797 @@
+//! std.core.collections — HashMap, Set, SortedMap, Deque, RingBuf, PriorityQueue, LruCache,
+//! BitSet, SpatialGrid
+//!
+//! Import with:
+//!   use std.core.collections
+//!
+//! Then:  s = Set.new()   @s.add("ana")   s.has("ana")
+//!        m = HashMap.new()   @m.put(Point{x: 1, y: 2}, "start")   m.get(Point{x: 1, y: 2})
+//!
+//! The containers take values of any type, and `for x in s` goes through them.
+
+// --- pipeline entry point kept from the original std.core.collections ------------
+
+/// Returns `x` unchanged.
++identity(x: i64) : i64 => x
+
+/// Running checksum into `acc[0]`: `(acc[0] * mul + v) % mod`.
+#inline
++fold_mul_mod(@acc, v: i64, mul: i64, mod: i64) {
+    acc[0] = (acc[0] * mul + v) % mod
+}
+
+/// Park–Miller multiplicative LCG (`s = s * 48271 % 2^31-1`).
++Lcg = {
+    s: i64 = 0
+    roll(@self) : i64 {
+        self.s = self.s * 48271 % 2147483647
+        self.s
+    }
+}
+
+/// glibc-style LCG (`(s * 1103515245 + 12345) % 2^31`) with `draw` / `pick` for small ranges.
++LcgGlibc = {
+    s: i64 = 0
+    roll(@self) : i64 {
+        self.s = (self.s * 1103515245 + 12345) % 2147483648
+        self.s
+    }
+    draw(@self, m: i64) : i64 {
+        v = @self.roll()
+        v / 256 % m
+    }
+    /// Alias of `draw` (bench / pipeline naming).
+    pick(@self, n: i64) : i64 => @self.draw(n)
+}
+
+/// Signed division truncating toward zero, which is what `/` does.
+#inline
++i_sdiv(a: i64, d: i64) : i64 => a / d
+
+#inline
++fold_mul_mod3(@acc, a: i64, b: i64, c: i64, mul: i64, mod: i64) {
+    fold_mul_mod(@acc, a, mul, mod)
+    fold_mul_mod(@acc, b, mul, mod)
+    fold_mul_mod(@acc, c, mul, mod)
+}
+
+/// Fixed-point linear fit (`w`, `bias`, `loss`) for bench kernels.
++gd_lin_fit_i(@xs, @ys, n: i64, iters: i64) : _ {
+    w = 0
+    bias = 0
+    for 0..iters {
+        gw = 0
+        gb = 0
+        for i in 0..n {
+            err = i_sdiv(w * xs[i], 65536) + bias - ys[i]
+            gw += err * xs[i]
+            gb += err
+        }
+        w -= i_sdiv(gw * 65536, n * 8000)
+        bias -= i_sdiv(gb, n * 4)
+    }
+    loss = 0
+    for i in 0..n {
+        err = i_sdiv(w * xs[i], 65536) + bias - ys[i]
+        loss += err * err
+    }
+    .{w, bias, loss}
+}
+
+/// Hindley–Milner style unify over Var/Con/Arrow nodes (path-compressed parents).
+/// kind: 0=Var, 1=Con, 2=Arrow.
++HmTypes = {
+    kind: _ = []
+    left: _ = []
+    right: _ = []
+    parent: _ = []
+    work_a: _ = []
+    work_b: _ = []
+    unions: i64 = 0
+
+    root(@self, x0: i64) : i64 {
+        x = x0
+        while self.parent[x] != x {
+            self.parent[x] = self.parent[self.parent[x]]
+            x = self.parent[x]
+        }
+        x
+    }
+
+    unify(@self, x: i64, y: i64) : bool {
+        self.work_a[0] = x
+        self.work_b[0] = y
+        sp = 1
+        while sp > 0 {
+            sp -= 1
+            rx = @self.root(self.work_a[sp])
+            ry = @self.root(self.work_b[sp])
+            if rx != ry {
+                kx = self.kind[rx]
+                ky = self.kind[ry]
+                if kx == 0 {
+                    self.parent[rx] = ry
+                    self.unions += 1
+                } else {
+                    if ky == 0 {
+                        self.parent[ry] = rx
+                        self.unions += 1
+                    } else {
+                        if kx == 1 || ky == 1 {
+                            if kx == 1 && ky == 1 && self.left[rx] == self.left[ry] {
+                                self.parent[ry] = rx
+                                self.unions += 1
+                            } else {
+                                return false
+                            }
+                        } else {
+                            self.parent[ry] = rx
+                            self.unions += 1
+                            self.work_a[sp] = self.left[rx]
+                            self.work_b[sp] = self.left[ry]
+                            sp += 1
+                            self.work_a[sp] = self.right[rx]
+                            self.work_b[sp] = self.right[ry]
+                            sp += 1
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+// --- array helpers -------------------------------------------------------
+
+// `len(value)` / `value.len()` is a compiler intrinsic: element count for
+// collections and UTF-8 byte count for strings. `char_count` counts scalars.
+
+/// New array of length `n` filled with `fill`.
++arr_new(n: i64, fill: i64) => host.sys_arr_new(n, fill)
+/// `a` with `v` appended.
++arr_push(a: _, v: _) => host.sys_arr_push(a, v)
+/// `a` without its last element (empty stays empty).
++arr_pop(a: _) => host.sys_arr_pop(a)
+/// `a` with index `i` replaced by `v`.
++arr_set(a: _, i: i64, v: _) => host.sys_arr_set(a, i, v)
+/// New array of `n` copies of `val`.
++arr_fill(n: i64, val: i64) => host.sys_arr_new(n, val)
+/// Fill `a[0..min(len(a), n))` with `val` (returns the filled array; bulk host path).
++arr_memset(a: _, n: i64, val: i64) => host.sys_arr_memset(a, n, val)
+/// Fill every element of `a` with `val`.
++arr_memset_all(a: _, val: i64) => host.sys_arr_memset(a, len(a), val)
+/// Stable in-place merge of the sorted runs a[lo..mid) and a[mid..hi) (`tmp` is scratch, len >= hi).
++merge_sorted(a: _, tmp: _, lo: i64, mid: i64, hi: i64) => host.sys_i64_merge(a, tmp, lo, mid, hi)
+
+/// Copy of `a` without the element at `at`.
++arr_remove_at(a: _, at: i64) {
+    out = []
+    for a {
+        if index != at { out = arr_push(out, it) }
+    }
+    out
+}
+
+/// Position of `v` in `a`, or -1.
++arr_find(a: _, v: i64) : i64 {
+    pos = -1
+    #unroll(8)
+    for a {
+        if pos < 0 && it == v { pos = index }
+    }
+    pos
+}
+
+// --- hashing ------------------------------------------------------------------
+
+/// Non-negative 31-bit hash of `v`.
++hash_i64(v: i64) : i64 {
+    // FX/Fibonacci-style avalanche constrained to a non-negative 31-bit value.
+    x = v ^ (v >> 32)
+    x = (x * 2654435761) ^ (x >> 16)
+    x & 2147483647
+}
+
+/// Smallest power of two greater than or equal to `n`.
++next_pow2_i64(n: i64) : i64 {
+    ensure n > 1 else { return 1 }
+    x = n - 1
+    x = x | (x >> 1)
+    x = x | (x >> 2)
+    x = x | (x >> 4)
+    x = x | (x >> 8)
+    x = x | (x >> 16)
+    x = x | (x >> 32)
+    x + 1
+}
+
+// --- HashMap: keys and values of any type, in the order they were added --------
+
+/// A key of a `HashMap` or `SortedMap` with its value.
++Entry = {
+    key: _
+    value: _
+}
+
+/// Place in a table of any size for a key. Keys that are equal have the same.
+key_hash(key: _) : i64 => hash_i64(key.hash())
+
+/// Whether two values are the same key. The float that equals nothing is a key like any other.
+key_same(a: _, b: _) : bool => a == b || (a != a && b != b)
+
+/// `HashMap` finds a value by a key of any type: a number, a text, a struct, a list. Its entries
+/// keep the order in which they were added. Two keys are the same if `==` says so.
+///
+/// For keys that are text, a map in braces (`{ann: 3}`) does the same with less to write.
++HashMap: Iter, Eq, Display = {
+    /// Number of entries.
+    size: i64 = 0
+    // For each place of the table 0 if it was never used, -1 if its entry was removed, and
+    // otherwise the number of the entry, counted from 1.
+    -table: _ = []
+    // The entries. A removed one has the hash -1.
+    -hashes: _ = []
+    -names: _ = []
+    -items: _ = []
+    -cursor: i64 = 0
+
+    /// Empty `HashMap`.
+    new() : HashMap => HashMap.with_capacity(8)
+
+    /// Empty `HashMap` with room for `wanted` entries.
+    with_capacity(wanted: i64) : HashMap {
+        room = next_pow2_i64(if wanted < 4 { 8 } else { wanted * 2 })
+        HashMap{table: arr_new(room, 0)}
+    }
+
+    /// Number of entries.
+    len(self) : i64 => self.size
+
+    /// Is there no entry?
+    is_empty(self) : bool => self.size == 0
+
+    /// Number of the entry of `key`, or -1.
+    -find(self, key: _, hash: i64) : i64 {
+        last = len(self.table) - 1
+        at = hash & last
+        loop {
+            entry = self.table[at]
+            if entry == 0 { return -1 }
+            if entry > 0 && self.hashes[entry - 1] == hash && key_same(self.names[entry - 1], key) {
+                return entry - 1
+            }
+            at = (at + 1) & last
+        }
+    }
+
+    /// Is there a value for `key`?
+    has(self, key: _) : bool => self.find(key, key_hash(key)) >= 0
+
+    /// The value for `key`, or `none`.
+    get(self, key: _) : _? {
+        entry = self.find(key, key_hash(key))
+        if entry < 0 { return none }
+        self.items[entry]
+    }
+
+    /// Set the value for `key`. Gives the one it had before, or `none`.
+    put(@self, key: _, value: _) : _? {
+        hash = key_hash(key)
+        entry = self.find(key, hash)
+        if entry >= 0 {
+            old = self.items[entry]
+            self.items[entry] = value
+            return old
+        }
+        @self.append(key, value, hash)
+        none
+    }
+
+    /// Change the value for `key` to `change(value)`. If there is none, it starts as `start`.
+    /// Gives the new value: `@counts.update(word, 0, |n| => n + 1)`.
+    update(@self, key: _, start: _, change: _) : _ {
+        hash = key_hash(key)
+        entry = self.find(key, hash)
+        if entry < 0 {
+            value = change(start)
+            @self.append(key, value, hash)
+            return value
+        }
+        // The map lets go of the value first, so that `change` can write to it in place.
+        value = self.items[entry]
+        self.items[entry] = none
+        value = change(value)
+        self.items[entry] = value
+        value
+    }
+
+    -append(@self, key: _, value: _, hash: i64) {
+        // Removed entries count too: they fill the table until it is built anew.
+        if (len(self.names) + 1) * 4 > len(self.table) * 3 { @self.rebuild() }
+        @self.hashes.push(hash)
+        @self.names.push(key)
+        @self.items.push(value)
+        @self.enter(hash, len(self.names))
+        self.size += 1
+    }
+
+    /// Note in the table where entry `number` is.
+    -enter(@self, hash: i64, number: i64) {
+        last = len(self.table) - 1
+        at = hash & last
+        while self.table[at] > 0 { at = (at + 1) & last }
+        self.table[at] = number
+    }
+
+    /// A table with room for twice the entries, without the removed ones.
+    -rebuild(@self) {
+        if self.size < len(self.names) {
+            hashes = []
+            names = []
+            items = []
+            for hash in self.hashes {
+                if hash >= 0 {
+                    @hashes.push(hash)
+                    @names.push(self.names[index])
+                    @items.push(self.items[index])
+                }
+            }
+            self.hashes, self.names, self.items = hashes, names, items
+        }
+        self.table = arr_new(next_pow2_i64(self.size * 2 + 5), 0)
+        for number in 0..self.size { @self.enter(self.hashes[number], number + 1) }
+    }
+
+    /// Remove the entry of `key`. Gives its value, or `none`.
+    remove(@self, key: _) : _? {
+        hash = key_hash(key)
+        entry = self.find(key, hash)
+        if entry < 0 { return none }
+        last = len(self.table) - 1
+        at = hash & last
+        while self.table[at] != entry + 1 { at = (at + 1) & last }
+        self.table[at] = -1
+        value = self.items[entry]
+        self.hashes[entry] = -1
+        self.names[entry] = none
+        self.items[entry] = none
+        self.size -= 1
+        value
+    }
+
+    /// Remove every entry.
+    clear(@self) { self = HashMap.new() }
+
+    /// The entries, in the order they were added.
+    entries(self) : _ {
+        found = []
+        for hash in self.hashes {
+            if hash >= 0 { @found.push(Entry{key: self.names[index], value: self.items[index]}) }
+        }
+        found
+    }
+
+    /// The keys, in the order they were added.
+    keys(self) : _ => self.entries().map(it.key)
+
+    /// The values, in the order of their keys.
+    values(self) : _ => self.entries().map(it.value)
+
+    /// `for entry in map` gives each `Entry`.
+    next(@self) {
+        while self.cursor < len(self.hashes) {
+            at = self.cursor
+            self.cursor += 1
+            if self.hashes[at] >= 0 { return Entry{key: self.names[at], value: self.items[at]} }
+        }
+        none
+    }
+
+    /// The same keys with the same values, in any order.
+    eq(self, other) : bool {
+        if self.size != other.size { return false }
+        for entry in self.entries() {
+            if !other.has(entry.key) || other.get(entry.key) != entry.value { return false }
+        }
+        true
+    }
+
+    display(self) : str => "\{" + self.entries().map("{it.key}: {it.value}").join(", ") + "}"
+}
+
+/// A `HashMap` that knows its types: `ages = Dict[User, i64].new()`. A key or a value of another
+/// type is an error of the compiler, and what comes out needs no test.
++Dict[K, V]: Iter, Eq, Display = {
+    -table: HashMap
+
+    /// Empty `Dict`.
+    new() : Dict[K, V] => .{table: HashMap.new()}
+
+    /// Number of entries.
+    len(self) : i64 => self.table.size
+
+    /// Is there no entry?
+    is_empty(self) : bool => self.table.size == 0
+
+    /// Is there a value for `key`?
+    has(self, key: K) : bool => self.table.has(key)
+
+    /// The value for `key`, or `none`.
+    get(self, key: K) : V? => self.table.get(key)
+
+    /// Set the value for `key`. Gives the one it had before, or `none`.
+    put(@self, key: K, value: V) : V? => @self.table.put(key, value)
+
+    /// Change the value for `key` to `change(value)`. If there is none, it starts as `start`.
+    /// Gives the new value.
+    update(@self, key: K, start: V, change: Fn[V, V]) : V => @self.table.update(key, start, change)
+
+    /// Remove the entry of `key`. Gives its value, or `none`.
+    remove(@self, key: K) : V? => @self.table.remove(key)
+
+    /// Remove every entry.
+    clear(@self) { @self.table.clear() }
+
+    /// The keys, in the order they were added.
+    keys(self) : [K] {
+        out: [K] = []
+        for key in self.table.keys() { @out.push(key) }
+        out
+    }
+
+    /// The values, in the order of their keys.
+    values(self) : [V] {
+        out: [V] = []
+        for value in self.table.values() { @out.push(value) }
+        out
+    }
+
+    /// `for entry in dict` gives each `Entry`.
+    next(@self) => @self.table.next()
+
+    /// The same keys with the same values, in any order.
+    eq(self, other) : bool => self.table == other.table
+
+    display(self) : str => "{self.table}"
+}
+
+// --- Set: each value once -------------------------------------------------------
+
+/// `Set` holds each value once, whatever its type, in the order they were added.
++Set: Iter, Eq, Display = {
+    /// Number of values.
+    size: i64 = 0
+    -map: HashMap
+
+    /// Empty `Set`.
+    new() : Set => Set{map: HashMap.new()}
+
+    /// The values of the list `xs`, each once.
+    of(xs: _) : Set {
+        all = Set.new()
+        for x in xs { @all.add(x) }
+        all
+    }
+
+    /// Number of values.
+    len(self) : i64 => self.size
+
+    /// Is it empty?
+    is_empty(self) : bool => self.size == 0
+
+    /// Is `value` in the set?
+    has(self, value: _) : bool => self.map.has(value)
+
+    /// Add `value`. Was it new?
+    add(@self, value: _) : bool {
+        _ = @self.map.put(value, true)
+        new = self.map.size > self.size
+        self.size = self.map.size
+        new
+    }
+
+    /// Remove `value`. Was it there?
+    remove(@self, value: _) : bool {
+        _ = @self.map.remove(value)
+        was = self.map.size < self.size
+        self.size = self.map.size
+        was
+    }
+
+    /// Remove every value.
+    clear(@self) { self = Set.new() }
+
+    /// The values, in the order they were added.
+    items(self) : _ => self.map.keys()
+
+    /// Values that are in this set or in `other`.
+    union(self, other: Set) : Set {
+        all = self
+        for x in other.items() { @all.add(x) }
+        all
+    }
+
+    /// Values that are in both sets.
+    intersect(self, other: Set) : Set => Set.of(self.items().keep(other.has(it)))
+
+    /// Values of this set that are not in `other`.
+    difference(self, other: Set) : Set => Set.of(self.items().keep(!other.has(it)))
+
+    /// Is every value of this set in `other`?
+    is_subset(self, other: Set) : bool => self.items().all(other.has(it))
+
+    /// `for x in set` gives each value.
+    next(@self) {
+        entry = @self.map.next()
+        if entry == none { return none }
+        entry.key
+    }
+
+    /// The same values, in any order.
+    eq(self, other) : bool => self.size == other.size && self.is_subset(other)
+
+    display(self) : str => "\{" + self.items().map("{it}").join(", ") + "}"
+}
+
+// --- SortedMap: keys in order ----------------------------------------------------
+
+/// `SortedMap` keeps its keys in order and finds them by halving, so it can tell the first and
+/// last key, the nearest one, and all between two. A new key moves those behind it, which costs
+/// little up to some ten thousand keys.
++SortedMap: Iter, Eq, Display = {
+    -names: _ = []
+    -items: _ = []
+    -cursor: i64 = 0
+
+    /// Empty `SortedMap`.
+    new() : SortedMap => SortedMap{}
+
+    /// Number of entries.
+    len(self) : i64 => len(self.names)
+
+    /// Is there no entry?
+    is_empty(self) : bool => len(self.names) == 0
+
+    /// How many keys come before `key`.
+    rank(self, key: _) : i64 {
+        low = 0
+        high = len(self.names)
+        while low < high {
+            middle = (low + high) / 2
+            if self.names[middle] < key { low = middle + 1 } else { high = middle }
+        }
+        low
+    }
+
+    -find(self, key: _) : i64 {
+        at = self.rank(key)
+        if at < len(self.names) && self.names[at] == key { at } else { -1 }
+    }
+
+    /// Is there a value for `key`?
+    has(self, key: _) : bool => self.find(key) >= 0
+
+    /// The value for `key`, or `none`.
+    get(self, key: _) : _? {
+        at = self.find(key)
+        if at < 0 { return none }
+        self.items[at]
+    }
+
+    /// Set the value for `key`. Gives the one it had before, or `none`.
+    put(@self, key: _, value: _) : _? {
+        at = self.rank(key)
+        if at < len(self.names) && self.names[at] == key {
+            old = self.items[at]
+            self.items[at] = value
+            return old
+        }
+        @self.names.insert(at, key)
+        @self.items.insert(at, value)
+        none
+    }
+
+    /// Remove the entry of `key`. Gives its value, or `none`.
+    remove(@self, key: _) : _? {
+        at = self.find(key)
+        if at < 0 { return none }
+        _ = @self.names.remove(at)
+        @self.items.remove(at)
+    }
+
+    /// Entry number `at` in the order of the keys, or `none`.
+    nth(self, at: i64) : Entry? {
+        if at < 0 || at >= len(self.names) { return none }
+        Entry{key: self.names[at], value: self.items[at]}
+    }
+
+    /// The entry with the smallest key, or `none`.
+    first(self) : Entry? => self.nth(0)
+
+    /// The entry with the largest key, or `none`.
+    last(self) : Entry? => self.nth(len(self.names) - 1)
+
+    /// The keys, in order.
+    keys(self) : _ => self.names
+
+    /// The values, in the order of their keys.
+    values(self) : _ => self.items
+
+    /// The entries, in the order of their keys.
+    entries(self) : _ => self.names.map(Entry{key: it, value: self.items[index]})
+
+    /// The entries whose key is at least `from` and below `to`, in order.
+    range(self, from: _, to: _) : _ {
+        found = []
+        for at in self.rank(from)..self.rank(to) {
+            @found.push(Entry{key: self.names[at], value: self.items[at]})
+        }
+        found
+    }
+
+    /// `for entry in map` gives each `Entry`, in the order of the keys.
+    next(@self) {
+        self.cursor += 1
+        self.nth(self.cursor - 1)
+    }
+
+    /// The same keys with the same values.
+    eq(self, other) : bool => self.names == other.names && self.items == other.items
+
+    display(self) : str => "\{" + self.entries().map("{it.key}: {it.value}").join(", ") + "}"
+}
+
+// --- IntMap: integers to integers ----------------------------------------------
+
+/// `IntMap` is a `HashMap` for integers only, which native code keeps in plain arrays. It suits
+/// large tables of row numbers; its entries have no order.
++IntMap = {
+    /// Keys, parallel with `vals`. Defaults to `[]`.
+    keys: _ = []
+    /// Values, parallel with `keys`. Defaults to `[]`.
+    vals: _ = []
+    /// Probe state of each slot. Defaults to `[]`.
+    states: _ = []
+    /// Slot count. Defaults to `0`.
+    cap: i64 = 0
+    /// Number of live entries. Defaults to `0`.
+    size: i64 = 0
+    /// Slots that are not free: live entries and removed ones. Defaults to `0`.
+    used: i64 = 0
+
+    /// Empty `IntMap` ready to insert into.
+    new() : IntMap => IntMap.with_capacity(16)
+
+    /// `IntMap` sized for at least `wanted` entries.
+    with_capacity(wanted: i64) : IntMap {
+        cap = next_pow2_i64(wanted)
+        if cap < 4 { cap = 4 }
+        IntMap.{keys: arr_new(cap, 0), vals: arr_new(cap, 0), states: arr_new(cap, 0), cap, size: 0}
+    }
+
+    /// Slot of `key`, or -1 when it is absent.
+    find(self, key: i64) : i64 {
+        at = hash_i64(key) & (self.cap - 1)
+        limit = self.cap
+        for 0..limit {
+            slot_state = self.states[at]
+            if slot_state == 0 { return -1 }
+            if slot_state == 1 && self.keys[at] == key { return at }
+            at = (at + 1) & (self.cap - 1)
+        }
+        -1
+    }
+
+    /// True when `key` is a member.
+    has(self, key: i64) : bool => self.find(key) >= 0
+
+    /// Value stored for `key`, or `none` when absent.
+    get(self, key: i64) : i64? {
+        at = self.find(key)
+        ensure at >= 0 else { return none }
+        self.vals[at]
+    }
+
+    /// Build the table anew with `wanted` slots, without the removed entries.
+    rehash(@self, wanted: i64) : i64 {
+        old_keys = self.keys
+        old_vals = self.vals
+        old_states = self.states
+        old_cap = self.cap
+        self.cap = next_pow2_i64(wanted)
+        self.keys = arr_new(self.cap, 0)
+        self.vals = arr_new(self.cap, 0)
+        self.states = arr_new(self.cap, 0)
+        self.size = 0
+        self.used = 0
+        for 0..old_cap {
+            if old_states[it] == 1 { @self.put(old_keys[it], old_vals[it]) }
+        }
+        self.cap
+    }
+
+    /// Returns the previous value when replacing an entry.
+    put(@self, key: i64, value: i64) : i64? {
+        found = self.find(key)
+        if found >= 0 {
+            old = self.vals[found]
+            self.vals = arr_set(self.vals, found, value)
+            return old
+        }
+        // Removed entries fill the table too. It grows only when the live ones need the room.
+        if (self.used + 1) * 10 >= self.cap * 7 {
+            @self.rehash((self.size + 1) * 10 >= self.cap * 4 ? self.cap * 2 : self.cap)
+        }
+        at = hash_i64(key) & (self.cap - 1)
+        tomb = -1
+        limit = self.cap
+        for 0..limit {
+            slot_state = self.states[at]
+            if slot_state == 2 && tomb < 0 { tomb = at }
+            if slot_state == 0 {
+                if tomb >= 0 { at = tomb } else { self.used += 1 }
+                self.keys = arr_set(self.keys, at, key)
+                self.vals = arr_set(self.vals, at, value)
+                self.states = arr_set(self.states, at, 1)
+                self.size += 1
+                return none
+            }
+            at = (at + 1) & (self.cap - 1)
+        }
+        none
+    }
+
+    /// Delete `key`, or `none` when absent.
+    remove(@self, key: i64) : i64? {
+        at = self.find(key)
+        ensure at >= 0 else { return none }
+        old = self.vals[at]
+        self.states = arr_set(self.states, at, 2)
+        self.size -= 1
+        old
+    }
+
+    /// Remove every entry.
+    clear(@self) : i64 {
+        self.keys = arr_new(self.cap, 0)
+        self.vals = arr_new(self.cap, 0)
+        self.states = arr_new(self.cap, 0)
+        self.size = 0
+        self.used = 0
+        0
+    }
+}
+
+// --- Deque: a queue open at both ends -------------------------------------------
+
+/// `Deque` takes and gives values at both ends, each in the same short time however long it is.
++Deque: Iter, Eq = {
+    /// Number of values.
+    size: i64 = 0
+    // The values lie in a circle that begins at `head`.
+    -room: _ = []
+    -head: i64 = 0
+
+    /// Empty `Deque`.
+    new() : Deque => Deque{}
+
+    /// Number of values.
+    len(self) : i64 => self.size
+
+    /// Is it empty?
+    is_empty(self) : bool => self.size == 0
+
+    -place(self, i: i64) : i64 => (self.head + i) & (len(self.room) - 1)
+
+    -grow(@self) {
+        room = self.items()
+        for self.size..next_pow2_i64(self.size * 2 + 4) { @room.push(none) }
+        self.room = room
+        self.head = 0
+    }
+
+    /// Add `value` behind the last one.
+    push(@self, value: _) {
+        if self.size == len(self.room) { @self.grow() }
+        self.room[self.place(self.size)] = value
+        self.size += 1
+    }
+
+    /// Add `value` before the first one.
+    push_front(@self, value: _) {
+        if self.size == len(self.room) { @self.grow() }
+        self.head = self.place(len(self.room) - 1)
+        self.room[self.head] = value
+        self.size += 1
+    }
+
+    /// Take the last value, or `none`.
+    pop(@self) : _? {
+        if self.size == 0 { return none }
+        self.size -= 1
+        at = self.place(self.size)
+        value = self.room[at]
+        self.room[at] = none
+        value
+    }
+
+    /// Take the first value, or `none`.
+    pop_front(@self) : _? {
+        if self.size == 0 { return none }
+        value = self.room[self.head]
+        self.room[self.head] = none
+        self.head = self.place(1)
+        self.size -= 1
+        value
+    }
+
+    /// Value number `i` from the front, or `none`.
+    at(self, i: i64) : _? {
+        if i < 0 || i >= self.size { return none }
+        self.room[self.place(i)]
+    }
+
+    /// The first value, or `none`.
+    first(self) : _? => self.at(0)
+
+    /// The last value, or `none`.
+    last(self) : _? => self.at(self.size - 1)
+
+    /// The values from front to back.
+    items(self) : _ {
+        found = []
+        for i in 0..self.size { @found.push(self.room[self.place(i)]) }
+        found
+    }
+
+    /// Remove every value.
+    clear(@self) { self = Deque{} }
+
+    /// `for x in deque` gives each value, from the front.
+    next(@self) => @self.pop_front()
+
+    eq(self, other) : bool => self.items() == other.items()
+}
+
+// --- RingBuf: a queue of a fixed size -------------------------------------------
+
+/// `RingBuf` keeps at most `cap` values. The first one in is the first one out.
++RingBuf: Iter, Eq = {
+    /// How many values fit.
+    cap: i64 = 0
+    /// Number of values.
+    count: i64 = 0
+    -data: _ = []
+    -head: i64 = 0
+
+    /// Empty `RingBuf` for `cap` values.
+    new(cap: i64) : RingBuf => RingBuf{cap, data: host.sys_arr_new(cap, none)}
+
+    /// Number of values.
+    len(self) : i64 => self.count
+
+    /// True when the buffer holds nothing.
+    is_empty(self) : bool => self.count == 0
+
+    /// True when another push would not fit.
+    is_full(self) : bool => self.count == self.cap
+
+    /// Add `value` at the end. When the buffer is full, it does not fit: `false`.
+    push(@self, value: _) : bool {
+        ensure self.count < self.cap else { return false }
+        self.data[(self.head + self.count) % self.cap] = value
+        self.count += 1
+        true
+    }
+
+    /// Add `value` at the end. When the buffer is full, the oldest value makes room for it.
+    /// `false` only if the buffer has no place at all.
+    push_overwrite(@self, value: _) : bool {
+        if self.count < self.cap { return @self.push(value) }
+        ensure self.cap > 0 else { return false }
+        self.data[self.head] = value
+        self.head = (self.head + 1) % self.cap
+        true
+    }
+
+    /// Take the oldest value, or `none`.
+    pop(@self) : _? {
+        ensure self.count > 0 else { return none }
+        value = self.data[self.head]
+        self.data[self.head] = none
+        self.head = (self.head + 1) % self.cap
+        self.count -= 1
+        value
+    }
+
+    /// The oldest value, which stays, or `none`.
+    peek(self) : _? => self.at(0)
+
+    /// Value number `i`, counted from the oldest, or `none`.
+    at(self, i: i64) : _? {
+        ensure i >= 0 && i < self.count else { return none }
+        self.data[(self.head + i) % self.cap]
+    }
+
+    /// The values, from the oldest on.
+    items(self) : _ {
+        found = []
+        for i in 0..self.count { @found.push(self.data[(self.head + i) % self.cap]) }
+        found
+    }
+
+    /// `for x in buffer` gives each value, from the oldest on.
+    next(@self) => @self.pop()
+
+    eq(self, other) : bool => self.items() == other.items()
+}
+
+// --- PriorityQueue: the smallest priority first ---------------------------------
+
+/// `PriorityQueue` gives the value with the smallest priority first. A priority is anything that
+/// has an order: a number, a text, a type that declares `Ord`. Values with the same priority come
+/// in the order they were added.
++PriorityQueue: Iter = {
+    // A heap: each entry comes before the two at twice its place.
+    -order: _ = []
+    -turns: _ = []
+    -vals: _ = []
+    -turn: i64 = 0
+
+    /// Empty `PriorityQueue`.
+    new() : PriorityQueue => PriorityQueue{}
+
+    /// Number of values.
+    len(self) : i64 => len(self.vals)
+
+    /// Is it empty?
+    is_empty(self) : bool => len(self.vals) == 0
+
+    -before(self, a: i64, b: i64) : bool {
+        if self.order[a] < self.order[b] { return true }
+        self.turns[a] < self.turns[b] && !(self.order[b] < self.order[a])
+    }
+
+    -swap(@self, a: i64, b: i64) {
+        @self.order.swap(a, b)
+        @self.turns.swap(a, b)
+        @self.vals.swap(a, b)
+    }
+
+    /// Add `value` with `priority`. Gives the number of values.
+    push(@self, priority: _, value: _) : i64 {
+        @self.order.push(priority)
+        @self.turns.push(self.turn)
+        @self.vals.push(value)
+        self.turn += 1
+        i = len(self.vals) - 1
+        while i > 0 && self.before(i, (i - 1) / 2) {
+            @self.swap(i, (i - 1) / 2)
+            i = (i - 1) / 2
+        }
+        len(self.vals)
+    }
+
+    /// The value with the smallest priority, which stays, or `none`.
+    peek(self) : _? {
+        ensure len(self.vals) > 0 else { return none }
+        self.vals[0]
+    }
+
+    /// The smallest priority, or `none`.
+    peek_priority(self) : _? {
+        ensure len(self.vals) > 0 else { return none }
+        self.order[0]
+    }
+
+    /// Take the value with the smallest priority, or `none`.
+    pop(@self) : _? {
+        n = len(self.vals) - 1
+        if n < 0 { return none }
+        if n > 0 { @self.swap(0, n) }
+        _ = @self.order.pop()
+        _ = @self.turns.pop()
+        top = @self.vals.pop()
+        i = 0
+        loop {
+            child = 2 * i + 1
+            if child >= n { break }
+            if child + 1 < n && self.before(child + 1, child) { child += 1 }
+            if !self.before(child, i) { break }
+            @self.swap(i, child)
+            i = child
+        }
+        top
+    }
+
+    /// `for x in queue` gives each value, the smallest priority first.
+    next(@self) => @self.pop()
+}
+
+// --- BitSet (32 bits per word) -----------------------------------------------
+
+/// `BitSet` packs bits into machine words.
++BitSet = {
+    /// Words on `BitSet`. Defaults to `[]`.
+    words: _ = []
+    /// Nbits on `BitSet` (`i64`). Defaults to `0`.
+    nbits: i64 = 0
+
+    /// Empty `BitSet` ready to insert into.
+    new(nbits: i64) : BitSet => BitSet.{words: arr_new((nbits + 31) / 32, 0), nbits}
+
+    /// True when `i` is a member.
+    has(self, i: i64) : bool {
+        ensure i >= 0 && i < self.nbits else { return false }
+        word_has(self.words[i / 32], i % 32)
+    }
+
+    /// Turn the bit `i` on or off according to the value.
+    set(@self, i: i64) : bool {
+        ensure i >= 0 && i < self.nbits else { return false }
+        self.words = arr_set(self.words, i / 32, word_set(self.words[i / 32], i % 32))
+        true
+    }
+
+    /// Remove every entry.
+    clear(@self, i: i64) : bool {
+        ensure i >= 0 && i < self.nbits else { return false }
+        self.words = arr_set(self.words, i / 32, word_clear(self.words[i / 32], i % 32))
+        true
+    }
+
+    /// Number of set bits.
+    count(self) : i64 {
+        n = 0
+        words = self.words
+        for words { n += popcount32(it) }
+        n
+    }
+}
+
+/// Power-of-two capacity helper for `n`.
++pow2(n: i64) : i64 {
+    1 << n
+}
+
+/// True when bit `bit` of word `w` is set.
++word_has(w: i64, bit: i64) : bool => (w & (1 << bit)) != 0
+
+/// Word `w` with bit `bit` set.
++word_set(w: i64, bit: i64) : i64 => w | (1 << bit)
+
+/// Word `w` with bit `bit` cleared.
++word_clear(w: i64, bit: i64) : i64 => w & (4294967295 ^ (1 << bit))
+
+/// Number of 1-bits in the low 32 bits of `w`.
++popcount32(w: i64) : i64 {
+    x = w & 4294967295
+    x = x - ((x >> 1) & 1431655765)
+    x = (x & 858993459) + ((x >> 2) & 858993459)
+    x = (x + (x >> 4)) & 252645135
+    x = x + (x >> 8)
+    x = x + (x >> 16)
+    x & 63
+}
+
+// --- LruCache: the least recently used entry goes first --------------------------
+
+/// `LruCache` keeps at most `cap` entries. When another one comes, the entry that was not used for
+/// the longest time goes.
++LruCache = {
+    /// How many entries fit.
+    cap: i64 = 0
+    /// Number of entries.
+    size: i64 = 0
+    /// How often `lookup` found something.
+    hits: i64 = 0
+    /// How often it did not.
+    misses: i64 = 0
+    // Place of each key in the lists below, which are chained from the oldest to the newest use.
+    -places: HashMap
+    -names: _ = []
+    -vals: _ = []
+    -prev: _ = []
+    -next: _ = []
+    -oldest: i64 = -1
+    -newest: i64 = -1
+    -free: _ = []
+
+    /// Empty `LruCache` for `cap` entries.
+    new(cap: i64) : LruCache => LruCache{cap, places: HashMap.new()}
+
+    /// Number of entries.
+    len(self) : i64 => self.size
+
+    /// Is there an entry for `key`? This does not count as a use.
+    has(self, key: _) : bool => self.places.has(key)
+
+    /// The value for `key`, or `none`. This does not count as a use.
+    peek(self, key: _) : _? {
+        at = self.places.get(key) or return none
+        self.vals[at]
+    }
+
+    -unlink(@self, at: i64) {
+        p = self.prev[at]
+        n = self.next[at]
+        if p >= 0 { self.next[p] = n } else { self.oldest = n }
+        if n >= 0 { self.prev[n] = p } else { self.newest = p }
+    }
+
+    -link_newest(@self, at: i64) {
+        self.prev[at] = self.newest
+        self.next[at] = -1
+        if self.newest >= 0 { self.next[self.newest] = at } else { self.oldest = at }
+        self.newest = at
+    }
+
+    -touch(@self, at: i64) {
+        if at == self.newest { return }
+        @self.unlink(at)
+        @self.link_newest(at)
+    }
+
+    /// The value for `key`, or `none`. Its entry becomes the newest one.
+    lookup(@self, key: _) : _? {
+        at = self.places.get(key) or -1
+        if at < 0 {
+            self.misses += 1
+            return none
+        }
+        self.hits += 1
+        @self.touch(at)
+        self.vals[at]
+    }
+
+    /// Set the value for `key`. Gives the key that had to go, or `none`.
+    put(@self, key: _, value: _) : _? {
+        ensure self.cap > 0 else { return key }
+        at = self.places.get(key) or -1
+        if at >= 0 {
+            self.vals[at] = value
+            @self.touch(at)
+            return none
+        }
+        gone = none
+        if self.size >= self.cap {
+            gone = self.names[self.oldest]
+            _ = @self.remove(gone)
+        }
+        at = @self.free.pop() or len(self.names)
+        if at == len(self.names) {
+            @self.names.push(key)
+            @self.vals.push(value)
+            @self.prev.push(-1)
+            @self.next.push(-1)
+        } else {
+            self.names[at] = key
+            self.vals[at] = value
+        }
+        @self.link_newest(at)
+        _ = @self.places.put(key, at)
+        self.size += 1
+        gone
+    }
+
+    /// Remove the entry of `key`. Gives its value, or `none`.
+    remove(@self, key: _) : _? {
+        at = @self.places.remove(key) or return none
+        @self.unlink(at)
+        value = self.vals[at]
+        self.names[at] = none
+        self.vals[at] = none
+        @self.free.push(at)
+        self.size -= 1
+        value
+    }
+
+    /// The keys, from the oldest use to the newest.
+    keys(self) : _ {
+        found = []
+        at = self.oldest
+        while at >= 0 {
+            @found.push(self.names[at])
+            at = self.next[at]
+        }
+        found
+    }
+}
+
+// --- SpatialGrid (integer world coordinates, uniform cells) --------------------
+
+/// `SpatialGrid` buckets 2D points into cells for broad-phase queries.
++SpatialGrid = {
+    /// Cell on `SpatialGrid` (`i64`). Defaults to `1`.
+    cell: i64 = 1
+    /// Ids on `SpatialGrid`. Defaults to `[]`.
+    ids: _ = []
+    /// Xs on `SpatialGrid`. Defaults to `[]`.
+    xs: _ = []
+    /// Ys on `SpatialGrid`. Defaults to `[]`.
+    ys: _ = []
+    /// Cell xs on `SpatialGrid`. Defaults to `[]`.
+    cell_xs: _ = []
+    /// Cell ys on `SpatialGrid`. Defaults to `[]`.
+    cell_ys: _ = []
+    /// Next on `SpatialGrid`. Defaults to `[]`.
+    next: _ = []
+    /// Buckets on `SpatialGrid`. Defaults to `[]`.
+    buckets: _ = []
+    /// Bucket cap on `SpatialGrid` (`i64`). Defaults to `256`.
+    bucket_cap: i64 = 256
+
+    /// Empty `SpatialGrid` ready to insert into.
+    new(cell: i64) : SpatialGrid {
+        width = cell
+        if width < 1 { width = 1 }
+        SpatialGrid.{cell: width, ids: [], xs: [], ys: [], cell_xs: [], cell_ys: [], next: [], buckets: arr_new(256, -1), bucket_cap: 256}
+    }
+
+    /// Record point (`id`, `x`) under id `y`.
+    insert(@self, id: i64, x: i64, y: i64) : i64 {
+        cx = cell_coord(x, self.cell)
+        cy = cell_coord(y, self.cell)
+        bucket = spatial_hash(cx, cy) & (self.bucket_cap - 1)
+        entry = len(self.ids)
+        self.ids = arr_push(self.ids, id)
+        self.xs = arr_push(self.xs, x)
+        self.ys = arr_push(self.ys, y)
+        self.cell_xs = arr_push(self.cell_xs, cx)
+        self.cell_ys = arr_push(self.cell_ys, cy)
+        self.next = arr_push(self.next, self.buckets[bucket])
+        self.buckets = arr_set(self.buckets, bucket, entry)
+        len(self.ids)
+    }
+
+    /// Remove every entry.
+    clear(@self) : i64 {
+        self.ids = []
+        self.xs = []
+        self.ys = []
+        self.cell_xs = []
+        self.cell_ys = []
+        self.next = []
+        self.buckets = arr_new(self.bucket_cap, -1)
+        0
+    }
+
+    /// Ids within Chebyshev distance `radius` of (x, y): cell-range reject first,
+    /// exact distance check second.
+    query(self, x: i64, y: i64, radius: i64) {
+        x0 = cell_coord(x - radius, self.cell)
+        x1 = cell_coord(x + radius, self.cell)
+        y0 = cell_coord(y - radius, self.cell)
+        y1 = cell_coord(y + radius, self.cell)
+        out = []
+        for x0..(x1 + 1) {
+            cx = it
+            for y0..(y1 + 1) {
+                cy = it
+                entry = self.buckets[spatial_hash(cx, cy) & (self.bucket_cap - 1)]
+                for 0..len(self.ids) {
+                    ensure entry >= 0 else { break }
+                    if self.cell_xs[entry] == cx && self.cell_ys[entry] == cy {
+                        dx = self.xs[entry] - x
+                        dy = self.ys[entry] - y
+                        if dx < 0 { dx = -dx }
+                        if dy < 0 { dy = -dy }
+                        if dx <= radius && dy <= radius { out = arr_push(out, self.ids[entry]) }
+                    }
+                    entry = self.next[entry]
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Floor division so negative coordinates land in the right cell.
++cell_coord(v: i64, cell: i64) : i64 {
+    q = v / cell
+    if v < 0 && q * cell != v { return q - 1 }
+    q
+}
+
+/// Bucket for cell (`x`, `y`).
++spatial_hash(x: i64, y: i64) : i64 => hash_i64((x * 73856093) ^ (y * 19349663))
+
+// --- tests ---------------------------------------------------------------------
+
+/// Test that identity passes through.
+test "identity passes through" {
+    assert_eq(identity(7), 7)
+}
+
+/// Test that arr helpers: len / find.
+test "arr helpers: len / find" {
+    assert_eq(len([4, 5, 6]), 3)
+    assert_eq(len([]), 0)
+    assert_eq([4, 5, 6].len(), 3)
+    assert_eq(len("hé"), 3)
+    assert_eq(arr_find([4, 5, 6], 5), 1)
+    assert_eq(arr_find([4, 5, 6], 9), -1)
+}
+
+/// Test that arr_remove_at drops one element.
+test "arr_remove_at drops one element" {
+    xs = arr_remove_at([10, 20, 30], 1)
+    assert_eq(len(xs), 2)
+    assert_eq(xs[0], 10)
+    assert_eq(xs[1], 30)
+}
+
+/// Test that Set add / has / remove / len.
+test "Set add / has / remove / len" {
+    s = Set.new()
+    #assert(@s.add(3))
+    #assert(!(@s.add(3)))
+    #assert(@s.add(9))
+    assert_eq(s.size, 2)
+    #assert(s.has(9))
+    #assert(@s.remove(3))
+    #assert(!(@s.remove(3)))
+    #assert(!(s.has(3)))
+    assert_eq(s.size, 1)
+}
+
+/// Test that Set union and intersect.
+test "Set union and intersect" {
+    a = Set.new()
+    b = Set.new()
+    for [1, 2, 3] { @a.add(it) }
+    for [3, 4] { @b.add(it) }
+    assert_eq(a.union(b).size, 4)
+    assert_eq(a.intersect(b).size, 1)
+    #assert(a.intersect(b).has(3))
+}
+
+/// Test that Set rehashes and retains tombstone chains.
+test "Set rehashes and retains tombstone chains" {
+    s = Set.new()
+    for 0..200 { @s.add(it * 17) }
+    for 0..200 { #assert(s.has(it * 17)) }
+    for 0..100 { #assert(@s.remove(it * 34)) }
+    for 0..100 { #assert(!(s.has(it * 34))) }
+    assert_eq(s.size, 100)
+}
+
+/// Test that HashMap inserts updates removes and rehashes.
+test "HashMap inserts updates removes and rehashes" {
+    m = HashMap.new()
+    for 0..128 { assert_eq(@m.put(it * 31, it) or -1, -1) }
+    assert_eq(m.size, 128)
+    for 0..128 { assert_eq(m.get(it * 31) or -1, it) }
+    assert_eq(@m.put(31, 900) or -1, 1)
+    assert_eq(m.get(31) or -1, 900)
+    assert_eq(@m.remove(31) or -1, 900)
+    #assert(!(m.has(31)))
+    assert_eq(@m.remove(31) or -1, -1)
+}
+
+/// Test that RingBuf FIFO order and wraparound.
+test "RingBuf FIFO order and wraparound" {
+    r = RingBuf.new(3)
+    #assert(r.is_empty())
+    #assert(@r.push(1))
+    #assert(@r.push(2))
+    #assert(@r.push(3))
+    #assert(!(@r.push(4)))
+    #assert(r.is_full())
+    assert_eq(@r.pop() or -1, 1)
+    #assert(@r.push(4))
+    assert_eq(r.at(0) or -1, 2)
+    assert_eq(r.at(2) or -1, 4)
+    assert_eq(r.peek() or -1, 2)
+    assert_eq(r.count, 3)
+}
+
+/// Test that RingBuf overwrite drops the oldest.
+test "RingBuf overwrite drops the oldest" {
+    r = RingBuf.new(2)
+    @r.push_overwrite(10)
+    @r.push_overwrite(20)
+    @r.push_overwrite(30)
+    assert_eq(@r.pop() or -1, 20)
+    assert_eq(@r.pop() or -1, 30)
+    assert_eq(@r.pop() or -1, -1)
+}
+
+/// Test that PriorityQueue pops in ascending priority.
+test "PriorityQueue pops in ascending priority" {
+    q = PriorityQueue.new()
+    @q.push(5, 500)
+    @q.push(1, 100)
+    @q.push(3, 300)
+    @q.push(2, 200)
+    @q.push(4, 400)
+    assert_eq(len(q), 5)
+    assert_eq(q.peek_priority() or -1, 1)
+    assert_eq(@q.pop() or -1, 100)
+    assert_eq(@q.pop() or -1, 200)
+    assert_eq(@q.pop() or -1, 300)
+    assert_eq(@q.pop() or -1, 400)
+    assert_eq(@q.pop() or -1, 500)
+    assert_eq(@q.pop() or -1, -1)
+}
+
+/// Test that PriorityQueue handles duplicate priorities.
+test "PriorityQueue handles duplicate priorities" {
+    q = PriorityQueue.new()
+    @q.push(2, 1)
+    @q.push(2, 2)
+    @q.push(1, 3)
+    assert_eq(@q.pop() or -1, 3)
+    assert_eq(len(q), 2)
+}
+
+/// Test that bit words: set / clear / test / popcount.
+test "bit words: set / clear / test / popcount" {
+    assert_eq(pow2(10), 1024)
+    #assert(word_has(5, 0))
+    #assert(!(word_has(5, 1)))
+    #assert(word_has(5, 2))
+    assert_eq(word_set(0, 3), 8)
+    assert_eq(word_set(8, 3), 8)
+    assert_eq(word_clear(15, 0), 14)
+    assert_eq(word_clear(14, 0), 14)
+    assert_eq(popcount32(255), 8)
+    assert_eq(popcount32(0), 0)
+}
+
+/// Test that BitSet set / has / clear / len.
+test "BitSet set / has / clear / len" {
+    b = BitSet.new(70)
+    assert_eq(b.nbits, 70)
+    #assert(@b.set(0))
+    #assert(@b.set(33))
+    #assert(@b.set(69))
+    #assert(!(@b.set(70)))
+    #assert(b.has(33))
+    #assert(!(b.has(34)))
+    assert_eq(b.count(), 3)
+    #assert(@b.clear(33))
+    assert_eq(b.count(), 2)
+}
+
+/// Test that LruCache evicts the least recently used.
+test "LruCache evicts the least recently used" {
+    c = LruCache.new(2)
+    assert_eq(@c.put(1, 10), none)
+    assert_eq(@c.put(2, 20), none)
+    assert_eq(@c.lookup(1) or -1, 10)
+    assert_eq(@c.put(3, 30), 2)
+    #assert(!(c.has(2)))
+    #assert(c.has(1))
+    assert_eq(len(c), 2)
+    assert_eq(@c.lookup(2) or -1, -1)
+    assert_eq(c.hits, 1)
+    assert_eq(c.misses, 1)
+}
+
+/// Test that LruCache update refreshes recency.
+test "LruCache update refreshes recency" {
+    c = LruCache.new(2)
+    @c.put(1, 10)
+    @c.put(2, 20)
+    @c.put(1, 11)
+    assert_eq(@c.put(3, 30), 2)
+    assert_eq(@c.lookup(1) or -1, 11)
+}
+
+/// Test that cell_coord floors negatives.
+test "cell_coord floors negatives" {
+    assert_eq(cell_coord(0, 10), 0)
+    assert_eq(cell_coord(9, 10), 0)
+    assert_eq(cell_coord(10, 10), 1)
+    assert_eq(cell_coord(-1, 10), -1)
+    assert_eq(cell_coord(-10, 10), -1)
+    assert_eq(cell_coord(-11, 10), -2)
+}
+
+/// Test that SpatialGrid radius query.
+test "SpatialGrid radius query" {
+    g = SpatialGrid.new(10)
+    @g.insert(1, 5, 5)
+    @g.insert(2, 12, 5)
+    @g.insert(3, 100, 100)
+    @g.insert(4, -3, -3)
+    near = g.query(6, 6, 8)
+    assert_eq(len(near), 2)
+    #assert(arr_find(near, 1) >= 0)
+    #assert(arr_find(near, 2) >= 0)
+    assert_eq(len(g.query(100, 100, 1)), 1)
+    assert_eq(len(g.ids), 4)
+}
+/// Test that arr_* primitives: len push pop set fill.
+test "arr_* primitives: len push pop set fill" {
+    a = arr_new(3, 7)
+    assert_eq(len(a), 3)
+    a = arr_push(a, 8)
+    assert_eq(len(a), 4)
+    assert_eq(a[3], 8)
+    a = arr_set(a, 0, 1)
+    assert_eq(a[0], 1)
+    assert_eq(a[1], 7)
+    a = arr_pop(a)
+    assert_eq(len(a), 3)
+    assert_eq(a[2], 7)
+    f = arr_fill(4, 9)
+    assert_eq(len(f), 4)
+    assert_eq(f[0], 9)
+    assert_eq(f[3], 9)
+    m = arr_memset([1, 2, 3, 4], 3, 0)
+    assert_eq(m[0], 0)
+    assert_eq(m[1], 0)
+    assert_eq(m[2], 0)
+    assert_eq(m[3], 4)
+    e = arr_pop(arr_pop(arr_pop([5])))
+    assert_eq(len(e), 0)
+    lit = arr_pop([1, 2, 3])
+    assert_eq(len(lit), 2)
+    assert_eq(lit[1], 2)
+}
+
+/// Test that arr_pop keeps the original array intact (value semantics).
+test "arr_pop keeps the original array intact (value semantics)" {
+    a = [1, 2, 3]
+    b = arr_pop(a)
+    assert_eq(len(a), 3)
+    assert_eq(len(b), 2)
+}
+
+/// Test that merge_sorted merges two sorted runs stably.
+test "merge_sorted merges two sorted runs stably" {
+    a = [1, 4, 9, 2, 3, 10, 11]
+    tmp = arr_new(7, 0)
+    a = merge_sorted(a, tmp, 0, 3, 7)
+    assert_eq(a[0], 1)
+    assert_eq(a[1], 2)
+    assert_eq(a[2], 3)
+    assert_eq(a[3], 4)
+    assert_eq(a[4], 9)
+    assert_eq(a[5], 10)
+    assert_eq(a[6], 11)
+    d = arr_new(6, 0)
+    d = arr_set(d, 0, 5)
+    d = arr_set(d, 1, 6)
+    d = arr_set(d, 2, 7)
+    d = arr_set(d, 3, 1)
+    d = arr_set(d, 4, 2)
+    d = arr_set(d, 5, 3)
+    d = merge_sorted(d, arr_new(6, 0), 0, 3, 6)
+    assert_eq(d[0], 1)
+    assert_eq(d[5], 7)
+    // invalid bounds leave the array unchanged
+    z = merge_sorted(d, arr_new(6, 0), 4, 2, 6)
+    assert_eq(z[0], 1)
+}
+
+test "i_sdiv keeps its sign at the smallest integer" {
+    low = 1 << 63
+    assert_eq(i_sdiv(low, 7), low / 7)
+    #assert(i_sdiv(low, 7) < 0)
+}
+
+Spot: Eq, Hash = {
+    x: i64
+    note: str = ""
+
+    // Only the place counts.
+    eq(self, other) : bool => self.x == other.x
+    hash(self) : i64 => self.x
+}
+
+/// Test that a HashMap takes keys of every type.
+test "HashMap takes keys of every type" {
+    m = HashMap.new()
+    assert_eq(@m.put("one", 1), none)
+    assert_eq(@m.put(2, "two"), none)
+    assert_eq(@m.put([3, 3], [1.5]), none)
+    assert_eq(@m.put(Spot{x: 4, note: "a"}, true), none)
+    assert_eq(@m.put(none, "nothing"), none)
+    assert_eq(m.get("one"), 1)
+    assert_eq(m.get(2), "two")
+    assert_eq(m.get([3, 3]), [1.5])
+    assert_eq(m.get([3, 4]), none)
+    assert_eq(m.get(Spot{x: 4, note: "b"}), true)
+    assert_eq(m.get(none), "nothing")
+    assert_eq(len(m), 5)
+    assert_eq(@m.put(Spot{x: 4}, false), true)
+    assert_eq(len(m), 5)
+}
+
+/// Test that a HashMap keeps the order of its entries.
+test "HashMap keeps the order of its entries" {
+    m = HashMap.new()
+    for word in ["pear", "fig", "apple", "fig", "pear", "fig"] {
+        _ = @m.update(word, 0, |n| => n + 1)
+    }
+    assert_eq(m.keys(), ["pear", "fig", "apple"])
+    assert_eq(m.values(), [2, 3, 1])
+    assert_eq(@m.remove("fig"), 3)
+    _ = @m.put("fig", 9)
+    assert_eq("{m}", "\{pear: 2, apple: 1, fig: 9}")
+    seen = []
+    for entry in m { @seen.push("{entry.key}{entry.value}") }
+    assert_eq(seen, ["pear2", "apple1", "fig9"])
+    assert_eq(seen.len(), len(m))
+    @m.clear()
+    #assert(m.is_empty() && !m.has("fig"))
+}
+
+/// Test that a HashMap agrees with a plain list through many changes.
+test "HashMap agrees with a list of pairs" {
+    m = HashMap.new()
+    names = []
+    values = []
+    state_of = 12345
+    for round in 0..3000 {
+        state_of = (state_of * 1103515245 + 12345) & 2147483647
+        key = "k{(state_of >> 8) % 150}"
+        at = names.index_of(key)
+        if (state_of >> 4) % 3 == 0 {
+            assert_eq(@m.remove(key), if at < 0 { none } else { values[at] })
+            if at >= 0 {
+                _ = @names.remove(at)
+                _ = @values.remove(at)
+            }
+        } else {
+            _ = @m.put(key, round)
+            if at < 0 {
+                @names.push(key)
+                @values.push(round)
+            } else {
+                values[at] = round
+            }
+        }
+    }
+    assert_eq(m.keys(), names)
+    assert_eq(m.values(), values)
+    assert_eq(len(m), len(names))
+}
+
+/// Test that lists inside a HashMap grow in place.
+test "HashMap holds lists that grow" {
+    groups = HashMap.new()
+    for n in 0..1000 {
+        _ = @groups.update(n % 7, [], |list| {
+            @list.push(n)
+            list
+        })
+    }
+    assert_eq(len(groups.get(0) or []), 143)
+    copy = groups
+    _ = @copy.put(0, none)
+    assert_eq(len(groups.get(0) or []), 143)
+    assert_eq(copy == groups, false)
+}
+
+/// Test that maps and sets are equal in any order.
+test "maps and sets are equal in any order" {
+    a = Set.of(["x", "y", "z", "x"])
+    b = Set.of(["z", "x", "y"])
+    #assert(a == b)
+    assert_eq("{a}", "\{x, y, z}")
+    _ = @b.add("w")
+    #assert(a != b && a.is_subset(b) && !b.is_subset(a))
+    assert_eq(b.difference(a).items(), ["w"])
+    joined = ""
+    for name in b { joined += name }
+    assert_eq(joined, "zxyw")
+    m = HashMap.new()
+    n = HashMap.new()
+    for i in 0..5 {
+        _ = @m.put(i, i * i)
+        _ = @n.put(4 - i, (4 - i) * (4 - i))
+    }
+    assert_eq(m, n)
+}
+
+/// Test that a SortedMap keeps its keys in order.
+test "SortedMap keeps its keys in order" {
+    m = SortedMap.new()
+    for key in [50, 10, 40, 20, 30, 20] { _ = @m.put(key, key + 1) }
+    assert_eq(m.keys(), [10, 20, 30, 40, 50])
+    assert_eq(m.range(15, 40).map(it.key), [20, 30])
+    assert_eq(m.range(40, 15), [])
+    assert_eq((m.first() or return).key, 10)
+    assert_eq((m.last() or return).value, 51)
+    assert_eq(@m.remove(30), 31)
+    assert_eq(@m.remove(30), none)
+    assert_eq([m.rank(5), m.rank(20), m.rank(45), m.rank(99)], [0, 1, 3, 4])
+    total = 0
+    for entry in m { total += entry.key }
+    assert_eq(total, 120)
+    names = SortedMap.new()
+    for name in ["fig", "apple", "pear"] { _ = @names.put(name, len(name)) }
+    assert_eq("{names}", "\{apple: 5, fig: 3, pear: 4}")
+    assert_eq(SortedMap.new().first(), none)
+}
+
+/// Test that a Deque works at both ends.
+test "Deque works at both ends" {
+    d = Deque.new()
+    assert_eq(@d.pop(), none)
+    assert_eq(@d.pop_front(), none)
+    for i in 0..20 {
+        @d.push(i)
+        @d.push_front(-i)
+    }
+    assert_eq(len(d), 40)
+    assert_eq([d.first(), d.at(20), d.last(), d.at(40), d.at(-1)], [-19, 0, 19, none, none])
+    front = 0
+    for 0..30 { front += @d.pop_front() or 0 }
+    assert_eq(front, -190 + 45)
+    assert_eq(@d.pop(), 19)
+    assert_eq(d.items(), [10, 11, 12, 13, 14, 15, 16, 17, 18])
+    sum = 0
+    for x in d { sum += x }
+    assert_eq(sum, 126)
+    assert_eq(len(d), 9)
+}
+
+/// Test that a PriorityQueue takes any order and keeps turns.
+test "PriorityQueue takes any priority and keeps turns" {
+    q = PriorityQueue.new()
+    for word in ["b1", "a1", "c1", "a2", "b2", "a3"] { _ = @q.push(word[0..1], word) }
+    order = []
+    for word in q { @order.push(word) }
+    assert_eq(order, ["a1", "a2", "a3", "b1", "b2", "c1"])
+    big = PriorityQueue.new()
+    n = 7
+    for 0..2000 {
+        n = (n * 1103515245 + 12345) & 2147483647
+        _ = @big.push(n, n)
+    }
+    last = -1
+    while !big.is_empty() {
+        next = @big.pop() or -1
+        #assert(next >= last)
+        last = next
+    }
+}
+
+/// Test that an LruCache takes any key and value.
+test "LruCache takes any key and value" {
+    c = LruCache.new(3)
+    assert_eq(@c.put("a", [1]), none)
+    _ = @c.put("b", [2])
+    _ = @c.put("c", [3])
+    assert_eq(@c.lookup("a"), [1])
+    assert_eq(@c.put("d", [4]), "b")
+    assert_eq(c.keys(), ["c", "a", "d"])
+    assert_eq(@c.remove("a"), [1])
+    assert_eq(@c.remove("a"), none)
+    assert_eq(@c.put("e", [5]), none)
+    assert_eq(@c.put("f", [6]), "c")
+    assert_eq(c.keys(), ["d", "e", "f"])
+    assert_eq(c.peek("d"), [4])
+    assert_eq([c.hits, c.misses, len(c)], [1, 0, 3])
+    assert_eq(@LruCache.new(0).put("x", 1), "x")
+}
+
+test "IntMap keeps its entries when many come and go" {
+    m = IntMap.new()
+    for i in 0..5000 {
+        _ = @m.put(i, i * 2)
+        if i >= 5 { _ = @m.remove(i - 5) }
+    }
+    assert_eq(m.size, 5)
+    for i in 4995..5000 { assert_eq(m.get(i) or -1, i * 2) }
+    // A few live entries do not make the table grow.
+    assert_eq(m.cap, 16)
+}
+
+test "a float that equals nothing is one key" {
+    nan = 0.0 / 0.0
+    c = LruCache.new(3)
+    for i in 0..10 { _ = @c.put(nan, i) }
+    assert_eq(len(c), 1)
+    assert_eq(c.peek(nan) or -1, 9)
+    m = HashMap.new()
+    _ = @m.put(nan, 1)
+    _ = @m.put(nan, 2)
+    #assert(len(m) == 1 && m.has(nan) && (@m.remove(nan) or -1) == 2 && len(m) == 0)
+}

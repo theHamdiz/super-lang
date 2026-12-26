@@ -1,0 +1,849 @@
+//! std.io.walk — walk through directories, with path patterns and ignore files
+//!
+//! Import with:
+//!   use std.io.walk
+//!
+//! A walker gives the entries below a directory one after the other, each directory before what is
+//! in it, and names in order, so that two walks of the same tree agree. What cannot be read is an
+//! entry with an `error`, and the walk goes on:
+//!
+//!   walker = Walker.new(DiskTree{}, "src")
+//!   @walker.use_gitignore()
+//!   for walker {
+//!       if it.error != "" { print("{it.path}: {it.error}") }
+//!       else if !it.info.is_dir { print(it.path) }
+//!   }
+//!
+//! | Written in a `Glob` | Matches |
+//! |---|---|
+//! | `*` | any run of characters without `/`, also none, and also a dot at the start |
+//! | `?` | one character other than `/` |
+//! | `[a-z]` `[!a-z]` `[^a-z]` | one character of a set, or outside of it, never `/`; `[[:alpha:]]` and the like stand for ASCII sets |
+//! | `**` as a whole part | any number of directories, also none; at the end everything below |
+//! | `{a,b}` | one of several patterns, which may be nested |
+//! | `\*` | the character itself |
+//!
+//! A pattern is compiled once. The time for a match grows with the length of the path times the size
+//! of the pattern and never more, whatever both look like.
+
+use std.core.regex
+use std.core.str
+use std.sys.path
+
+// --- patterns -------------------------------------------------------------------
+
+/// How deep `{…}` can be nested.
+GLOB_MAX_DEPTH = 30
+
+GLOB_PLAIN = 0 // no character with a meaning
+GLOB_SIMPLE = 1 // only `*` and `?`
+GLOB_FULL = 2
+
+/// A compiled pattern for whole paths.
++Glob = {
+    /// The text that it was made from.
+    pattern: str
+    -mode: i64 = 0
+    -regex: Regex
+
+    /// Compile `pattern`. Fails for a `[` or `{` without its end, a range that runs backwards, an
+    /// unknown `[:name:]`, a set with nothing in it, a `\` at the end, and a `**` of which it is not
+    /// clear whether it is a whole part, as in `{a/,b}**`.
+    compile(pattern: str) : Glob! => glob_compile(pattern, true)
+
+    /// Does the pattern describe the whole of `path`?
+    matches(self, path: str) : bool {
+        if self.mode == GLOB_PLAIN { return path == self.pattern }
+        if self.mode == GLOB_SIMPLE { return path_match(self.pattern, path) }
+        is_match(self.regex, path)
+    }
+}
+
+/// `braces` is false for ignore files, where `{` is a character like others.
+glob_compile(pattern: str, braces: bool) : Glob! {
+    if !contains(pattern, "**") && !contains(pattern, "[") && !contains(pattern, "\\") && !(braces && contains(pattern, "\{")) {
+        plain = !contains(pattern, "*") && !contains(pattern, "?")
+        return Glob{pattern, mode: plain ? GLOB_PLAIN : GLOB_SIMPLE, regex: regex_none()}
+    }
+    glob_compile_full(pattern, braces)
+}
+
+glob_compile_full(pattern: str, braces: bool) : Glob! {
+    reader = GlobReader{chars: [], braces}
+    for i in 0..char_count(pattern) { @reader.chars.push(pattern[i]) }
+    part = @reader.sequence(GLOB_FRESH, 0) or err { fail "glob: {err} in {pattern}" }
+    regex = compile("^({part.text})$") or err { fail "glob: {pattern} is too large: {err}" }
+    Glob{pattern, mode: GLOB_FULL, regex}
+}
+
+// Whether a part of the path begins at some place of the pattern.
+GLOB_WITHIN = 0
+GLOB_FRESH = 1
+GLOB_UNSURE = 2 // it depends on which alternative was taken
+
+/// A regular expression for a piece of the pattern.
+GlobPart = {
+    text: str
+    fresh: i64
+    /// Does it end with a `**` that takes the whole rest?
+    open: bool = false
+}
+
+GlobReader = {
+    chars: [str]
+    at: i64 = 0
+    braces: bool
+
+    peek(self) : str => self.at < len(self.chars) ? self.chars[self.at] : ""
+    after(self, by: i64) : str => self.at + by < len(self.chars) ? self.chars[self.at + by] : ""
+
+    /// Everything up to the end, or up to the end of an alternative.
+    sequence(@self, begin: i64, depth: i64) : GlobPart! {
+        out, fresh, open = "", begin, false
+        while self.at < len(self.chars) {
+            c = self.peek()
+            break if depth > 0 && (c == "," || c == "}")
+            // What follows a `**` for the rest would have to match nothing.
+            ensure !open else { fail "`**` before the end of the pattern" }
+            self.at += 1
+            if c == "*" {
+                stars = 1
+                while self.peek() == "*" { self.at, stars = self.at + 1, stars + 1 }
+                next = self.peek()
+                whole = next == "" || next == "/" || (depth > 0 && (next == "," || next == "}"))
+                if stars == 2 && whole && fresh != GLOB_WITHIN {
+                    ensure fresh == GLOB_FRESH else { fail "`**` that may be a whole part or not" }
+                    if next == "/" {
+                        self.at += 1
+                        out += "(.*/)?"
+                        continue
+                    }
+                    out, open = out + ".+", true
+                } else {
+                    out += "[^/]*"
+                }
+                fresh = GLOB_WITHIN
+                continue
+            }
+            if c == "\{" && self.braces {
+                part = @self.group(fresh, depth) or err { fail err }
+                out, fresh, open = out + part.text, part.fresh, part.open
+                continue
+            }
+            if c == "?" {
+                out, fresh = out + "[^/]", GLOB_WITHIN
+                continue
+            }
+            if c == "[" {
+                set = @self.class() or err { fail err }
+                out, fresh = out + set, GLOB_WITHIN
+                continue
+            }
+            if c == "\\" {
+                c = self.peek()
+                ensure c != "" else { fail "`\\` at the end" }
+                self.at += 1
+            }
+            out += regex_escape(c)
+            fresh = c == "/" ? GLOB_FRESH : GLOB_WITHIN
+        }
+        GlobPart{text: out, fresh, open}
+    }
+
+    /// The alternatives behind a `{`.
+    group(@self, begin: i64, depth: i64) : GlobPart! {
+        ensure depth < GLOB_MAX_DEPTH else { fail "more than {GLOB_MAX_DEPTH} levels of braces" }
+        parts: [str] = []
+        fresh, open = -1, false
+        loop {
+            part = @self.sequence(begin, depth + 1) or err { fail err }
+            @parts.push(part.text)
+            fresh = fresh == -1 || fresh == part.fresh ? part.fresh : GLOB_UNSURE
+            open = open || part.open
+            end = self.peek()
+            ensure end != "" else { fail "`\{` without `}`" }
+            self.at += 1
+            break if end == "}"
+        }
+        GlobPart{text: "(" + parts.join("|") + ")", fresh, open}
+    }
+
+    /// The set behind a `[`. A `]` that comes first belongs to it.
+    class(@self) : str! {
+        negated = self.peek() == "!" || self.peek() == "^"
+        if negated { self.at += 1 }
+        out, first = "", true
+        loop {
+            c = self.peek()
+            ensure c != "" else { fail "`[` without `]`" }
+            self.at += 1
+            break if c == "]" && !first
+            first = false
+            if c == "[" && self.peek() == ":" {
+                name = @self.set_name() or err { fail err }
+                out += name
+                continue
+            }
+            lo = @self.member(c) or err { fail err }
+            hi = lo
+            if self.peek() == "-" && self.after(1) != "]" && self.after(1) != "" {
+                c = self.after(1)
+                self.at += 2
+                hi = @self.member(c) or err { fail err }
+                ensure hi >= lo else { fail "a range that runs backwards" }
+            }
+            out += negated ? glob_range(lo, hi) : glob_range(lo, min_code(hi, 46)) + glob_range(lo > 48 ? lo : 48, hi)
+        }
+        if negated { return "[^/{out}]" }
+        ensure out != "" else { fail "a set with nothing in it" }
+        "[{out}]"
+    }
+
+    /// The code of the character `c`, or of the one behind it if it is a `\`.
+    member(@self, c: str) : i64! {
+        if c != "\\" { return ord(c) }
+        next = self.peek()
+        ensure next != "" else { fail "`[` without `]`" }
+        self.at += 1
+        ord(next)
+    }
+
+    /// The set of a name such as `[:alpha:]`, read up to and with its `:]`.
+    set_name(@self) : str! {
+        self.at += 1
+        name = ""
+        while self.peek() != "" && self.peek() != ":" { name, self.at = name + self.peek(), self.at + 1 }
+        ensure self.peek() == ":" && self.after(1) == "]" else { fail "`[:` without `:]`" }
+        self.at += 2
+        when name {
+            "alpha" => "a-zA-Z"
+            "digit" => "0-9"
+            "alnum" => "a-zA-Z0-9"
+            "lower" => "a-z"
+            "upper" => "A-Z"
+            "xdigit" => "0-9a-fA-F"
+            "space" => "\\x09-\\x0d "
+            "blank" => "\\x09 "
+            // Without `/`, as every set.
+            "punct" => "\\x21-\\x2e\\x3a-\\x40\\x5b-\\x60\\x7b-\\x7e"
+            "graph" => "\\x21-\\x2e\\x30-\\x7e"
+            "print" => "\\x20-\\x2e\\x30-\\x7e"
+            "cntrl" => "\\x00-\\x1f\\x7f"
+            else => fail "no set `[:{name}:]`"
+        }
+    }
+}
+
+min_code(a: i64, b: i64) : i64 => a < b ? a : b
+
+/// A range of a set, or nothing if it is empty.
+glob_range(lo: i64, hi: i64) : str {
+    if lo > hi { return "" }
+    lo == hi ? glob_code(lo) : glob_code(lo) + "-" + glob_code(hi)
+}
+
+/// A character of a set, written so that it has no meaning of its own.
+glob_code(code: i64) : str => code < 128 ? "\\x" + "0123456789abcdef"[code / 16] + "0123456789abcdef"[code % 16] : chr(code)
+
+// --- ignore rules ---------------------------------------------------------------
+
+IgnoreRule = {
+    /// The directory whose rule it is, "" for the top, and how deep that lies.
+    base: str
+    depth: i64
+    glob: Glob
+    /// Tested against the name alone.
+    name_only: bool
+    keep: bool
+    dirs_only: bool
+}
+
+/// The rules of `.gitignore` files. Each line is a pattern; the last one that fits decides, and those
+/// of a deeper directory come after those above it:
+///
+/// - Empty lines and lines that begin with `#` say nothing.
+/// - `!` at the start takes back what was ignored before, but nothing below an ignored directory.
+/// - `/` at the end means directories only.
+/// - With a `/` at the start or within, a pattern is for the path from the directory of the file;
+///   without, for a name at any depth below.
+/// - Spaces at the end do not count, unless there is a `\` before them.
++IgnoreRules = {
+    -rules: [IgnoreRule] = []
+    /// Lines that are no valid pattern and therefore match nothing.
+    skipped: [str] = []
+
+    /// The rules of the text of one file, at the top.
+    parse(text: str) : IgnoreRules {
+        out = IgnoreRules{}
+        @out.add("", text)
+        out
+    }
+
+    /// Add the rules of a file with this text in the directory `base`, a path from the top, "" for
+    /// the top itself. The order in which files are added does not matter for different directories.
+    add(@self, base: str, text: str) {
+        home = clean_path(base)
+        depth = home == "" ? 0 : path_part_count(home)
+        for line in split(strip_prefix(text, "\u{feff}"), "\n") {
+            found = ignore_rule(home, depth, strip_suffix(line, "\r")) or err {
+                @self.skipped.push(line)
+                continue
+            }
+            for rule in found {
+                at = len(self.rules)
+                while at > 0 && self.rules[at - 1].depth > depth { at -= 1 }
+                if at == len(self.rules) { @self.rules.push(rule) } else { @self.rules.insert(at, rule) }
+            }
+        }
+    }
+
+    /// How many rules there are.
+    len(self) : i64 => len(self.rules)
+
+    /// Is the path `path` from the top ignored, by itself or with a directory above it?
+    ignored(self, path: str, is_dir: bool) : bool {
+        clean = clean_path(path)
+        if clean == "" || clean == ".." || starts_with(clean, "../") { return false }
+        end = byte_find(clean, "/")
+        while end >= 0 {
+            if self.ignores(byte_slice(clean, 0, end), true) { return true }
+            end = byte_find_from(clean, "/", end + 1)
+        }
+        self.ignores(clean, is_dir)
+    }
+
+    /// `ignored` for a clean path whose directories are known not to be ignored.
+    -ignores(self, path: str, is_dir: bool) : bool {
+        name = path_basename(path)
+        at = len(self.rules) - 1
+        while at >= 0 {
+            rule = self.rules[at]
+            at -= 1
+            continue if rule.dirs_only && !is_dir
+            within = path
+            if rule.base != "" {
+                continue if !starts_with(path, rule.base + "/")
+                within = byte_slice(path, byte_len(rule.base) + 1, byte_len(path))
+            }
+            if rule.glob.matches(rule.name_only ? name : within) { return !rule.keep }
+        }
+        false
+    }
+
+    /// Forget the rules after the first `count`.
+    -cut(@self, count: i64) { if len(self.rules) > count { @self.rules.truncate(count) } }
+}
+
+/// `path` without `.`, empty parts and slashes at the ends; "" for the top.
+clean_path(path: str) : str {
+    clean = strip_prefix(path_normalize(path), "/")
+    clean == "." ? "" : clean
+}
+
+/// The rule of one line, or nothing if it has none. Fails for a pattern that is not valid.
+ignore_rule(base: str, depth: i64, line: str) : [IgnoreRule]! {
+    if starts_with(line, "#") { return [] }
+    // An escaped character counts, even if it is a space.
+    size, i, total = 0, 0, char_count(line)
+    while i < total {
+        step = line[i] == "\\" ? 2 : 1
+        if line[i] != " " { size = i + step < total ? i + step : total }
+        i += step
+    }
+    pattern = line[0..size]
+    keep = starts_with(pattern, "!")
+    if keep { pattern = strip_prefix(pattern, "!") }
+    dirs_only = ends_with(pattern, "/")
+    if dirs_only { pattern = strip_suffix(pattern, "/") }
+    name_only = !contains(pattern, "/")
+    pattern = strip_prefix(pattern, "/")
+    if pattern == "" { return [] }
+    glob = glob_compile(pattern, false) or err { fail err }
+    [IgnoreRule{base, depth, glob, name_only, keep, dirs_only}]
+}
+
+// --- trees ----------------------------------------------------------------------
+
+/// What is known about a path.
++FileInfo = {
+    /// Is it a directory, or a link to one that was followed?
+    is_dir: bool = false
+    /// Is it a link? If the link was not followed, nothing else is known.
+    is_link: bool = false
+    /// Bytes of a file.
+    size: i64 = 0
+    /// Time of the last change in seconds since 1970.
+    mtime: i64 = 0
+    /// The same for all names of one file or directory, and for no other at this time. "" if the
+    /// system has no such thing.
+    id: str = ""
+}
+
+/// Something that a walk can go through.
++TreeSource = trait {
+    /// What is at `path`. A link is looked through if `follow` is set. Fails if nothing is there.
+    look(self, path: str, follow: bool) : FileInfo!
+    /// The names in the directory `path`, in any order. Fails if it cannot be read.
+    names(self, path: str) : [str]!
+    /// The text of a file.
+    read_text(self, path: str) : str!
+    /// A text that differs for files with different contents, for all practical purposes.
+    digest(self, path: str) : str!
+}
+
+/// The disk.
++DiskTree: TreeSource = {
+    look(self, path: str, follow: bool) : FileInfo! {
+        is_link = host.sys_is_link(path) or false
+        if is_link && !follow { return FileInfo{is_link} }
+        meta = host.sys_metadata(path) or err { fail "{err}" }
+        size = meta.is_dir ? 0 : host.sys_file_size(path) or 0
+        FileInfo{is_dir: meta.is_dir, is_link, size, mtime: host.sys_mtime_unix(path) or 0, id: meta.id}
+    }
+
+    names(self, path: str) : [str]! {
+        found = host.sys_list_dir(path) or err { fail "{err}" }
+        out: [str] = []
+        for found { @out.push("{it}") }
+        out
+    }
+
+    read_text(self, path: str) : str! => host.sys_read_str(path) or err { fail "{err}" }
+
+    digest(self, path: str) : str! {
+        data = host.sys_read_bytes(path) or err { fail "{err}" }
+        host.sys_sha256(data)
+    }
+}
+
+MemNode = {
+    is_dir: bool = false
+    /// Where a link leads, or "" for what is none.
+    target: str = ""
+    text: str = ""
+    mtime: i64 = 0
+    id: i64 = 0
+    /// Why reading fails, or "".
+    broken: str = ""
+}
+
+/// A tree in memory, for tests of code that walks or watches.
++MemTree: TreeSource = {
+    -nodes: {str: MemNode} = {}
+    -made: i64 = 0
+
+    /// A tree with nothing in it but `/` and `.`.
+    new() : MemTree => MemTree{nodes: {"/": MemNode{is_dir: true, id: -1}, ".": MemNode{is_dir: true, id: -2}}}
+
+    /// Files with their texts, by path; a path that ends with `/` is a directory. Directories above
+    /// are made too.
+    of(files: {str: str}) : MemTree {
+        tree = MemTree.new()
+        for path in files.keys() { if ends_with(path, "/") { @tree.make_dir(path) } else { @tree.put(path, files[path] or "", 0) } }
+        tree
+    }
+
+    -place(@self, path: str, node: MemNode) {
+        clean = path_normalize(path)
+        parent = path_dirname(clean)
+        if !self.nodes.has(parent) { @self.make_dir(parent) }
+        old = self.nodes[clean] or MemNode{}
+        if old.id == 0 { self.made += 1 }
+        node.id = old.id == 0 ? self.made : old.id
+        self.nodes[clean] = node
+    }
+
+    /// Make or change the file `path`, last changed at `mtime`.
+    put(@self, path: str, text: str, mtime: i64) { @self.place(path, MemNode{text, mtime}) }
+
+    /// Make the directory `path` and those above it.
+    make_dir(@self, path: str) { if !self.nodes.has(path_normalize(path)) { @self.place(path, MemNode{is_dir: true}) } }
+
+    /// Make `path` a link to `target`, which counts from the directory of the link and need not
+    /// exist.
+    link(@self, path: str, target: str) { @self.place(path, MemNode{target}) }
+
+    /// Take out `path` with everything below it.
+    remove(@self, path: str) {
+        clean = path_normalize(path)
+        for self.nodes.keys() { if it == clean || starts_with(it, clean + "/") { _ = @self.nodes.remove(it) } }
+    }
+
+    /// Give `from` with everything below it the name `to`. It stays the same file.
+    rename(@self, from: str, to: str) {
+        old, new = path_normalize(from), path_normalize(to)
+        moved: {str: MemNode} = {}
+        for self.nodes.keys() { if it == old || starts_with(it, old + "/") { moved[new + strip_prefix(it, old)] = self.nodes[it] or MemNode{} } }
+        if len(moved.keys()) == 0 { return }
+        @self.remove(old)
+        @self.remove(new)
+        @self.make_dir(path_dirname(new))
+        for moved.keys() { self.nodes[it] = moved[it] or MemNode{} }
+    }
+
+    /// Let every reading of `path` fail with `why`; "" repairs it.
+    break_path(@self, path: str, why: str) {
+        clean = path_normalize(path)
+        node = self.nodes[clean] or return
+        node.broken = why
+        self.nodes[clean] = node
+    }
+
+    /// The path that `path` means when all links are followed, except one at its end if `follow` is
+    /// not set.
+    -resolve(self, path: str, follow: bool, hops: i64) : str! {
+        ensure hops > 0 else { fail "too many links" }
+        clean = path_normalize(path)
+        if clean == "/" || clean == "." { return clean }
+        above = self.resolve(path_dirname(clean), true, hops - 1) or err { fail err }
+        here = path_normalize(path_join(above, path_basename(clean)))
+        node = self.nodes[here] or fail "no such file or directory"
+        if node.target == "" || !follow { return here }
+        to = path_is_abs(node.target) ? node.target : path_join(above, node.target)
+        self.resolve(to, true, hops - 1)
+    }
+
+    -node(self, path: str, follow: bool) : MemNode! {
+        place = self.resolve(path, follow, 200) or err { fail err }
+        self.nodes[place] or fail "no such file or directory"
+    }
+
+    look(self, path: str, follow: bool) : FileInfo! {
+        first = self.node(path, false) or err { fail err }
+        if first.target != "" && !follow { return FileInfo{is_link: true} }
+        node = self.node(path, true) or err { fail err }
+        FileInfo{is_dir: node.is_dir, is_link: first.target != "", size: byte_len(node.text), mtime: node.mtime, id: "{node.id}"}
+    }
+
+    names(self, path: str) : [str]! {
+        place = self.resolve(path, true, 200) or err { fail err }
+        node = self.nodes[place] or fail "no such file or directory"
+        ensure node.is_dir else { fail "not a directory" }
+        ensure node.broken == "" else { fail node.broken }
+        self.nodes.keys().keep(|p| => p != "." && p != "/" && path_dirname(p) == place).map(|p| => path_basename(p))
+    }
+
+    read_text(self, path: str) : str! {
+        node = self.node(path, true) or err { fail err }
+        ensure !node.is_dir else { fail "is a directory" }
+        ensure node.broken == "" else { fail node.broken }
+        node.text
+    }
+
+    digest(self, path: str) : str! {
+        text = self.read_text(path) or err { fail err }
+        host.sys_sha256(text)
+    }
+}
+
+// --- walking --------------------------------------------------------------------
+
+/// Something that a walk came by.
++TreeEntry = {
+    /// The path, beginning with the one that the walk began with.
+    path: str
+    /// The path from where the walk began, "" for that itself.
+    rel: str
+    /// How many directories lie between, 0 for where the walk began.
+    depth: i64
+    /// What it is.
+    info: FileInfo
+    /// What went wrong: the entry cannot be looked at, or the directory cannot be read, or it is a
+    /// link back to a directory above. "" if nothing did.
+    error: str = ""
+}
+
+/// An open directory.
+WalkFrame = {
+    path: str
+    rel: str
+    id: str
+    names: [str]
+    at: i64 = 0
+    /// How many ignore rules there were above it.
+    rules: i64
+}
+
+/// Walks through a tree. A walker is a sequence: `for walker { … }` begins from the start each time,
+/// `@walker.next()` gives one entry after the other and allows `skip_dir`.
++Walker: Iter = {
+    /// How deep to go: 0 for the start alone, 1 for what is in it; below 0 there is no limit.
+    max_depth: i64 = -1
+    /// Look through links and go into directories behind them. Otherwise a link is an entry like a
+    /// file. Where the walk begins, a link is always followed.
+    follow_links: bool = false
+    /// Files with these names hold ignore rules for their directory and what is below.
+    ignore_files: [str] = []
+    /// Rules that hold from the start.
+    rules: IgnoreRules = IgnoreRules{}
+    -tree: TreeSource
+    -root: str
+    -started: bool = false
+    -open: [WalkFrame] = []
+
+    /// A walk through `root` and what is below it.
+    new(tree: TreeSource, root: str) : Walker => .{tree, root}
+
+    /// Leave out what the `.gitignore` files in the tree say, and `.git` itself. Files above the
+    /// start are not read.
+    use_gitignore(@self) {
+        @self.ignore_files.push(".gitignore")
+        @self.rules.add("", ".git")
+    }
+
+    /// The next entry, or `none` at the end. What is ignored is no entry.
+    next(@self) : TreeEntry? {
+        if !self.started {
+            self.started = true
+            return @self.visit(self.root, "", 0)
+        }
+        while len(self.open) > 0 {
+            top = len(self.open) - 1
+            frame = self.open[top]
+            if frame.at >= len(frame.names) {
+                @self.skip_dir()
+                continue
+            }
+            self.open[top].at += 1
+            name = frame.names[frame.at]
+            rel = frame.rel == "" ? name : "{frame.rel}/{name}"
+            return @self.visit(ends_with(frame.path, "/") ? frame.path + name : "{frame.path}/{name}", rel, top + 1) or continue
+        }
+        none
+    }
+
+    /// Leave the directory that was given last, or the one that the last file is in.
+    skip_dir(@self) {
+        frame = @self.open.pop() or return
+        @self.rules.cut(frame.rules)
+    }
+
+    /// The digest of a file that the walk came by, see `TreeSource.digest`.
+    digest(self, path: str) : str! => self.tree.digest(path)
+
+    /// Everything that is left, as an array.
+    all(@self) : [TreeEntry] {
+        out: [TreeEntry] = []
+        while true {
+            entry = @self.next() or break
+            @out.push(entry)
+        }
+        out
+    }
+
+    /// The paths of all files that are left and whose path from the start fits `glob`. Entries with
+    /// an error are not among them.
+    files(@self, glob: Glob) : [str] {
+        out: [str] = []
+        while true {
+            entry = @self.next() or break
+            if entry.error == "" && !entry.info.is_dir && glob.matches(entry.rel) { @out.push(entry.path) }
+        }
+        out
+    }
+
+    /// Look at a path, and open it if it is a directory. `none` if it is ignored.
+    -visit(@self, path: str, rel: str, depth: i64) : TreeEntry? {
+        info = self.tree.look(path, self.follow_links || depth == 0) or err {
+            if rel != "" && self.rules.ignores(rel, false) { return none }
+            // A link that leads nowhere is still a link.
+            return TreeEntry{path, rel, depth, info: self.tree.look(path, false) or FileInfo{}, error: "{err}"}
+        }
+        if rel != "" && self.rules.ignores(rel, info.is_dir) { return none }
+        entry = TreeEntry{path, rel, depth, info}
+        if !info.is_dir || depth == self.max_depth { return entry }
+        if info.is_link && self.goes_round(info.id) {
+            entry.error = "a link to a directory above"
+            return entry
+        }
+        names = self.tree.names(path) or err {
+            entry.error = "{err}"
+            return entry
+        }
+        before = self.rules.len()
+        for file in self.ignore_files {
+            continue if !names.contains(file)
+            text = self.tree.read_text("{path}/{file}") or err {
+                entry.error = "{file}: {err}"
+                continue
+            }
+            @self.rules.add(rel, text)
+        }
+        @self.open.push(WalkFrame{path, rel, id: info.id, names: names.sorted(), rules: before})
+        entry
+    }
+
+    /// Is the directory `id` open already? Where there are no identities, the number of open
+    /// directories ends an endless walk.
+    -goes_round(self, id: str) : bool => id == "" ? len(self.open) > 100 : self.open.any(|f| => f.id == id)
+}
+
+// --- tests ----------------------------------------------------------------------
+
+/// Does `pattern` match `path`? A pattern that is not valid gives `none`.
+fits(pattern: str, path: str) : bool? {
+    glob = Glob.compile(pattern) or return none
+    glob.matches(path)
+}
+
+test "stars and question marks stay within one part" {
+    for ["*.sr", "main.*", "*", "m*n*r", "ma?n.sr", "????.sr", "main.sr"] { assert_eq(fits(it, "main.sr"), true) }
+    for ["*.sr", "a*", "a?main.sr", "*main.sr", "a"] { assert_eq(fits(it, "a/main.sr"), false) }
+    #assert(fits("*", ".hidden") == true && fits("*", "") == true && fits("", "") == true && fits("", "a") == false && fits("?", "é") == true)
+}
+
+test "two stars are any number of directories" {
+    for ["a/b/c.sr", "a/c.sr", "a/x/y/c.sr"] { assert_eq(fits("a/**/c.sr", it), true) }
+    for ["ab/c.sr", "a/c.srx", "a/xc.sr", "c.sr"] { assert_eq(fits("a/**/c.sr", it), false) }
+    for ["c.sr", "a/c.sr", "a/b/c.sr", "/c.sr"] { assert_eq(fits("**/c.sr", it), true) }
+    #assert(fits("a/**", "a/b/c") == true && fits("a/**", "a") == false && fits("a/**", "a/") == false && fits("**", "a/b") == true)
+    // Not a whole part, so like one star.
+    #assert(fits("a**c", "abc") == true && fits("a**c", "a/c") == false && fits("a/***/c", "a/b/c") == true && fits("a/***/c", "a/c") == false)
+    #assert(fits("**/**/a", "a") == true && fits("a/**/**/b", "a/x/b") == true)
+}
+
+test "sets" {
+    #assert(fits("[a-c]x", "bx") == true && fits("[a-c]x", "dx") == false && fits("[!a-c]x", "dx") == true && fits("[^a-c]x", "ax") == false)
+    #assert(fits("a[!b]c", "a/c") == false && fits("a[.-0]c", "a/c") == false && fits("a[.-0]c", "a0c") == true && fits("a[.-0]c", "a.c") == true)
+    #assert(fits("[]]", "]") == true && fits("[!]]", "]") == false && fits("[a-]", "-") == true && fits("[-a]", "-") == true && fits("[\\]]", "]") == true && fits("[a^]", "^") == true)
+    #assert(fits("[[:digit:][:upper:]_]", "7") == true && fits("[[:digit:][:upper:]_]", "Q") == true && fits("[[:digit:]]", "Q") == false && fits("[![:space:]]", " ") == false)
+    #assert(fits("[ä-ü]", "ö") == true && fits("[ä-ü]", "a") == false && fits("[!ä]", "a") == true)
+    for ["alpha", "digit", "alnum", "lower", "upper", "xdigit", "space", "blank", "punct", "graph", "print", "cntrl"] { assert_eq(fits("[[:{it}:]]", "/"), false) }
+}
+
+test "braces" {
+    for ["a.sr", "a.md", "a.law.sr"] { assert_eq(fits("*.\{sr,md,law.\{sr,txt}}", it), true) }
+    #assert(fits("*.\{sr,md}", "a.txt") == false && fits("a\{,b}c", "ac") == true && fits("a\{,b}c", "abc") == true && fits("\{a}", "a") == true && fits("a}", "a}") == true && fits("a,b", "a,b") == true)
+    #assert(fits("\{src,lib}/**/*.sr", "lib/x/y.sr") == true && fits("\{src/,}**/a", "x/a") == true && fits("\{src/,}**/a", "src/a") == true)
+    #assert(fits("\{a/**,b}", "a/x/y") == true && fits("\{a/**,b}", "b") == true && fits("\{**/a,b}", "x/a") == true && fits("\{a/b,c}", "a/b") == true)
+}
+
+test "a backslash takes the meaning away" {
+    #assert(fits("\\*", "*") == true && fits("\\*", "a") == false && fits("\\\{a,b\\}", "\{a,b}") == true && fits("\{a\\,b,c}", "a,b") == true && fits("a.b+(c)|d$^", "a.b+(c)|d$^") == true && fits("a.b", "axb") == false)
+}
+
+test "patterns that make no sense are refused" {
+    for ["[", "[a", "[!", "[]", "a[", "\{a", "\{a,\{b}", "\\", "a\\", "[z-a]", "[/]", "[[:what:]]", "[[:alpha]", "\{a/,b}**", "\{a/**,b}/c", "\{**,b}c", repeat("\{", 40) + repeat("}", 40)] {
+        assert_eq(fits(it, "a"), none)
+    }
+}
+
+test "a pattern made to be slow is not" {
+    glob = Glob.compile(repeat("*a", 20) + "*\{b,c}") or return
+    #assert(!glob.matches(repeat("a", 2000)))
+    glob = Glob.compile(repeat("**/a/", 20) + "b") or return
+    #assert(!glob.matches(repeat("a/", 500)))
+}
+
+test "ignore rules: the last that fits decides" {
+    rules = IgnoreRules.parse("# comment\r\n\n*.log\r\n!keep.log\n/build/\ndocs/*.tmp\n\\#a\n\\!b\nend\\ \ncut  \n**/deep/x\nall/**\n")
+    for ["a.log", "x/y/a.log", "docs/a.tmp", "#a", "!b", "end ", "cut", "p/q/deep/x", "deep/x", "all/a/b", "build/x/y"] { #assert(rules.ignored(it, false)) }
+    for ["keep.log", "x/keep.log", "x/build", "x/docs/a.tmp", "docs/x/a.tmp", "build", "# comment", "cut  ", "all", "", ".", "../a.log", "a"] { #assert(!rules.ignored(it, false)) }
+    #assert(rules.ignored("build", true) && !rules.ignored("x/build", true) && rules.ignored("./x//a.log/", false))
+    assert_eq(rules.skipped, [])
+}
+
+test "ignore rules: nothing below an ignored directory comes back" {
+    rules = IgnoreRules.parse("out\n!out/keep\n/*\n!/src\n")
+    #assert(rules.ignored("out/keep", false) && rules.ignored("a", false) && !rules.ignored("src/a", false) && !rules.ignored("src", true) && rules.ignored("src/out/a", false))
+}
+
+test "ignore rules of a deeper directory come later, in whatever order they are added" {
+    rules = IgnoreRules{}
+    @rules.add("a/b", "!x.o\n/only\n")
+    @rules.add("", "*.o\n[bad\n\{y,z}\n")
+    @rules.add("a/", "*.c\n")
+    #assert(!rules.ignored("a/b/x.o", false) && rules.ignored("a/x.o", false) && rules.ignored("ab/b/x.o", false) && rules.ignored("a/b/c/y.c", false) && !rules.ignored("y.c", false))
+    #assert(rules.ignored("a/b/only", false) && !rules.ignored("a/b/c/only", false) && !rules.ignored("only", false))
+    // Braces have no meaning in these files.
+    #assert(!rules.ignored("y", false) && rules.ignored("\{y,z}", false) && rules.len() == 5)
+    assert_eq(rules.skipped, ["[bad"])
+}
+
+/// The walk as text: the paths, with `/` behind directories, `@` behind links and errors in `()`.
+walked(walker: Walker) : str {
+    out: [str] = []
+    for walker {
+        mark = (it.info.is_dir ? "/" : "") + (it.info.is_link ? "@" : "") + (it.error == "" ? "" : "({it.error})")
+        @out.push(it.path + mark)
+    }
+    out.join(" ")
+}
+
+test "a walk goes in order, directories first" {
+    tree = MemTree.of({"r/b/z": "", "r/b/y": "", "r/a.x": "", "r/B": "", "r/c/": "", "s": ""})
+    assert_eq(walked(Walker.new(tree, "r")), "r/ r/B r/a.x r/b/ r/b/y r/b/z r/c/")
+    assert_eq(walked(Walker.new(tree, "r/")), "r// r/B r/a.x r/b/ r/b/y r/b/z r/c/")
+    assert_eq(walked(Walker.new(tree, "s")), "s")
+    assert_eq(walked(Walker.new(tree, "t")), "t(no such file or directory)")
+    walker = Walker.new(tree, ".")
+    walker.max_depth = 1
+    assert_eq(walked(walker), "./ ./r/ ./s")
+    walker.max_depth = 0
+    assert_eq(walked(walker), "./")
+    glob = Glob.compile("**/{y,a.*}") or return
+    walker = Walker.new(tree, "r")
+    assert_eq(@walker.files(glob), ["r/a.x", "r/b/y"])
+    walker = Walker.new(tree, "r")
+    rels = @walker.all().map(|e| => "{e.depth}{e.rel}")
+    assert_eq(rels, ["0", "1B", "1a.x", "1b", "2b/y", "2b/z", "1c"])
+    #assert(@walker.next() == none)
+}
+
+test "a directory can be left early" {
+    tree = MemTree.of({"r/a/1": "", "r/a/2": "", "r/b": ""})
+    walker, seen = Walker.new(tree, "r"), ""
+    while true {
+        entry = @walker.next() or break
+        seen += entry.rel + " "
+        if entry.rel == "a" { @walker.skip_dir() }
+    }
+    assert_eq(seen, " a b ")
+}
+
+test "what cannot be read is an entry with an error" {
+    tree = MemTree.of({"r/a/x": "", "r/b": "", "r/.gitignore": "b"})
+    @tree.break_path("r/a", "denied")
+    @tree.break_path("r/.gitignore", "denied")
+    walker = Walker.new(tree, "r")
+    @walker.use_gitignore()
+    assert_eq(walked(walker), "r/(.gitignore: denied) r/.gitignore r/a/(denied) r/b")
+}
+
+test "links are entries, or are followed but not in circles" {
+    tree = MemTree.of({"r/a/x": "", "o/y": ""})
+    @tree.link("r/a/up", "..")
+    @tree.link("r/gone", "nowhere")
+    @tree.link("r/o", "../o")
+    @tree.link("r/self", "self")
+    @tree.link("r/x", "a/x")
+    walker = Walker.new(tree, "r")
+    assert_eq(walked(walker), "r/ r/a/ r/a/up@ r/a/x r/gone@ r/o@ r/self@ r/x@")
+    walker.follow_links = true
+    assert_eq(walked(walker), "r/ r/a/ r/a/up/@(a link to a directory above) r/a/x r/gone@(no such file or directory) r/o/@ r/o/y r/self@(too many links) r/x@")
+    assert_eq(walked(Walker.new(tree, "r/o")), "r/o/@ r/o/y")
+}
+
+test "ignore files hold for their directory and below" {
+    tree = MemTree.of({".git/x": "", ".gitignore": "*.o\nout/\n", "a/.gitignore": "!keep.o\n/top\n", "a/keep.o": "", "a/x.o": "", "a/top": "", "a/in/top": "", "a/in/keep.o": "", "b/keep.o": "", "b/top": "", "out/x": "", "b/out": ""})
+    walker = Walker.new(tree, ".")
+    @walker.use_gitignore()
+    paths = walker.keep(!it.info.is_dir).map(it.rel)
+    assert_eq(paths, [".gitignore", "a/.gitignore", "a/in/keep.o", "a/in/top", "a/keep.o", "b/out", "b/top"])
+}
+
+test "a walk through the disk" {
+    root = "{host.sys_temp_dir()}/super-walk-{host.sys_hex_encode(host.sys_rand_bytes(8))}"
+    #assert(host.sys_mkdir_all("{root}/a/b") or false)
+    #assert(host.sys_write_str("{root}/a/b/one.txt", "héllo") or false)
+    #assert(host.sys_write_str("{root}/.gitignore", "*.tmp\n") or false)
+    #assert(host.sys_write_str("{root}/a/two.tmp", "") or false)
+    walker = Walker.new(DiskTree{}, root)
+    @walker.use_gitignore()
+    entries = @walker.all()
+    digest = walker.digest(entries[4].path) or ""
+    _ = host.sys_remove(root)
+    assert_eq(entries.map(|e| => e.rel), ["", ".gitignore", "a", "a/b", "a/b/one.txt"])
+    #assert(digest == host.sys_sha256("héllo") && entries[4].info.size == 6 && entries[4].info.mtime > 1600000000 && entries.all(|e| => e.error == ""))
+    #assert(starts_with(walked(Walker.new(DiskTree{}, root)), root + "("))
+}

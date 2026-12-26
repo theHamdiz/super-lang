@@ -1,0 +1,863 @@
+//! std.sec.vault — HashiCorp Vault-shaped named secret storage
+//!
+//! Boundary vs `std.sec.secret`:
+//!   - **vault** (this module): remote/named storage shaped like HashiCorp Vault
+//!     (KV v2, auth, transit, sys). Prefer `put_secret` / `get_secret` so values
+//!     travel as `std.sec.secret.Secret` and never print plaintext via Display.
+//!   - **secret** (`std.sec.secret`): in-memory `Secret` with zeroize + redaction,
+//!     plus an optional local AEAD `FileKeyring`. Do not confuse FileKeyring with
+//!     this Vault engine — different public APIs, no shared export names.
+//!
+//! Import with:
+//!   use std.sec.vault
+//!   use std.sec.secret
+//!
+//!   v = Vault.new("root-token")
+//!   @v.put_secret("root-token", "secret", "api", "openai_key", Secret.of("sk-test"))
+//!   key = v.get_secret("root-token", "secret", "api", "openai_key", 0) or Secret.of("")
+//!
+//! Covers KV v2 (put/get/list/delete/undelete/destroy), token auth, userpass,
+//! AppRole, policies, transit encrypt/decrypt, sys/health + seal-status, and
+//! HTTP API URL builders for a live Vault. Offline by default for `super test`.
+//!
+//! A token may do what its policies allow, and nothing without one. A policy names paths
+//! (`secret/app`, or `secret/app/*` for everything below) and capabilities:
+//!
+//!   read    get                         write   put, undelete, transit
+//!   list    list                        delete  delete, destroy
+//!
+//! The name of a capability is also a policy that gives it on every path. `root` allows
+//! everything. Transit keys are the paths `transit/keys/K`, `transit/encrypt/K` and
+//! `transit/decrypt/K`.
+
+use std.core.collections
+use std.core.str
+use std.sec.crypto
+use std.sec.encoding
+use std.sec.secret
+
+/// Default KV mount.
++VAULT_KV_MOUNT = "secret"
+
+/// What a policy can allow.
+VA_CAPS = ["read", "write", "list", "delete"]
+
+/// One secret version (Vault KV v2 versioning lite).
++SecretVersion = {
+    version: i64 = 1
+    data: _ = []
+    keys: _ = []
+    created_ms: i64 = 0
+    /// Not readable until `undelete`.
+    deleted: bool = false
+}
+
+/// One path under a mount.
++SecretPath = {
+    path: str = ""
+    versions: _ = []
+    /// Version that `get` reads, 0 while the newest one is deleted.
+    current: i64 = 0
+}
+
+/// Token with the names of its policies.
++VaultToken = {
+    id: str = ""
+    policies: _ = []
+    renewable: bool = true
+}
+
+/// Transit keyring entry: a 256-bit ChaCha20-Poly1305 key as hex.
++TransitKey = {
+    name: str = ""
+    version: i64 = 1
+    material: str = ""
+}
+
+/// Userpass credential.
++VaultUser = {
+    name: str = ""
+    /// Argon2id hash with its own salt.
+    password_hash: str = ""
+    policies: _ = []
+}
+
+/// AppRole pair.
++AppRole = {
+    role_id: str = ""
+    secret_id: str = ""
+    policies: _ = []
+}
+
+/// Named policy: `caps` (read/write/list/delete) on `paths` (exact, or a prefix before `*`).
++VaultPolicy = {
+    name: str = ""
+    paths: _ = []
+    caps: _ = []
+}
+
+/// In-process Vault.
++Vault = {
+    root_token: str = ""
+    sealed: bool = false
+    seal_key: str = ""
+    mounts: _ = []
+    paths: _ = []
+    tokens: _ = []
+    audit: _ = []
+    clock: i64 = 0
+    transit: _ = []
+    users: _ = []
+    approles: _ = []
+    policies: _ = []
+    base_url: str = ""
+    offline: bool = true
+
+    new(root: str) : Vault {
+        Vault.{
+            root_token: root, sealed: false, seal_key: blake3_hex(root),
+            mounts: [VAULT_KV_MOUNT, "transit", "auth/userpass", "auth/approle"],
+            paths: [], tokens: [VaultToken.{id: root, policies: ["root"], renewable: true}],
+            audit: [], clock: 0, transit: [], users: [], approles: [], policies: [],
+            base_url: "", offline: true
+        }
+    }
+
+    /// Point at a live Vault HTTP API (`https://vault.example:8200`).
+    set_addr(@self, url: str) : str {
+        self.base_url = url
+        self.offline = url == ""
+        url
+    }
+
+    set_clock(@self, ms: i64) : i64 {
+        self.clock = ms
+        ms
+    }
+
+    /// Seal the vault (reads and writes fail until unseal).
+    seal(@self) : bool {
+        self.sealed = true
+        self.audit = arr_push(self.audit, "seal")
+        true
+    }
+
+    /// Unseal with the derived seal key or the root token.
+    unseal(@self, key: str) : bool! {
+        ensure ct_eq(key, self.seal_key) || self.root_token != "" && ct_eq(key, self.root_token) else {
+            fail "vault: bad unseal key"
+        }
+        self.sealed = false
+        self.audit = arr_push(self.audit, "unseal")
+        true
+    }
+
+    ensure_open(self) : bool! {
+        ensure !self.sealed else {
+            fail "vault: sealed"
+        }
+        true
+    }
+
+    /// Position of a token in `tokens`, or -1.
+    -token_at(self, token: str) : i64 {
+        pos = -1
+        for self.tokens {
+            if ct_eq(it.id, token) { pos = index }
+        }
+        if token == "" { -1 } else { pos }
+    }
+
+    /// True for the id of a token of this vault.
+    auth(self, token: str) : bool => self.token_at(token) >= 0
+
+    /// True when a policy of `token` gives the capability `cap` on `path` (`mount/path`).
+    allows(self, token: str, cap: str, path: str) : bool {
+        at = self.token_at(token)
+        if at < 0 { return false }
+        ok = false
+        for self.tokens[at].policies {
+            if it == "root" || it == cap { ok = true }
+            name = it
+            for self.policies {
+                if it.name == name && va_has(it.caps, cap) && va_covers(it.paths, path) { ok = true }
+            }
+        }
+        ok
+    }
+
+    -permit(self, token: str, cap: str, path: str) : bool! {
+        self.ensure_open() or err { fail err }
+        ensure self.allows(token, cap, path) else {
+            fail "vault: permission denied"
+        }
+        true
+    }
+
+    -permit_root(self, token: str) : bool! {
+        self.ensure_open() or err { fail err }
+        at = self.token_at(token)
+        ensure at >= 0 && va_has(self.tokens[at].policies, "root") else {
+            fail "vault: root required"
+        }
+        true
+    }
+
+    find_path(self, full: str) : i64 {
+        pos = -1
+        ps = self.paths
+        for ps {
+            if it.path == full { pos = index }
+        }
+        pos
+    }
+
+    /// Write key/value under `mount/path` as a new version, which keeps the other keys of the
+    /// current one. Needs `write`. Returns the version, which is never used twice.
+    put(@self, token: str, mount: str, path: str, key: str, value: str) : i64! {
+        full = "{mount}/{path}"
+        self.permit(token, "write", full) or err { fail err }
+        ensure va_has(self.mounts, mount) else {
+            fail "vault: no mount {mount}"
+        }
+        ensure va_path_ok(path) else {
+            fail "vault: bad path"
+        }
+        at = self.find_path(full)
+        if at < 0 {
+            sp = SecretPath.{path: full, versions: [], current: 0}
+            self.paths = arr_push(self.paths, sp)
+            at = len(self.paths) - 1
+        }
+        sp = self.paths[at]
+        ver_n = len(sp.versions) + 1
+        keys = [key]
+        data = [value]
+        if sp.current > 0 {
+            prev = sp.versions[len(sp.versions) - 1]
+            keys = prev.keys
+            data = prev.data
+            slot = -1
+            for keys {
+                if it == key { slot = index }
+            }
+            if slot >= 0 {
+                data = arr_set(data, slot, value)
+            } else {
+                keys = arr_push(keys, key)
+                data = arr_push(data, value)
+            }
+        }
+        sv = SecretVersion.{version: ver_n, data, keys, created_ms: self.clock}
+        sp.versions = arr_push(sp.versions, sv)
+        sp.current = ver_n
+        self.paths = arr_set(self.paths, at, sp)
+        self.audit = arr_push(self.audit, "put:{full}:{key}")
+        ver_n
+    }
+
+    /// Read a key. Optional `version` (0 = current). Needs `read`.
+    get(self, token: str, mount: str, path: str, key: str, version: i64) : str! {
+        full = "{mount}/{path}"
+        self.permit(token, "read", full) or err { fail err }
+        at = self.find_path(full)
+        ensure at >= 0 else {
+            fail "vault: not found"
+        }
+        sp = self.paths[at]
+        want = version
+        if want <= 0 { want = sp.current }
+        hit = ""
+        found = false
+        vs = sp.versions
+        for vs {
+            if it.version == want && !it.deleted {
+                ks = it.keys
+                ds = it.data
+                for ks {
+                    if it == key {
+                        hit = ds[index]
+                        found = true
+                    }
+                }
+            }
+        }
+        ensure found else {
+            fail "vault: key not found"
+        }
+        hit
+    }
+
+    /// Store a `Secret` under mount/path/key (plaintext never logged).
+    put_secret(@self, token: str, mount: str, path: str, key: str, secret: Secret) : i64! {
+        @self.put(token, mount, path, key, secret.reveal())
+    }
+
+    /// Load a `Secret` from mount/path/key.
+    get_secret(self, token: str, mount: str, path: str, key: str, version: i64) : Secret! {
+        v = self.get(token, mount, path, key, version) or err {
+            fail err
+        }
+        Secret.of(v)
+    }
+
+    /// Mark the newest version of a path as deleted or not.
+    -mark_deleted(@self, full: str, deleted: bool) : bool! {
+        at = self.find_path(full)
+        ensure at >= 0 else {
+            fail "vault: not found"
+        }
+        sp = self.paths[at]
+        n = len(sp.versions)
+        newest = sp.versions[n - 1]
+        newest.deleted = deleted
+        sp.versions = arr_set(sp.versions, n - 1, newest)
+        sp.current = if deleted { 0 } else { n }
+        self.paths = arr_set(self.paths, at, sp)
+        true
+    }
+
+    /// Delete the newest version of a path: it cannot be read until `undelete`. Older versions
+    /// stay readable by number. Needs `delete`.
+    delete(@self, token: str, mount: str, path: str) : bool! {
+        full = "{mount}/{path}"
+        self.permit(token, "delete", full) or err { fail err }
+        @self.mark_deleted(full, true) or err { fail err }
+        self.audit = arr_push(self.audit, "delete:{full}")
+        true
+    }
+
+    /// Issue a token. Only the root token can give a policy that `parent` does not have, and an
+    /// id that is in use is refused.
+    issue_token(@self, parent: str, id: str, policies: _) : VaultToken! {
+        self.ensure_open() or err { fail err }
+        at = self.token_at(parent)
+        ensure at >= 0 else {
+            fail "vault: permission denied"
+        }
+        own = self.tokens[at].policies
+        if !va_has(own, "root") {
+            for policies {
+                ensure va_has(own, it) else {
+                    fail "vault: the parent token does not have the policy {it}"
+                }
+            }
+        }
+        ensure id != "" && self.token_at(id) < 0 else {
+            fail "vault: token id is empty or in use"
+        }
+        t = VaultToken.{id, policies, renewable: true}
+        self.tokens = arr_push(self.tokens, t)
+        self.audit = arr_push(self.audit, "token:{va_accessor(id)}")
+        t
+    }
+
+    audit_len(self) : i64 => len(self.audit)
+
+    /// Export all current secrets as `path\tkey\tvalue` lines (root only). Backslash, tab, CR
+    /// and LF inside a field are written `\\`, `\t`, `\r` and `\n`.
+    export_tsv(self, token: str) : str! {
+        self.permit_root(token) or err { fail err }
+        out = ""
+        ps = self.paths
+        for ps {
+            sp = it
+            if sp.current <= 0 { continue }
+            vs = sp.versions
+            cur = vs[len(vs) - 1]
+            ks = cur.keys
+            ds = cur.data
+            for ks {
+                out = out + va_tsv(sp.path) + "\t" + va_tsv(it) + "\t" + va_tsv(ds[index]) + "\n"
+            }
+        }
+        out
+    }
+
+    /// List secret paths under `mount/` (KV list). Needs `list` on `mount/`.
+    list(self, token: str, mount: str) : _! {
+        prefix = "{mount}/"
+        self.permit(token, "list", prefix) or err { fail err }
+        out = []
+        ps = self.paths
+        for ps {
+            if starts_with(it.path, prefix) && it.current > 0 {
+                out = arr_push(out, it.path)
+            }
+        }
+        out
+    }
+
+    /// Undo `delete`. Needs `write`.
+    undelete(@self, token: str, mount: str, path: str) : bool! {
+        full = "{mount}/{path}"
+        self.permit(token, "write", full) or err { fail err }
+        @self.mark_deleted(full, false) or err { fail err }
+        self.audit = arr_push(self.audit, "undelete:{full}")
+        true
+    }
+
+    /// Permanently drop all versions of a path. Needs `delete`.
+    destroy(@self, token: str, mount: str, path: str) : bool! {
+        full = "{mount}/{path}"
+        self.permit(token, "delete", full) or err { fail err }
+        at = self.find_path(full)
+        ensure at >= 0 else {
+            fail "vault: not found"
+        }
+        keep = []
+        ps = self.paths
+        for ps {
+            if index != at { keep = arr_push(keep, it) }
+        }
+        self.paths = keep
+        self.audit = arr_push(self.audit, "destroy:{full}")
+        true
+    }
+
+    /// Enable an additional secrets/auth mount name.
+    enable_mount(@self, token: str, name: str) : bool! {
+        self.permit_root(token) or err { fail err }
+        ensure va_path_ok(name) else {
+            fail "vault: bad mount name"
+        }
+        ms = self.mounts
+        for ms {
+            if it == name { return true }
+        }
+        self.mounts = arr_push(self.mounts, name)
+        self.audit = arr_push(self.audit, "mount:{name}")
+        true
+    }
+
+    /// Write a named policy, or replace it. `root` and the names of capabilities are taken.
+    write_policy(@self, token: str, name: str, paths: _, caps: _) : bool! {
+        self.permit_root(token) or err { fail err }
+        ensure name != "" && name != "root" && !va_has(VA_CAPS, name) else {
+            fail "vault: policy name {name} is reserved"
+        }
+        for caps {
+            ensure va_has(VA_CAPS, it) else {
+                fail "vault: unknown capability {it}"
+            }
+        }
+        kept = []
+        for self.policies {
+            if it.name != name { kept = arr_push(kept, it) }
+        }
+        self.policies = arr_push(kept, VaultPolicy.{name, paths, caps})
+        self.audit = arr_push(self.audit, "policy:{name}")
+        true
+    }
+
+    /// Create a userpass login, or replace the password and policies of one.
+    userpass_create(@self, token: str, user: str, password: str, policies: _) : bool! {
+        self.permit_root(token) or err { fail err }
+        kept = []
+        for self.users {
+            if it.name != user { kept = arr_push(kept, it) }
+        }
+        self.users = arr_push(kept, VaultUser.{name: user, password_hash: argon2id_hash(password, pw_new_salt()), policies})
+        self.audit = arr_push(self.audit, "userpass:{user}")
+        true
+    }
+
+    /// A new token with a random id.
+    -login(@self, policies: _) : str {
+        id = "tok-{rand_hex(32)}"
+        self.tokens = arr_push(self.tokens, VaultToken.{id, policies, renewable: true})
+        id
+    }
+
+    /// Login via userpass; returns a new token id.
+    userpass_login(@self, user: str, password: str) : str! {
+        self.ensure_open() or err { fail err }
+        found = VaultUser.{name: "", password_hash: "", policies: []}
+        for self.users {
+            if it.name == user { found = it }
+        }
+        // An unknown name takes as long as a wrong password, so that the time does not tell which names exist.
+        if found.password_hash == "" {
+            _ = argon2id_hash(password, pw_new_salt())
+            fail "vault: invalid credentials"
+        }
+        ensure argon2id_verify(password, found.password_hash) else {
+            fail "vault: invalid credentials"
+        }
+        self.audit = arr_push(self.audit, "login:{user}")
+        @self.login(found.policies)
+    }
+
+    /// Create an AppRole, or replace the secret and policies of one.
+    approle_create(@self, token: str, role_id: str, secret_id: str, policies: _) : bool! {
+        self.permit_root(token) or err { fail err }
+        ensure secret_id != "" else {
+            fail "vault: empty secret id"
+        }
+        kept = []
+        for self.approles {
+            if it.role_id != role_id { kept = arr_push(kept, it) }
+        }
+        self.approles = arr_push(kept, AppRole.{role_id, secret_id, policies})
+        self.audit = arr_push(self.audit, "approle:{role_id}")
+        true
+    }
+
+    /// Login via AppRole.
+    approle_login(@self, role_id: str, secret_id: str) : str! {
+        self.ensure_open() or err { fail err }
+        ars = self.approles
+        for ars {
+            if it.role_id == role_id && ct_eq(it.secret_id, secret_id) {
+                self.audit = arr_push(self.audit, "approle-login:{role_id}")
+                return @self.login(it.policies)
+            }
+        }
+        fail "vault: invalid approle"
+    }
+
+    /// Create a transit key with random material. A key that exists stays as it is.
+    transit_create(@self, token: str, name: str) : bool! {
+        self.permit(token, "write", "transit/keys/{name}") or err { fail err }
+        if self.find_transit(name) >= 0 { return true }
+        self.transit = arr_push(self.transit, TransitKey.{name, version: 1, material: rand_hex(32)})
+        self.audit = arr_push(self.audit, "transit-create:{name}")
+        true
+    }
+
+    find_transit(self, name: str) : i64 {
+        pos = -1
+        ts = self.transit
+        for ts {
+            if it.name == name { pos = index }
+        }
+        pos
+    }
+
+    /// Encrypt and authenticate `plaintext`: `vault:v1:` and nonce, ciphertext and tag as hex.
+    /// Every call uses a new random nonce.
+    transit_encrypt(self, token: str, key: str, plaintext: str) : str! {
+        self.permit(token, "write", "transit/encrypt/{key}") or err { fail err }
+        at = self.find_transit(key)
+        ensure at >= 0 else {
+            fail "vault: unknown transit key"
+        }
+        tk = self.transit[at]
+        nonce = rand_hex(12)
+        blob = aead_encrypt(tk.material, nonce, plaintext) or err { fail err }
+        "vault:v{tk.version}:{nonce}{blob}"
+    }
+
+    /// The plaintext of a result of `transit_encrypt`. Fails when it was changed or made with
+    /// another key.
+    transit_decrypt(self, token: str, key: str, ciphertext: str) : str! {
+        self.permit(token, "write", "transit/decrypt/{key}") or err { fail err }
+        at = self.find_transit(key)
+        ensure at >= 0 else {
+            fail "vault: unknown transit key"
+        }
+        tk = self.transit[at]
+        prefix = "vault:v{tk.version}:"
+        from = char_count(prefix)
+        n = char_count(ciphertext)
+        ensure starts_with(ciphertext, prefix) && n >= from + 24 else {
+            fail "vault: not a ciphertext of this key"
+        }
+        aead_decrypt(tk.material, ciphertext[from..(from + 24)], ciphertext[(from + 24)..n]) or err {
+            fail "vault: ciphertext mismatch"
+        }
+    }
+
+    /// `sys/health`-shaped status map as a string.
+    health(self) : str {
+        sealed = "false"
+        if self.sealed { sealed = "true" }
+        off = "false"
+        if self.offline { off = "true" }
+        "{\"initialized\":true,\"sealed\":{sealed},\"standby\":false,\"offline\":{off}}"
+    }
+
+    /// `sys/seal-status` payload.
+    seal_status(self) : str {
+        sealed = "false"
+        if self.sealed { sealed = "true" }
+        "{\"type\":\"shamir\",\"initialized\":true,\"sealed\":{sealed},\"t\":1,\"n\":1,\"progress\":0}"
+    }
+
+    /// HTTP path for KV v2 data (`/v1/{mount}/data/{path}`), with the segments URL-encoded.
+    /// Fails for a path that would lead elsewhere, such as `../sys/seal`.
+    http_kv_url(self, mount: str, path: str) : str! {
+        ensure va_path_ok(mount) && va_path_ok(path) else {
+            fail "vault: bad path"
+        }
+        base = self.base_url
+        if base == "" { base = "http://127.0.0.1:8200" }
+        "{base}/v1/{va_url_path(mount)}/data/{va_url_path(path)}"
+    }
+
+    /// HTTP path for sys/health.
+    http_health_url(self) : str {
+        base = self.base_url
+        if base == "" { base = "http://127.0.0.1:8200" }
+        "{base}/v1/sys/health"
+    }
+}
+
+va_has(names: _, name: str) : bool {
+    found = false
+    for names {
+        if it == name { found = true }
+    }
+    found
+}
+
+/// True when one of the patterns is `path`, or ends in `*` and `path` starts with the rest.
+va_covers(patterns: _, path: str) : bool {
+    found = false
+    for patterns {
+        n = char_count(it)
+        if it == path { found = true }
+        if n > 0 && it[n - 1] == "*" && starts_with(path, it[0..(n - 1)]) { found = true }
+    }
+    found
+}
+
+/// Segments between slashes that are not empty, `.` or `..`, and no control characters.
+va_path_ok(path: str) : bool {
+    ok = true
+    for split(path, "/") {
+        if it == "" || it == "." || it == ".." { ok = false }
+    }
+    for 0..char_count(path) {
+        c = ord(path[it])
+        if c < 32 || c == 127 { ok = false }
+    }
+    ok
+}
+
+va_url_path(path: str) : str {
+    out = ""
+    for split(path, "/") {
+        if index > 0 { out = out + "/" }
+        out = out + url_encode(it)
+    }
+    out
+}
+
+/// Names a token in the audit log without giving it away.
+va_accessor(id: str) : str => blake3_hex(id)[0..16]
+
+va_tsv(text: str) : str {
+    out = ""
+    for 0..char_count(text) {
+        c = text[it]
+        if c == "\\" { c = "\\\\" }
+        if c == "\t" { c = "\\t" }
+        if c == "\r" { c = "\\r" }
+        if c == "\n" { c = "\\n" }
+        out = out + c
+    }
+    out
+}
+
+test "put get roundtrip" {
+    v = Vault.new("root-token")
+    @v.set_clock(1700000000000)
+    assert_eq(@v.put("root-token", "secret", "api", "openai_key", "sk-test") or 0, 1)
+    assert_eq(v.get("root-token", "secret", "api", "openai_key", 0) or "", "sk-test")
+}
+
+test "seal blocks reads until unseal" {
+    v = Vault.new("root")
+    @v.put("root", "secret", "x", "k", "v") or 0
+    #assert(@v.seal())
+    bad = v.get("root", "secret", "x", "k", 0)
+    // fail path → or default
+    assert_eq(bad or "sealed", "sealed")
+    #assert(@v.unseal("root") or false)
+    assert_eq(v.get("root", "secret", "x", "k", 0) or "", "v")
+}
+
+test "token policies and versioning" {
+    v = Vault.new("root")
+    t = @v.issue_token("root", "app", ["read", "write"]) or VaultToken.{id: "", policies: [], renewable: false}
+    assert_eq(t.id, "app")
+    assert_eq(@v.put("app", "secret", "svc", "a", "1") or 0, 1)
+    assert_eq(@v.put("app", "secret", "svc", "a", "2") or 0, 2)
+    assert_eq(v.get("app", "secret", "svc", "a", 1) or "", "1")
+    assert_eq(v.get("app", "secret", "svc", "a", 0) or "", "2")
+}
+
+test "audit log grows" {
+    v = Vault.new("root")
+    @v.put("root", "secret", "p", "k", "v") or 0
+    #assert(v.audit_len() >= 1)
+}
+
+test "put_secret/get_secret wrap Secret without log leaks" {
+    v = Vault.new("root")
+    s = Secret.of("sk-vault-never-log")
+    assert_eq(@v.put_secret("root", "secret", "api", "openai_key", s) or 0, 1)
+    got = v.get_secret("root", "secret", "api", "openai_key", 0) or Secret.of("")
+    assert_eq(got.reveal(), "sk-vault-never-log")
+    assert_eq("{got}", "Secret(***)")
+    #assert(host.sys_str_find("{got}", "sk-vault") < 0)
+    // Audit records path/key names only, never the payload.
+    dump = ""
+    n = host.sys_arr_len(v.audit)
+    for 0..n {
+        dump = dump + v.audit[it]
+    }
+    #assert(host.sys_str_find(dump, "sk-vault") < 0)
+}
+
+test "list undelete destroy and mounts" {
+    v = Vault.new("root")
+    @v.put("root", "secret", "api", "k", "v1") or 0
+    @v.put("root", "secret", "db", "k", "v2") or 0
+    listed = v.list("root", "secret") or []
+    assert_eq(len(listed), 2)
+    @v.delete("root", "secret", "api") or false
+    listed2 = v.list("root", "secret") or []
+    assert_eq(len(listed2), 1)
+    #assert(@v.undelete("root", "secret", "api") or false)
+    assert_eq(v.get("root", "secret", "api", "k", 0) or "", "v1")
+    #assert(@v.destroy("root", "secret", "api") or false)
+    assert_eq((v.get("root", "secret", "api", "k", 0) or "gone"), "gone")
+    #assert(@v.enable_mount("root", "kv2") or false)
+}
+
+test "an unknown name takes as long as a wrong password" {
+    v = Vault.new("root")
+    #assert(@v.userpass_create("root", "amina", "pw", ["apps"]) or false)
+    // The fastest of a few tries has the least noise of other programs.
+    best = [1 << 62, 1 << 62]
+    for 0..4 {
+        for name in ["amina", "nobody"] {
+            start = host.sys_mono_ns()
+            #assert_err(@v.userpass_login(name, "wrong"))
+            took = host.sys_mono_ns() - start
+            if took < best[index] { best[index] = took }
+        }
+    }
+    #assert(best[1] * 3 > best[0] && best[0] * 3 > best[1])
+}
+
+test "userpass approle policies transit health" {
+    v = Vault.new("root")
+    @v.set_clock(42)
+    #assert(@v.write_policy("root", "apps", ["secret/*"], ["read", "write"]) or false)
+    #assert(@v.userpass_create("root", "amina", "pw", ["apps"]) or false)
+    tok = @v.userpass_login("amina", "pw") or ""
+    #assert(tok != "")
+    #assert(@v.approle_create("root", "role-a", "sec-a", ["apps"]) or false)
+    atok = @v.approle_login("role-a", "sec-a") or ""
+    #assert(atok != "")
+    #assert(@v.transit_create("root", "pay") or false)
+    ct = v.transit_encrypt("root", "pay", "hello") or ""
+    #assert(starts_with(ct, "vault:v1:"))
+    assert_eq(v.transit_decrypt("root", "pay", ct) or "", "hello")
+    h = v.health()
+    assert_eq(h, "{\"initialized\":true,\"sealed\":false,\"standby\":false,\"offline\":true}")
+    assert_eq(@v.set_addr("https://vault.local:8200"), "https://vault.local:8200")
+    assert_eq(v.http_kv_url("secret", "api") or "", "https://vault.local:8200/v1/secret/data/api")
+    assert_eq(v.http_health_url(), "https://vault.local:8200/v1/sys/health")
+    ss = v.seal_status()
+    #assert(starts_with(ss, "{\"type\":\"shamir\""))
+}
+
+test "a token does what its policies allow" {
+    v = Vault.new("root")
+    #assert(@v.write_policy("root", "app", ["secret/app/*", "secret/shared"], ["read"]) or false)
+    #assert(@v.write_policy("root", "edit", ["secret/app/*"], ["write", "delete"]) or false)
+    @v.put("root", "secret", "app/db", "k", "v") or 0
+    @v.put("root", "secret", "other", "k", "v") or 0
+    @v.put("root", "secret", "shared", "k", "v") or 0
+    #assert(is_ok(@v.issue_token("root", "reader", ["app"])))
+    assert_eq(v.get("reader", "secret", "app/db", "k", 0) or "no", "v")
+    assert_eq(v.get("reader", "secret", "shared", "k", 0) or "no", "v")
+    assert_eq(v.get("reader", "secret", "other", "k", 0) or "no", "no")
+    assert_eq(@v.put("reader", "secret", "app/db", "k", "w") or 0, 0)
+    #assert(!(@v.delete("reader", "secret", "app/db") or false))
+    #assert(!(@v.destroy("reader", "secret", "app/db") or false))
+    assert_eq(v.list("reader", "secret") or [], [])
+    assert_eq(v.transit_encrypt("reader", "pay", "x") or "no", "no")
+    #assert(is_ok(@v.issue_token("root", "nothing", [])))
+    assert_eq(v.get("nothing", "secret", "app/db", "k", 0) or "no", "no")
+}
+
+is_ok(t: VaultToken!) : bool {
+    ok = true
+    t or err {
+        ok = false
+        VaultToken.{}
+    }
+    ok
+}
+
+test "a token cannot issue one that may do more, or take over an id" {
+    v = Vault.new("root")
+    #assert(is_ok(@v.issue_token("root", "app", ["read", "write"])))
+    #assert(is_ok(@v.issue_token("app", "less", ["read"])))
+    #assert(!is_ok(@v.issue_token("less", "more", ["write"])))
+    #assert(!is_ok(@v.issue_token("app", "boss", ["root"])))
+    #assert(!is_ok(@v.issue_token("root", "app", ["root"])))
+    #assert(!is_ok(@v.issue_token("root", "", ["read"])))
+    #assert(!is_ok(@v.issue_token("stranger", "x", [])))
+    #assert(!Vault.new("").auth(""))
+}
+
+test "login tokens cannot be guessed, and a new password ends the old one" {
+    v = Vault.new("root")
+    @v.set_clock(42)
+    #assert(@v.userpass_create("root", "amina", "pw", ["read"]) or false)
+    a = @v.userpass_login("amina", "pw") or ""
+    b = @v.userpass_login("amina", "pw") or ""
+    #assert(a != "" && a != b && v.auth(a) && v.auth(b) && !v.auth("tok-amina-42"))
+    #assert(@v.userpass_create("root", "amina", "new", ["read"]) or false)
+    assert_eq(@v.userpass_login("amina", "pw") or "refused", "refused")
+    #assert(@v.approle_create("root", "r", "s1", ["read"]) or false)
+    #assert(@v.approle_create("root", "r", "s2", ["read"]) or false)
+    assert_eq(@v.approle_login("r", "s1") or "refused", "refused")
+    c = @v.approle_login("r", "s2") or ""
+    #assert(v.auth(c))
+    log = ""
+    for v.audit { log = log + it + "\n" }
+    #assert(find(log, a) < 0)
+}
+
+test "a deleted version is not readable and its number is not used again" {
+    v = Vault.new("root")
+    @v.put("root", "secret", "p", "k", "one") or 0
+    @v.put("root", "secret", "p", "k", "two") or 0
+    #assert(@v.delete("root", "secret", "p") or false)
+    assert_eq(v.get("root", "secret", "p", "k", 0) or "gone", "gone")
+    assert_eq(v.get("root", "secret", "p", "k", 2) or "gone", "gone")
+    assert_eq(v.get("root", "secret", "p", "k", 1) or "gone", "one")
+    assert_eq(@v.put("root", "secret", "p", "k", "three") or 0, 3)
+    assert_eq(v.get("root", "secret", "p", "k", 2) or "gone", "gone")
+}
+
+test "nothing changes while the vault is sealed" {
+    v = Vault.new("root")
+    @v.seal()
+    #assert(!(@v.userpass_create("root", "u", "p", []) or false))
+    #assert(!(@v.write_policy("root", "p", ["*"], ["read"]) or false))
+    #assert(!(@v.enable_mount("root", "kv2") or false))
+}
+
+test "paths stay inside their mount" {
+    v = Vault.new("root")
+    for ["", "..", "a/../b", "a//b", "/a", "a/", "./a", "a\nb"] {
+        assert_eq(@v.put("root", "secret", it, "k", "v") or 0, 0)
+        assert_eq(v.http_kv_url("secret", it) or "refused", "refused")
+    }
+    assert_eq(@v.put("root", "nowhere", "a", "k", "v") or 0, 0)
+    assert_eq(v.http_kv_url("secret", "a b/c?d#e") or "", "http://127.0.0.1:8200/v1/secret/data/a%20b/c%3Fd%23e")
+}
+
+test "an export has one line per key whatever is in it" {
+    v = Vault.new("root")
+    @v.put("root", "secret", "p", "k", "a\tb\nc\\") or 0
+    assert_eq(v.export_tsv("root") or "", "secret/p\tk\ta\\tb\\nc\\\\\n")
+}

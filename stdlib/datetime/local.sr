@@ -1,0 +1,552 @@
+//! std.datetime.local — the time zone of this system, and every zone of its zone files
+//!
+//! Import: use std.datetime.local
+//!         use std.datetime
+//!
+//!   here = system_zone()
+//!   if here.problem != "" { print("times are in UTC: {here.problem}") }
+//!   now = ZonedDateTime.from_unix(unix, here.zone)
+//!   cairo = zone_load("Africa/Cairo") or return
+//!
+//! `system_zone` asks, in this order:
+//!
+//! 1. The variable `TZ`: the name of a zone (`Europe/Berlin`, also with a `:` in front), the path of a zone
+//!    file, or a rule such as `CET-1CEST,M3.5.0,M10.5.0/3`. An empty `TZ` means UTC. When `TZ` is none of
+//!    these the zone is UTC, and what the rest says does not count.
+//! 2. `/etc/localtime`, which is a zone file or a link to one.
+//! 3. `/etc/timezone`, which names a zone.
+//! 4. Else it is UTC. `SystemZone.problem` then says why.
+//!
+//! The rules of `/etc/localtime` are read from the file itself. The runtime has no function that tells where
+//! a link leads, so its name is only known when `/etc/timezone` names a zone with the same rules. Otherwise
+//! the zone has the right times and the name `localtime`.
+//!
+//! Windows has none of these files. There the zone is UTC unless `TZ` is a rule or a zone that
+//! `std.datetime` has built in.
+//!
+//! Zone files are those of the IANA database (RFC 8536). What they leave to a rule for later years is
+//! worked out up to 2099; from then on the last clock change stays. Files that count leap seconds
+//! (`right/…`) are refused.
+//!
+//! A rule without days (`EST5EDT`, when there is no zone file of that name) changes the clocks on the days of
+//! the United States. When the two days of a rule come in another order from year to year, each change holds
+//! until the next one; the C library looks at one year alone and can differ then.
+
+use std.datetime
+
+/// The zone of the system and where it was found.
++SystemZone: Display = {
+    zone: Zone = Zone.fixed("UTC", 0)
+    /// `TZ`, `/etc/localtime`, `/etc/timezone`, or "" when nothing said a zone. Defaults to `""`.
+    source: str = ""
+    /// Why the zone is UTC although nothing says so, or "". Defaults to `""`.
+    problem: str = ""
+
+    display(self) : str => self.zone.name
+}
+
+/// Where zone files are, on Linux and the BSDs, older systems, and macOS.
+ZONE_DIRS = ["/usr/share/zoneinfo", "/usr/lib/zoneinfo", "/usr/share/lib/zoneinfo", "/etc/zoneinfo", "/var/db/timezone/zoneinfo"]
+/// The last year for which a rule is worked out.
+ZONE_LAST_YEAR = 2099
+/// When the first entry of a zone begins: at the start of the year 1.
+ZONE_BEGIN = -62135596800
+
+/// The time zone that this system is set to.
++system_zone() : SystemZone => zone_find(host.sys_env_get("TZ") or none, |path| => zone_bytes(path))
+
+/// The zone called `name`, such as `Africa/Cairo`, from the zone files of the system or, without one, of
+/// those that `Zone.of` knows.
++zone_load(name: str) : Zone! => zone_named(name, |path| => zone_bytes(path)) or err { fail err }
+
+/// The bytes of a file, or none.
+zone_bytes(path: str) : [i64] {
+    raw = host.sys_read_bytes(path) or []
+    data: [i64] = []
+    for raw { @data.push(it) }
+    data
+}
+
+/// `system_zone` for a value of `TZ` and a function that gives the bytes of a file, or none without it.
+zone_find(tz: str?, read: Fn[str, [i64]]) : SystemZone {
+    if tz != none {
+        name = tz or ""
+        if name == "" { return SystemZone{source: "TZ"} }
+        zone = zone_from_tz(name, read) or err {
+            return SystemZone{source: "TZ", problem: "TZ is `{name}`: {err}"}
+        }
+        return SystemZone{zone, source: "TZ"}
+    }
+    named = zone_line(read("/etc/timezone"))
+    data = read("/etc/localtime")
+    problem = "there is neither TZ nor /etc/localtime nor /etc/timezone"
+    if len(data) > 0 {
+        same = named != "" && zone_file(named, read) == data
+        zone = zone_from_file(same ? named : "localtime", data) or err {
+            problem = "/etc/localtime: {err}"
+            Zone{}
+        }
+        if len(zone.transitions) > 0 { return SystemZone{zone, source: "/etc/localtime"} }
+    }
+    if named != "" {
+        zone = zone_named(named, read) or err {
+            return SystemZone{problem: "/etc/timezone: {err}"}
+        }
+        return SystemZone{zone, source: "/etc/timezone"}
+    }
+    SystemZone{problem}
+}
+
+/// The first line of a text file, without its spaces.
+zone_line(data: [i64]) : str {
+    line = ""
+    for data {
+        if it == 10 { break }
+        if it > 32 && it < 127 { line += host.sys_chr(it) }
+    }
+    line
+}
+
+/// What a `TZ` that is not empty means.
+zone_from_tz(tz: str, read: Fn[str, [i64]]) : Zone! {
+    name = tz[0] == ":" ? tz[1..len(tz)] : tz
+    if name != "" && name[0] == "/" {
+        data = read(name)
+        ensure len(data) > 0 else {
+            fail "datetime: no zone file {name}"
+        }
+        return zone_from_file(name, data) or err { fail err }
+    }
+    zone = zone_named(name, read) or err {
+        // A rule has an offset, so it is no mistake to tell of the missing zone when there is no digit.
+        ensure zone_has_digit(name) else { fail err }
+        return zone_from_rule(name) or err { fail err }
+    }
+    zone
+}
+
+zone_has_digit(s: str) : bool {
+    for s { if zone_digit(it) >= 0 { return true } }
+    false
+}
+
+/// The bytes of the zone file called `name`, or none.
+zone_file(name: str, read: Fn[str, [i64]]) : [i64] {
+    if name == "" || name[0] == "/" || host.sys_str_find(name, "..") >= 0 { return [] }
+    for ZONE_DIRS {
+        data = read("{it}/{name}")
+        if len(data) > 0 { return data }
+    }
+    []
+}
+
+zone_named(name: str, read: Fn[str, [i64]]) : Zone! {
+    data = zone_file(name, read)
+    if len(data) == 0 { return Zone.of(name) or err { fail err } }
+    zone_from_file(name, data) or err { fail err }
+}
+
+// --- zone files -------------------------------------------------------------------
+
+/// The number of `size` bytes at `at`, the highest first, with a sign.
+zone_number(data: [i64], at: i64, size: i64) : i64 {
+    n = data[at] >= 128 ? -1 : 0
+    for at..at + size { n = (n << 8) | data[it] }
+    n
+}
+
+/// How long the header at `at` and the data behind it are, when times have `width` bytes. Fails when this
+/// is no such header, or `data` is too short.
+zone_block(data: [i64], at: i64, width: i64) : i64! {
+    ensure len(data) >= at + 44 && data[at] == 84 && data[at + 1] == 90 && data[at + 2] == 105 && data[at + 3] == 102 else {
+        fail "datetime: not a zone file"
+    }
+    sizes = [1, 1, width + 4, width + 1, 6, 1]
+    total = 44
+    for sizes {
+        count = zone_number(data, at + 20 + index * 4, 4)
+        ensure count >= 0 else {
+            fail "datetime: broken zone file"
+        }
+        total += count * it
+    }
+    ensure at + total <= len(data) else {
+        fail "datetime: the zone file is cut off"
+    }
+    total
+}
+
+/// The zone called `name` whose zone file has the bytes `data`.
++zone_from_file(name: str, data: [i64]) : Zone! {
+    at = 0
+    width = 4
+    size = zone_block(data, 0, 4) or err { fail err }
+    if data[4] >= 50 {
+        // Since version 2 everything comes again with times of 8 bytes, and then a rule.
+        at = size
+        width = 8
+        size = zone_block(data, at, 8) or err { fail err }
+    }
+    leaps = zone_number(data, at + 28, 4)
+    times = zone_number(data, at + 32, 4)
+    types = zone_number(data, at + 36, 4)
+    chars = zone_number(data, at + 40, 4)
+    ensure leaps == 0 else {
+        fail "datetime: zone files with leap seconds are not supported"
+    }
+    ensure types > 0 else {
+        fail "datetime: broken zone file"
+    }
+    first = at + 44
+    kinds = first + times * width
+    offsets = kinds + times
+    names = offsets + types * 6
+    // One entry for each kind of time, still without a beginning.
+    entries: [ZoneTransition] = []
+    for 0..types {
+        kind = offsets + it * 6
+        ensure data[kind + 5] < chars else {
+            fail "datetime: broken zone file"
+        }
+        abbrev = ""
+        for data[kind + 5]..chars {
+            c = data[names + it]
+            if c == 0 { break }
+            abbrev += host.sys_chr(c)
+        }
+        @entries.push(ZoneTransition{offset_sec: zone_number(data, kind, 4), is_dst: data[kind + 4] == 1, abbrev})
+    }
+    begin = entries[0]
+    begin.unix_utc = ZONE_BEGIN
+    table = [begin]
+    for 0..times {
+        ensure data[kinds + it] < types else {
+            fail "datetime: broken zone file"
+        }
+        next = entries[data[kinds + it]]
+        next.unix_utc = zone_number(data, first + it * width, width)
+        if next.unix_utc > ZONE_BEGIN {
+            ensure next.unix_utc > table[len(table) - 1].unix_utc else {
+                fail "datetime: broken zone file"
+            }
+            @table.push(next)
+        } else {
+            // What came before the year 1 is only of interest for the time that holds then.
+            next.unix_utc = ZONE_BEGIN
+            table = [next]
+        }
+    }
+    rule = ""
+    if width == 8 {
+        for at + size + 1..len(data) {
+            if data[it] == 10 { break }
+            rule += host.sys_chr(data[it])
+        }
+    }
+    if rule != "" {
+        parsed = zone_rule(rule) or err { fail err }
+        last = table[len(table) - 1].unix_utc
+        for parsed.changes(last == ZONE_BEGIN ? 1970 : civil_from_days(last / 86400).year) {
+            if it.unix_utc > last { @table.push(it) }
+        }
+    }
+    Zone{name, transitions: table}
+}
+
+// --- rules ------------------------------------------------------------------------
+
+/// A day of the year and the seconds after its midnight, as `M3.5.0/2`, `J60` or `59` write it.
+ZoneDay = {
+    /// `M`, `J` or "".
+    kind: str = "M"
+    month: i64 = 0
+    week: i64 = 0
+    /// Of the week, or of the year.
+    day: i64 = 0
+    at: i64 = 7200
+
+    /// The seconds from the epoch to it in this year, by the clock on the wall.
+    in_year(self, year: i64) : i64 {
+        first = days_from_civil(year, 1, 1)
+        // `J60` is the first of March in every year.
+        day = first + self.day
+        if self.kind == "J" { day -= is_leap_year(year) && self.day >= 60 ? 0 : 1 }
+        if self.kind == "M" {
+            first = days_from_civil(year, self.month, 1)
+            day = first + ((self.day - first - 4) % 7 + 7) % 7 + 7 * (self.week - 1)
+            if day >= first + days_in_month(year, self.month) { day -= 7 }
+        }
+        day * 86400 + self.at
+    }
+}
+
+ZoneRule = {
+    standard: ZoneTransition
+    /// `is_dst` is false when the clocks never change.
+    summer: ZoneTransition = ZoneTransition{}
+    begins: ZoneDay = ZoneDay{}
+    ends: ZoneDay = ZoneDay{}
+
+    /// The clock changes from `year` on, in order.
+    changes(self, year: i64) : [ZoneTransition] {
+        out: [ZoneTransition] = []
+        if !self.summer.is_dst { return out }
+        for year..ZONE_LAST_YEAR + 1 {
+            on = self.summer
+            off = self.standard
+            // Each is written in the time that holds before it.
+            on.unix_utc = self.begins.in_year(it) - off.offset_sec
+            off.unix_utc = self.ends.in_year(it) - on.offset_sec
+            pair = on.unix_utc < off.unix_utc ? [on, off] : [off, on]
+            for pair {
+                // Summer time all the year ends in the moment in which it begins again.
+                if len(out) > 0 && out[len(out) - 1].unix_utc >= it.unix_utc {
+                    if it.is_dst { out[len(out) - 1] = it }
+                    continue
+                }
+                @out.push(it)
+            }
+        }
+        out
+    }
+}
+
+/// The zone that a rule such as `CET-1CEST,M3.5.0,M10.5.0/3` describes, as POSIX defines it for `TZ`. Mind
+/// the sign: offsets count to the west there. Clock changes are worked out from 1970 to 2099.
++zone_from_rule(rule: str) : Zone! {
+    parsed = zone_rule(rule) or err { fail err }
+    begin = parsed.standard
+    begin.unix_utc = ZONE_BEGIN
+    // In the south 1970 begins in the summer time of the year before.
+    Zone{name: rule, transitions: [begin] + parsed.changes(1969)}
+}
+
+ZoneReader = {
+    text: str
+    at: i64 = 0
+
+    peek(self) : str => self.at < len(self.text) ? self.text[self.at] : ""
+
+    /// Go on if `c` comes next.
+    takes(@self, c: str) : bool {
+        if self.peek() != c { return false }
+        self.at += 1
+        true
+    }
+
+    wrong(self) : str => "datetime: `{self.text}` is no time zone rule (character {self.at + 1})"
+
+    number(@self, most: i64) : i64! {
+        n = zone_digit(self.peek())
+        ensure n >= 0 else { fail self.wrong() }
+        self.at += 1
+        while zone_digit(self.peek()) >= 0 && n <= most {
+            n = n * 10 + zone_digit(self.peek())
+            self.at += 1
+        }
+        ensure n <= most else { fail self.wrong() }
+        n
+    }
+
+    /// `h`, `h:mm` or `h:mm:ss` in seconds, with an optional sign.
+    seconds(@self, most: i64) : i64! {
+        sign = 1
+        if @self.takes("-") { sign = -1 } else { _ = @self.takes("+") }
+        total = @self.number(most) or err { fail err }
+        total *= 3600
+        if @self.takes(":") {
+            total += (@self.number(59) or err { fail err }) * 60
+            if @self.takes(":") { total += @self.number(59) or err { fail err } }
+        }
+        sign * total
+    }
+
+    /// Letters, or anything between `<` and `>`.
+    name(@self) : str! {
+        out = ""
+        quoted = @self.takes("<")
+        while self.peek() != "" && (quoted ? self.peek() != ">" : zone_is_letter(self.peek())) {
+            out += self.peek()
+            self.at += 1
+        }
+        ensure len(out) >= 3 && (!quoted || @self.takes(">")) else { fail self.wrong() }
+        out
+    }
+
+    day(@self) : ZoneDay! {
+        out = ZoneDay{kind: ""}
+        if @self.takes("M") {
+            out.kind = "M"
+            out.month = @self.number(12) or err { fail err }
+            ensure @self.takes(".") else { fail self.wrong() }
+            out.week = @self.number(5) or err { fail err }
+            ensure @self.takes(".") && out.month > 0 && out.week > 0 else { fail self.wrong() }
+            out.day = @self.number(6) or err { fail err }
+        } else {
+            if @self.takes("J") { out.kind = "J" }
+            out.day = @self.number(365) or err { fail err }
+            ensure out.kind == "" || out.day > 0 else { fail self.wrong() }
+        }
+        if @self.takes("/") { out.at = @self.seconds(167) or err { fail err } }
+        out
+    }
+}
+
+zone_rule(rule: str) : ZoneRule! {
+    r = ZoneReader{text: rule}
+    abbrev = @r.name() or err { fail err }
+    west = @r.seconds(24) or err { fail err }
+    out = ZoneRule{standard: ZoneTransition{offset_sec: -west, abbrev}}
+    if r.peek() == "" { return out }
+    out.summer.is_dst = true
+    out.summer.abbrev = @r.name() or err { fail err }
+    out.summer.offset_sec = 3600 - west
+    if r.peek() != "" && r.peek() != "," { out.summer.offset_sec = -(@r.seconds(24) or err { fail err }) }
+    if r.peek() == "" {
+        // Without days those of the United States hold, as elsewhere.
+        out.begins = ZoneDay{month: 3, week: 2}
+        out.ends = ZoneDay{month: 11, week: 1}
+        return out
+    }
+    ensure @r.takes(",") else { fail r.wrong() }
+    out.begins = @r.day() or err { fail err }
+    ensure @r.takes(",") else { fail r.wrong() }
+    out.ends = @r.day() or err { fail err }
+    ensure r.peek() == "" else { fail r.wrong() }
+    out
+}
+
+/// Value of the digit `c`, or -1.
+zone_digit(c: str) : i64 => c == "" ? -1 : host.sys_str_find("0123456789", c)
+
+zone_is_letter(c: str) : bool => (c >= "a" && c <= "z") || (c >= "A" && c <= "Z")
+
+// --- tests ------------------------------------------------------------------------
+
+/// `n` as `size` bytes, the highest first.
+zone_test_number(n: i64, size: i64) : [i64] {
+    out: [i64] = []
+    for 0..size { @out.push((n >> (8 * (size - 1 - it))) & 255) }
+    out
+}
+
+/// One block of a zone file: standard time ABC at +1:00, summer time XYZ at +2:00 between two times.
+zone_test_block(version: i64, width: i64, on: i64, off: i64) : [i64] {
+    out = [84, 90, 105, 102, version]
+    for 0..15 { @out.push(0) }
+    for [0, 0, 0, 2, 2, 8] { out = out + zone_test_number(it, 4) }
+    out = out + zone_test_number(on, width) + zone_test_number(off, width)
+    out + [1, 0, 0, 0, 14, 16, 0, 0, 0, 0, 28, 32, 1, 4, 65, 66, 67, 0, 88, 89, 90, 0]
+}
+
+zone_test_bytes(text: str) : [i64] {
+    out: [i64] = []
+    for text { @out.push(host.sys_ord(it)) }
+    out
+}
+
+/// A zone file of version 2. Its first block has other times, which must not be read.
+zone_test_file(rule: str) : [i64] {
+    zone_test_block(50, 4, 1, 2) + zone_test_block(50, 8, 1000000, 2000000) + zone_test_bytes("\n{rule}\n")
+}
+
+zone_test_offsets(zone: Zone, times: [i64]) : [i64] => times.map(zone.transition_at(it).offset_sec)
+
+test "zone files of both versions" {
+    old = zone_from_file("Old", zone_test_block(0, 4, -5, 7)) or err { panic err }
+    assert_eq(zone_test_offsets(old, [-6, -5, 6, 7, 5000000000]), [3600, 7200, 7200, 3600, 3600])
+    new = zone_from_file("New", zone_test_file("")) or err { panic err }
+    assert_eq(zone_test_offsets(new, [0, 999999, 1000000, 1999999, 2000000]), [3600, 3600, 7200, 7200, 3600])
+    summer = new.transition_at(1000000)
+    #assert(summer.abbrev == "XYZ" && summer.is_dst && new.name == "New")
+    // The rule goes on where the times end.
+    long = zone_from_file("Long", zone_test_file("ABC-1XYZ,M3.5.0,M10.5.0/3")) or err { panic err }
+    assert_eq(zone_test_offsets(long, [999999, 1000000, 1751371200, 1735689600]), [3600, 7200, 7200, 3600])
+    assert_eq(long.transitions[len(long.transitions) - 1].is_dst, false)
+}
+
+test "broken zone files are refused" {
+    good = zone_test_file("ABC-1")
+    for 0..len(good) - 7 { #assert_err(zone_from_file("x", good[0..it])) }
+    #assert_err(zone_from_file("x", []))
+    #assert_err(zone_from_file("x", zone_test_bytes("no zone file, but a text that is as long as one of them would be")))
+    #assert_err(zone_from_file("x", zone_test_file("ABC")))
+    // Times out of order, a kind that is not there, and leap seconds.
+    #assert_err(zone_from_file("x", zone_test_block(0, 4, 7, 7)))
+    kind = zone_test_block(0, 4, 1, 2)
+    kind[52] = 2
+    #assert_err(zone_from_file("x", kind))
+    leap = zone_test_block(0, 4, 1, 2) + [0, 0, 0, 0, 0, 0, 0, 0]
+    leap[31] = 1
+    #assert_err(zone_from_file("x", leap), "datetime: zone files with leap seconds are not supported")
+}
+
+test "rules" {
+    berlin = zone_from_rule("CET-1CEST,M3.5.0,M10.5.0/3") or err { panic err }
+    // 2024-03-31 and 2024-10-27, both at 01:00 UTC.
+    assert_eq(zone_test_offsets(berlin, [1711846799, 1711846800, 1729990799, 1729990800]), [3600, 7200, 7200, 3600])
+    assert_eq(berlin.transition_at(1711846800).abbrev, "CEST")
+    kolkata = zone_from_rule("<+0530>-5:30") or err { panic err }
+    #assert(len(kolkata.transitions) == 1 && kolkata.transition_at(0).offset_sec == 19800)
+    assert_eq(kolkata.transition_at(0).abbrev, "+0530")
+    // In the south summer time lasts over the new year, in 1970 too.
+    sydney = zone_from_rule("AEST-10AEDT,M10.1.0,M4.1.0/3") or err { panic err }
+    assert_eq(zone_test_offsets(sydney, [0, 1735689600, 1751371200]), [39600, 39600, 36000])
+    // `J60` is the first of March in every year, `59` only when there is no leap day.
+    march = zone_from_rule("ABC0XYZ,J60/0,59/3") or err { panic err }
+    assert_eq(march.transition_at(1740787200).is_dst, true)
+    assert_eq(march.transition_at(1709251200).is_dst, true)
+    // Summer time all the year.
+    always = zone_from_rule("EST5EDT,0/0,J365/25") or err { panic err }
+    assert_eq(zone_test_offsets(always, [1735689600, 1751371200, 1767225599, 1767225600]), [-14400, -14400, -14400, -14400])
+    for ["", "AB1", "ABC", "ABC25", "ABC1:60", "ABC1XY", "ABC1XYZ,", "ABC1XYZ,M3.5.0", "ABC1XYZ,M13.1.0,M1.1.0", "ABC1XYZ,M3.6.0,M1.1.0", "ABC1XYZ,M3.0.0,M1.1.0", "ABC1XYZ,M3.1.7,M1.1.0", "ABC1XYZ,J0,J5", "ABC1XYZ,1,366", "ABC1XYZ,1,2,3", "ABC1XYZ,1/168,2", "<ABC1", "ABC1 ", "ABC99999999999999999999"] {
+        #assert_err(zone_from_rule(it))
+    }
+}
+
+/// A system with the given files.
+zone_test_reader(paths: [str], files: [[i64]]) : Fn[str, [i64]] {
+    |path| {
+        out: [i64] = []
+        for paths { if it == path { out = files[index] } }
+        out
+    }
+}
+
+test "where the zone of the system comes from" {
+    abc = zone_test_file("ABC-1")
+    xyz = zone_test_file("XYZ-2")
+    dir = "/usr/share/zoneinfo"
+    paths = ["/etc/localtime", "/etc/timezone", "{dir}/Land/Abc", "{dir}/Land/Xyz"]
+    nothing = zone_test_reader([], [])
+    both = zone_test_reader(paths, [abc, zone_test_bytes("Land/Abc\n"), abc, xyz])
+    told = |z: SystemZone| => "{z}|{z.source}|{z.problem}"
+
+    assert_eq(told(zone_find(none, both)), "Land/Abc|/etc/localtime|")
+    // The two files disagree: the rules of the first hold, and its name is not known.
+    other = zone_find(none, zone_test_reader(paths, [abc, zone_test_bytes("Land/Xyz\n"), abc, xyz]))
+    assert_eq(told(other), "localtime|/etc/localtime|")
+    assert_eq(other.zone.transition_at(5000000).offset_sec, 3600)
+    assert_eq(told(zone_find(none, zone_test_reader(paths, [[], zone_test_bytes("Land/Xyz"), abc, xyz]))), "Land/Xyz|/etc/timezone|")
+    assert_eq(told(zone_find(none, nothing)), "UTC||there is neither TZ nor /etc/localtime nor /etc/timezone")
+    assert_eq(told(zone_find(none, zone_test_reader(paths, [[1], [], abc, xyz]))), "UTC||/etc/localtime: datetime: not a zone file")
+    assert_eq(told(zone_find(none, zone_test_reader(paths, [[], zone_test_bytes("No/Land"), abc, xyz]))), "UTC||/etc/timezone: datetime: unknown zone No/Land")
+
+    assert_eq(told(zone_find("", both)), "UTC|TZ|")
+    assert_eq(told(zone_find("Land/Xyz", both)), "Land/Xyz|TZ|")
+    assert_eq(told(zone_find(":Land/Xyz", both)), "Land/Xyz|TZ|")
+    assert_eq(told(zone_find("/etc/localtime", both)), "/etc/localtime|TZ|")
+    assert_eq(told(zone_find("ABC-1", nothing)), "ABC-1|TZ|")
+    assert_eq(told(zone_find("Asia/Tokyo", nothing)), "Asia/Tokyo|TZ|")
+    // A wrong TZ does not fall back to the files, and leads to no file outside their folder.
+    #assert(zone_find("No/Land", both).problem != "" && zone_find("No/Land", both).zone.name == "UTC")
+    #assert(zone_find("/no/file", both).problem != "" && zone_find(":", both).problem != "")
+    #assert(zone_find("../../../etc/localtime", both).problem != "")
+}
+
+test "this system" {
+    here = system_zone()
+    #assert(len(here.zone.transitions) > 0 && here.zone.name != "")
+    #assert(here.source != "" || here.problem != "")
+    #assert_err(zone_load("No/Land"))
+}

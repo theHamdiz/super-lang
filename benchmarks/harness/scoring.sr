@@ -1,0 +1,408 @@
+//! The composite score of each language, and the comparison with an earlier run.
+//!
+//! Each part of the score is a ratio to the best language, so the last one never gets 0:
+//! 100 * best / value where less is better (speed, memory, cycle, lines of code), and
+//! 100 * value / best for reliability.
+
+use protocol
+use samples
+use std.fmt.json
+use std.math.core
+use std.math.rational
+use std.math.stats
+
+/// The parts of the score with their weights: `[part, weight]`.
++SCORE_WEIGHTS = [["speed", 0.4], ["memory", 0.25], ["reliability", 0.15], ["cycle", 0.1], ["loc", 0.1]]
+
+/// The targets that the comparison with an earlier run shows.
+COMPARED = ["c", "super_aot", "super_jit"]
+
+/// The geometric mean; none for an empty list or a value that is not above 0.
++geo_mean(values: [f64]) : f64? {
+    if len(values) == 0 || values.find(it <= 0.0) != none { return none }
+    exp(sum_compensated(values.map(ln(it))) / len(values))
+}
+
+/// What the algorithms say about one language.
+Tally = {
+    walls: [f64] = []
+    memory: [f64] = []
+    cycles: [f64] = []
+    ok: i64 = 0
+    attempted: i64 = 0
+}
+
+/// Collect the walls, memory and cycles of `target`. A program that fails counts as twice as slow as
+/// the slowest one that works: leaving it out would reward an incomplete port.
+tally(target: str, report: Json, protocol: Protocol) : Tally {
+    out = Tally{}
+    for algo in report.get("algorithms").items_or_none() {
+        if algo.get("gate").str_or("") != "ok" { continue }
+        targets = algo.get("targets").items_or_none()
+        mine = targets.find(it.get("target").str_or("") == target) or Json.Null
+        status = mine.get("status").str_or("")
+        if mine.is_null() || status == "skipped" { continue }
+        out.attempted += 1
+        if status != "ok" {
+            working = targets.keep(it.get("status").str_or("") == "ok")
+            @out.walls.push(penalty(working.map(wall_primary(it.get("stats"), protocol) or 0.0)))
+            @out.cycles.push(penalty(working.map(it.get("cycle_s").float_or(0.0))))
+            continue
+        }
+        out.ok += 1
+        wall = wall_primary(mine.get("stats"), protocol) or 0.0
+        memory = mine.get("peak_rss_kb").float_or(0.0)
+        cycle = mine.get("cycle_s").float_or(0.0)
+        if wall > 0.0 { @out.walls.push(wall) }
+        if memory > 0.0 { @out.memory.push(memory) }
+        // Old results have no compile times: one run stands for the round.
+        if cycle > 0.0 { @out.cycles.push(cycle) } else if wall > 0.0 { @out.cycles.push(wall) }
+    }
+    out
+}
+
+/// Twice the largest of the measured times, or the time limit when nothing was measured.
+penalty(times: [f64]) : f64 {
+    measured = times.keep(it > 0.0)
+    len(measured) > 0 ? measured.max() * 2.0 : TIMEOUT_S.to_float()
+}
+
+/// The numbers behind the score of `target`.
+raw_numbers(target: str, report: Json, protocol: Protocol) : Json {
+    of = tally(target, report, protocol)
+    language = target.starts_with("super_") ? "super" : target
+    Json.of([
+        ["geo_mean_s", number_or_null(geo_mean(of.walls))],
+        ["geo_rss_kb", number_or_null(geo_mean(of.memory))],
+        ["geo_cycle_s", number_or_null(geo_mean(of.cycles))],
+        ["loc_code", report.get("loc").get("by_language").get(language).get("code")],
+        ["pass_rate", number_or_null(of.attempted > 0 ? of.ok.to_float() / of.attempted : none)],
+        ["ok_count", Json.Int(of.ok)],
+        ["attempted", Json.Int(of.attempted)],
+    ])
+}
+
+/// 100 * best / value for each of `values`, where the least is the best. A missing value gets 50.
+ratio_lower(values: [f64?]) : [f64] {
+    known: [f64] = []
+    for values {
+        if it != none && it > 0.0 { @known.push(it) }
+    }
+    if len(known) == 0 { return values.map(50.0) }
+    best = known.min()
+    values.map(|value| { value == none || value <= 0.0 ? 50.0 : at_least_a_little(100.0 * best / value) })
+}
+
+/// 100 * value / best for each of `values`, where the most is the best. A missing value gets 50.
+ratio_higher(values: [f64?]) : [f64] {
+    known: [f64] = []
+    for values {
+        if it != none { @known.push(it) }
+    }
+    best = len(known) > 0 ? known.max() : 0.0
+    values.map(|value| { value == none || best <= 0.0 ? 50.0 : at_least_a_little(100.0 * value / best) })
+}
+
+at_least_a_little(score: f64) : f64 => score > 0.01 ? score : 0.01
+
+/// Super wins a tie, so that the leader of a part agrees with the leader of the whole.
+tie_break(target: str) : i64 => target == "super_aot" ? 2 : (target == "super_jit" ? 1 : 0)
+
+/// The target with the highest score, `score(target)`; of equal ones the one that a tie prefers, then
+/// the first.
+leader(targets: [str], score: _) : str {
+    best = targets[0]
+    for targets {
+        ahead = score(it) - score(best)
+        if ahead > 0.0 || (ahead == 0.0 && tie_break(it) > tie_break(best)) { best = it }
+    }
+    best
+}
+
+/// Put the scores, the winners and the method into the report.
++attach_composite_scores(@report: Json, protocol: Protocol) {
+    targets = protocol.targets
+    raw = targets.map(raw_numbers(it, report, protocol))
+    scores = {
+        speed: ratio_lower(raw.map(it.get("geo_mean_s").number())),
+        memory: ratio_lower(raw.map(it.get("geo_rss_kb").number())),
+        reliability: ratio_higher(raw.map(it.get("pass_rate").number())),
+        cycle: ratio_lower(raw.map(it.get("geo_cycle_s").number())),
+        loc: ratio_lower(raw.map(it.get("loc_code").number())),
+    }
+    composite = Json.object()
+    for target in targets {
+        at = index
+        row, contrib = Json.object(), Json.object()
+        parts: [f64] = []
+        for SCORE_WEIGHTS {
+            score = round_to(scores[it[0]][at], 2)
+            part = round_to(it[1] * score, 2)
+            @row.set(it[0], Json.Float(score))
+            @contrib.set(it[0], Json.Float(part))
+            @parts.push(part)
+        }
+        @row.set("contrib", contrib)
+        @row.set("raw", raw[at])
+        @row.set("score", Json.Float(round_to(sum_compensated(parts), 2)))
+        @composite.set(target, row)
+    }
+    winners, weights = Json.object(), Json.object()
+    for SCORE_WEIGHTS {
+        part: str = it[0]
+        @winners.set(part, Json.Str(leader(targets, |target| { composite.get(target).get(part).float_or(0.0) })))
+        @weights.set(part, Json.Float(it[1]))
+    }
+    @report.set("composite_scores", composite)
+    @report.set("overall_winner", Json.Str(leader(targets, |target| { composite.get(target).get("score").float_or(0.0) })))
+    @report.set("category_winners", winners)
+    @report.set("score_weights", weights)
+    @report.set("methodology", methodology(protocol))
+    // The version in the protocol is the one that counts, so it has to be that of the method.
+    block = report.get("protocol")
+    @block.set_all(protocol.block())
+    @report.set("protocol", block)
+}
+
+methodology(protocol: Protocol) : Json {
+    block = protocol.block()
+    wall = protocol.wall_primary()
+    Json.of([
+        ["protocol_version", Json.Str(protocol.version)],
+        ["timing", block.get("timing")],
+        ["wall_primary", Json.Str(wall)],
+        ["estimator", Json.Str(protocol.estimator)],
+        ["warmups", Json.Int(protocol.warmups)],
+        ["timed_runs", Json.Int(protocol.timed_runs)],
+        ["interleave", block.get("interleave")],
+        ["within_noise", block.get("within_noise")],
+        ["trim_fraction", Json.Float(protocol.trim_fraction)],
+        ["ci_z", Json.Float(protocol.ci_z)],
+        ["speed", Json.Str("40% ratio-to-best geo-{wall} wall (Julia uses in-process ELAPSED_S floored to 5% process wall)")],
+        ["memory", Json.Str("25% ratio-to-best geo-mean VmHWM RSS")],
+        ["reliability", Json.Str("15% ratio-to-best checksum pass rate on gated algos")],
+        ["cycle", Json.Str("10% ratio-to-best geo-mean (compile + first verify run); interpreters compile=0")],
+        ["loc", Json.Str("10% ratio-to-best code LoC")],
+        ["scoring", Json.Str("score=100*best/value (lower-better) or 100*value/best; floor 0.01")],
+        ["failures", Json.Str("checksum/compile fail → 2× slowest ok {wall}/cycle on that algo (else TIMEOUT_S)")],
+        ["removed", Json.Str("cpu (was identical to speed via thru_vs_c)")],
+        ["raw_runs", Json.Str("Each target keeps raw_runs[] with warmup:true|false; times_s is timed-only.")],
+    ])
+}
+
+/// Put the differences to the earlier report `previous` into the report; `Json.Null` for none.
++attach_run_comparison(@report: Json, previous: Json, protocol: Protocol) {
+    if previous.is_null() {
+        @report.set("previous_run", Json.Null)
+        @report.set("comparison", Json.Null)
+        return
+    }
+    old_standings, new_standings = previous.get("standings"), report.get("standings")
+    @report.set("previous_run", Json.of([
+        ["generated_at", previous.get("generated_at")],
+        ["baseline_path", previous.get("_baseline_path")],
+        ["loc", previous.get("loc")],
+        ["standings", previous.has("standings") ? old_standings : Json.object()],
+        ["algorithms", previous.has("algorithms") ? previous.get("algorithms") : Json.List([])],
+    ]))
+    standings = Json.object()
+    for protocol.targets {
+        if old_standings.has(it) && new_standings.has(it) {
+            before, after = old_standings.get(it), new_standings.get(it)
+            delta = Json.Float(after.float_or(0.0) - before.float_or(0.0))
+            @standings.set(it, Json.of([["run1", before], ["run2", after], ["delta", delta]]))
+        }
+    }
+    old_loc, new_loc = previous.get("loc").get("by_language"), report.get("loc").get("by_language")
+    lines = Json.object()
+    for (old_loc.keys_or_none() + new_loc.keys_or_none()).unique().sorted() {
+        before, after = old_loc.get(it).get("code").int_or(0), new_loc.get(it).get("code").int_or(0)
+        @lines.set(it, Json.of([["run1", Json.Int(before)], ["run2", Json.Int(after)], ["delta", Json.Int(after - before)]]))
+    }
+    old_algos = previous.get("algorithms").items_or_none()
+    rows: [Json] = []
+    for algo in report.get("algorithms").items_or_none() {
+        name = algo.get("name").str_or("")
+        // Of two entries with one name the last counts.
+        old = old_algos.reversed().find(it.get("name").str_or("") == name) or Json.Null
+        targets = Json.object()
+        for COMPARED { @targets.set(it, compared(target_of(old, it), target_of(algo, it), protocol)) }
+        @rows.push(Json.of([["name", algo.get("name")], ["targets", targets]]))
+    }
+    @report.set("comparison", Json.of([["standings_delta", standings], ["loc_delta", lines], ["algo_delta", Json.List(rows)]]))
+}
+
+target_of(algo: Json, target: str) : Json => algo.get("targets").items_or_none().reversed().find(it.get("target").str_or("") == target) or Json.Null
+
+/// The walls of one target in two runs. The keys with `mean` are older than the median; they hold the
+/// wall that counts.
+compared(before: Json, after: Json, protocol: Protocol) : Json {
+    old, new = wall_if_ok(before, protocol), wall_if_ok(after, protocol)
+    speedup = if old != none && new != none { old / new } else { none }
+    Json.of([
+        ["run1_mean", number_or_null(old)],
+        ["run2_mean", number_or_null(new)],
+        ["run1_primary", number_or_null(old)],
+        ["run2_primary", number_or_null(new)],
+        ["run1_status", before.get("status")],
+        ["run2_status", after.get("status")],
+        ["speedup_run2_vs_run1", number_or_null(speedup)],
+    ])
+}
+
+wall_if_ok(result: Json, protocol: Protocol) : f64? => result.get("status").str_or("") == "ok" ? wall_primary(result.get("stats"), protocol) : none
+
+/// Make the numbers of every target anew from its recorded runs, with the estimator of `protocol`, then
+/// the ranking and the scores. So results of an older protocol stay comparable without running
+/// anything again.
++reaggregate_report(@report: Json, protocol: Protocol) {
+    algorithms: [Json] = []
+    for algo in report.get("algorithms").items_or_none() {
+        targets: [Json] = []
+        ok_stats = Json.object()
+        for target in algo.get("targets").items_or_none() {
+            if target.get("status").str_or("") == "ok" {
+                raw = target.get("raw_runs").items_or_none()
+                times = target.get("times_s").items_or_none()
+                if len(raw) > 0 {
+                    times = timed_samples_from_raw(raw).map(Json.Float(it))
+                    @target.set("times_s", Json.List(times))
+                    @target.set("stats", reaggregate_raw_runs(raw, protocol))
+                } else if len(times) > 0 {
+                    @target.set("stats", stats(times.map(it.float_or(0.0)), protocol))
+                }
+                if len(target.get("stats").keys_or_none()) > 0 { @ok_stats.set(target.get("target").str_or(""), target.get("stats")) }
+            }
+            @targets.push(target)
+        }
+        @algo.set("targets", Json.List(targets))
+        @algo.set("ranking", Json.List(ranking_within_noise(ok_stats, protocol)))
+        @algorithms.push(algo)
+    }
+    @report.set("algorithms", Json.List(algorithms))
+    block = report.get("protocol")
+    @block.set_all(protocol.block())
+    @block.set("reaggregated", Json.Bool(true))
+    @report.set("protocol", block)
+    @attach_composite_scores(@report, protocol)
+}
+
+number_or_null(x: f64?) : Json => x == none ? Json.Null : Json.Float(x)
+
+// --- tests ---------------------------------------------------------------------------------------------
+
+ok(target: str, wall: f64, rss: i64, cycle: f64) : Json => Json.of([
+    ["target", Json.Str(target)],
+    ["status", Json.Str("ok")],
+    ["stats", Json.of([["mean", Json.Float(wall)], ["median", Json.Float(wall)], ["primary", Json.Float(wall)], ["n", Json.Float(9.0)]])],
+    ["peak_rss_kb", Json.Int(rss)],
+    ["cycle_s", Json.Float(cycle)],
+    ["checksum", Json.Str("1")],
+])
+
+failed(target: str) : Json => Json.of([["target", Json.Str(target)], ["status", Json.Str("failed")], ["stats", Json.object()], ["detail", Json.Str("nope")]])
+
+algorithm(name: str, targets: [Json]) : Json => Json.of([["name", Json.Str(name)], ["gate", Json.Str("ok")], ["targets", Json.List(targets)]])
+
+report_of(algorithms: [Json], lines: {str: i64}) : Json {
+    by_language = Json.object()
+    for ["c", "super", "bun", "kotlin", "lua", "python", "julia", "rust", "zig"] { @by_language.set(it, Json.of([["code", Json.Int(lines[it] or 100)]])) }
+    Json.of([["loc", Json.of([["by_language", by_language]])], ["algorithms", Json.List(algorithms)], ["protocol", Json.of([["version", Json.Str("1.0.0")]])]])
+}
+
+part(report: Json, target: str, name: str) : f64 => report.get("composite_scores").get(target).get(name).float_or(-1.0)
+
+test "geometric means" {
+    #assert(((geo_mean([1.0, 4.0]) or 0.0) - 2.0).abs() < 1.0e-12)
+    assert_eq(geo_mean([]), none)
+    assert_eq(geo_mean([1.0, 0.0]), none)
+}
+
+test "weights" {
+    assert_eq(SCORE_WEIGHTS.map(it[0]), ["speed", "memory", "reliability", "cycle", "loc"])
+    assert_eq(sum_exact(SCORE_WEIGHTS.map(it[1])), 1.0)
+}
+
+test "failed programs lower the reliability" {
+    both = [
+        ok("kotlin", 2.0, 5000, 5.0),
+        ok("lua", 1.5, 3300, 1.5),
+        ok("python", 3.0, 8000, 3.0),
+        ok("julia", 1.2, 4000, 1.2),
+        ok("zig", 1.0, 2500, 1.8),
+        ok("super_jit", 2.0, 6000, 2.0),
+        failed("bun"),
+        ok("c", 1.0, 3000, 1.2),
+    ]
+    report = report_of([
+        algorithm("01_nbody", both + [ok("super_aot", 1.1, 2800, 3.0), ok("rust", 0.9, 3100, 2.0)]),
+        algorithm("02_mandelbrot_parallel", both + [ok("super_aot", 1.0, 2700, 2.8), failed("rust")]),
+    ], {super: 80, rust: 120, bun: 90, kotlin: 110, lua: 95})
+    @attach_composite_scores(@report, .{})
+    c = report.get("composite_scores").get("c")
+    assert_eq(c.keys_or_none(), ["speed", "memory", "reliability", "cycle", "loc", "contrib", "raw", "score"])
+    #assert(part(report, "rust", "reliability") < part(report, "c", "reliability"))
+    #assert(part(report, "bun", "reliability") < part(report, "c", "reliability"))
+    assert_eq(part(report, "rust", "reliability"), 50.0)
+    // Its failure counts as twice the slowest wall: the mean of 0.9 and 6.
+    rust = report.get("composite_scores").get("rust").get("raw")
+    assert_eq(rust.get("geo_mean_s").float_or(0.0), geo_mean([0.9, 6.0]) or 1.0)
+    for TARGETS {
+        parts = report.get("composite_scores").get(it).get("contrib").items_or_none().map(it.float_or(0.0))
+        #assert((sum_exact(parts) - part(report, it, "score")).abs() < 0.005)
+    }
+    assert_eq(report.get("score_weights").get("speed").float_or(0.0), 0.4)
+    #assert(report.get("methodology").has("removed"))
+}
+
+test "the fastest language gets 100, by its median" {
+    zig = ok("zig", 0.5, 3000, 1.0)
+    @zig.set("stats", Json.of([["mean", Json.Float(10.0)], ["median", Json.Float(0.5)], ["primary", Json.Float(0.5)]]))
+    others = TARGETS.keep(it != "zig").map(ok(it, 1.0, 3000, 1.0))
+    report = report_of([algorithm("01_nbody", [zig] + others)], {})
+    @attach_composite_scores(@report, .{})
+    assert_eq(part(report, "zig", "speed"), 100.0)
+    assert_eq(part(report, "c", "speed"), 50.0)
+    method = report.get("methodology")
+    assert_eq(method.get("wall_primary").str_or(""), "median")
+    assert_eq(method.get("protocol_version").str_or(""), Protocol{}.version)
+    #assert(method.has("timed_runs") && method.has("within_noise"))
+    // All others are equal, and Super wins a tie.
+    assert_eq(report.get("category_winners").get("memory").str_or(""), "super_aot")
+}
+
+test "the report records the version of the protocol" {
+    report = report_of([], {})
+    @attach_composite_scores(@report, .{version: "9.9.9"})
+    assert_eq(report.get("methodology").get("protocol_version").str_or(""), "9.9.9")
+    assert_eq(report.get("protocol").get("version").str_or(""), "9.9.9")
+}
+
+test "numbers made anew from recorded runs" {
+    raw: [Json] = []
+    for [[9.0, true], [1.0, false], [3.0, false], [2.0, false]] { @raw.push(Json.of([["time_s", Json.Float(it[0])], ["warmup", Json.Bool(it[1])]])) }
+    targets = TARGETS.map(ok(it, 99.0, 1000, 1.0))
+    for @targets { @it.set("raw_runs", Json.List(raw)) }
+    report = report_of([algorithm("01_nbody", targets)], {})
+    @reaggregate_report(@report, .{})
+    st = report.get("algorithms").items_or_none()[0].get("targets").items_or_none()[0].get("stats")
+    assert_eq(["median", "primary", "n"].map(st.get(it).float_or(0.0)), [2.0, 2.0, 3.0])
+    assert_eq(report.get("protocol").get("reaggregated").bool_or(false), true)
+    assert_eq(report.get("protocol").get("version").str_or(""), Protocol{}.version)
+}
+
+test "comparison with an earlier run" {
+    old = report_of([algorithm("01_nbody", [ok("c", 2.0, 1, 1.0), failed("super_aot")])], {c: 90})
+    new = report_of([algorithm("01_nbody", [ok("c", 1.0, 1, 1.0), ok("super_aot", 1.0, 1, 1.0)])], {})
+    @old.set("standings", Json.of([["c", Json.Float(1.0)], ["zig", Json.Float(2.0)]]))
+    @new.set("standings", Json.of([["c", Json.Float(1.5)]]))
+    @attach_run_comparison(@new, old, .{})
+    comparison = new.get("comparison")
+    assert_eq(comparison.get("standings_delta").compact(), "\{\"c\":\{\"run1\":1.0,\"run2\":1.5,\"delta\":0.5\}\}")
+    assert_eq(comparison.get("loc_delta").get("c").get("delta").int_or(0), 10)
+    row = comparison.get("algo_delta").items_or_none()[0].get("targets")
+    assert_eq(row.get("c").get("speedup_run2_vs_run1").float_or(0.0), 2.0)
+    #assert(row.get("super_aot").get("run1_mean").is_null())
+    @attach_run_comparison(@new, Json.Null, .{})
+    #assert(new.get("comparison").is_null() && new.has("previous_run"))
+}

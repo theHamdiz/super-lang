@@ -1,0 +1,353 @@
+// Key-value cache: one task per shard, time to live, a size bound, write-behind
+//
+// Run:  super run examples/08_kv_cache_engine/src/main.sr
+// Test: super test examples/08_kv_cache_engine/
+// The live test needs a Redis: SUPER_TEST_REDIS_URL=redis://localhost:6379
+
+use std.db.redis
+use std.math.rand
+use std.sec.hash
+use std.sys.env
+use std.sys.time
+
+/// The time of an entry that does not expire.
+Never = 9223372036854775807
+
+Entry = {
+    key: str
+    value: str
+    until: i64 = Never
+    /// Read since the hand last passed.
+    read: bool = false
+}
+
+/// The entries of one shard, at most `limit`. Time is an argument, in milliseconds.
++Shard = {
+    limit: i64
+    entries: _ = []
+    /// Key to position in `entries`.
+    at: _ = {}
+    hand: i64 = 0
+
+    get(@self, key: str, now: i64) : str? {
+        i = @self.position(key, now)
+        ensure i >= 0 else { return none }
+        self.entries[i].read = true
+        self.entries[i].value
+    }
+
+    set(@self, key: str, value: str, until: i64, now: i64) {
+        i = @self.position(key, now)
+        if i < 0 { i = len(self.entries) < self.limit ? len(self.entries) : @self.victim(now) }
+        if i == len(self.entries) {
+            @self.entries.push(Entry{key, value, until})
+        } else {
+            @self.at.remove(self.entries[i].key)
+            self.entries[i] = Entry{key, value, until}
+        }
+        self.at[key] = i
+    }
+
+    /// Change when `key` expires. False when it is not there.
+    expire(@self, key: str, until: i64, now: i64) : bool {
+        i = @self.position(key, now)
+        ensure i >= 0 else { return false }
+        self.entries[i].until = until
+        true
+    }
+
+    delete(@self, key: str, now: i64) : bool {
+        i = @self.position(key, now)
+        ensure i >= 0 else { return false }
+        @self.drop(i)
+        true
+    }
+
+    sweep(@self, now: i64) {
+        i = 0
+        while i < len(self.entries) {
+            if self.entries[i].until <= now { @self.drop(i) } else { i += 1 }
+        }
+    }
+
+    /// Where `key` is, or -1. An entry past its time goes when it is asked for.
+    -position(@self, key: str, now: i64) : i64 {
+        i = self.at[key] or -1
+        ensure i >= 0 && self.entries[i].until <= now else { return i }
+        @self.drop(i)
+        -1
+    }
+
+    /// The entry to replace. The hand goes around and stops at the first that expired or was not
+    /// read since its last visit. That is nearly the least recently used one, without a list to
+    /// keep in order on every read.
+    -victim(@self, now: i64) : i64 {
+        loop {
+            i = self.hand % len(self.entries)
+            self.hand = i + 1
+            if !self.entries[i].read || self.entries[i].until <= now { return i }
+            self.entries[i].read = false
+        }
+    }
+
+    /// The last entry takes the free place, so nothing else moves.
+    -drop(@self, i: i64) {
+        @self.at.remove(self.entries[i].key)
+        last = @self.entries.pop()
+        if i < len(self.entries) {
+            self.entries[i] = last
+            self.at[last.key] = i
+        }
+    }
+}
+
+Command = {
+    Get(key: str, answer: chan[_])
+    Set(key: str, value: str, ttl_ms: i64)
+    Expire(key: str, ttl_ms: i64, answer: chan[_])
+    Delete(key: str, answer: chan[_])
+    Count(answer: chan[_])
+}
+
+/// The only task that touches this shard: commands wait in its inbox, so there is no lock.
+serve_shard(inbox: chan[Command], limit: i64) {
+    shard = Shard{limit}
+    for command in inbox {
+        now = monotonic_ms()
+        when command {
+            Command.Get { key, answer } => { answer.send(@shard.get(key, now)) }
+            Command.Set { key, value, ttl_ms } => { @shard.set(key, value, deadline(now, ttl_ms), now) }
+            Command.Expire { key, ttl_ms, answer } => { answer.send(@shard.expire(key, deadline(now, ttl_ms), now)) }
+            Command.Delete { key, answer } => { answer.send(@shard.delete(key, now)) }
+            Command.Count { answer } => {
+                @shard.sweep(now)
+                answer.send(len(shard.entries))
+            }
+        }
+    }
+}
+
+/// 0 milliseconds to live means forever.
+deadline(now: i64, ttl_ms: i64) : i64 => ttl_ms == 0 ? Never : now + ttl_ms
+
+/// A handle that any number of tasks may copy and use.
++Store = {
+    inboxes: _ = []
+    /// Gets every change as a Redis command when there is a write-behind. That includes changes
+    /// to keys this store has given up, as Redis may still have them.
+    changes: _ = none
+
+    open(shards: i64, limit: i64) : Store {
+        inboxes = (0..shards).map(chan[Command](256))
+        for inboxes { _task = spawn serve_shard(it, limit) }
+        Store{inboxes}
+    }
+
+    -inbox(self, key: str) : chan[Command] => self.inboxes[fnv1a32(key) % len(self.inboxes)]
+
+    get(self, key: str) : str? {
+        answer = chan[_](1)
+        self.inbox(key).send(Command.Get(key, answer))
+        answer.recv()
+    }
+
+    /// Keep `value` for `ttl_ms` milliseconds, or for good with 0.
+    set(self, key: str, value: str, ttl_ms: i64) {
+        self.inbox(key).send(Command.Set(key, value, ttl_ms))
+        self.changed(ttl_ms == 0 ? ["SET", key, value] : ["SET", key, value, "PX", "{ttl_ms}"])
+    }
+
+    expire(self, key: str, ttl_ms: i64) : bool {
+        answer = chan[_](1)
+        self.inbox(key).send(Command.Expire(key, ttl_ms, answer))
+        self.changed(ttl_ms == 0 ? ["PERSIST", key] : ["PEXPIRE", key, "{ttl_ms}"])
+        answer.recv()
+    }
+
+    delete(self, key: str) : bool {
+        answer = chan[_](1)
+        self.inbox(key).send(Command.Delete(key, answer))
+        self.changed(["DEL", key])
+        answer.recv()
+    }
+
+    count(self) : i64 {
+        answer = chan[_](1)
+        for self.inboxes { it.send(Command.Count(answer)) }
+        self.inboxes.map(answer.recv()).sum()
+    }
+
+    -changed(self, command: _) {
+        if self.changes != none { self.changes.send(command) }
+    }
+
+    close(self) {
+        for self.inboxes { it.close() }
+        if self.changes != none { self.changes.close() }
+    }
+}
+
+/// Hand the changes to `flush`, up to 100 at once, until the channel is closed. Under load one
+/// round trip carries many of them; the caller of `set` waits for none.
++write_behind(changes: chan[_], flush: _) {
+    for first in changes {
+        batch = [first]
+        while len(batch) < 100 {
+            select {
+                next = changes.recv() => {
+                    if next == none { break }
+                    @batch.push(next)
+                }
+                after 2.ms => break
+            }
+        }
+        flush(batch)
+    }
+}
+
++main() {
+    store = Store.open(4, 100)
+    scope {
+        for w in 0..4 {
+            spawn { for 0..50 { store.set("user:{w}:{it}", "name {w * 50 + it}", 0) } }
+        }
+    }
+    found = store.get("user:3:7") or "gone"
+    print("stored {store.count()}, user:3:7 is {found}")
+
+    store.set("session", "token", 20)
+    before = store.get("session") or "gone"
+    sleep_ms(30)
+    after_it = store.get("session") or "gone"
+    print("session: {before}, 30 ms later: {after_it}")
+
+    first, again = store.delete("user:0:0"), store.delete("user:0:0")
+    print("deleted: {first}, again: {again}")
+
+    for 0..5000 { store.set("item:{it}", "x", 0) }
+    print("after 5000 more: {store.count()}, the bound is 400")
+    store.close()
+}
+
+test "a shard answers like a list of what was written" {
+    rng = Rng.new(11)
+    shard = Shard{limit: 1000}
+    written = []
+    for now in 0..3000 {
+        key = "k{@rng.range(0, 40)}"
+        // The list keeps everything; what counts is the last line about a key.
+        known = none
+        for written { if it.key == key { known = it } }
+        alive = known != none && known.until > now
+        when @rng.range(0, 4) {
+            0 => {
+                until = now + @rng.range(1, 90)
+                @shard.set(key, "v{now}", until, now)
+                @written.push({key, value: "v{now}", until})
+            }
+            1 => {
+                assert_eq(@shard.delete(key, now), alive)
+                @written.push({key, value: "", until: 0})
+            }
+            2 => {
+                until = now + 25
+                assert_eq(@shard.expire(key, until, now), alive)
+                if alive { @written.push({key, value: known.value, until}) }
+            }
+            else => assert_eq(@shard.get(key, now) or "gone", alive ? known.value : "gone")
+        }
+    }
+}
+
+test "a full shard keeps what is in use" {
+    shard = Shard{limit: 10}
+    for 0..500 {
+        @shard.set("k{it}", "v{it}", Never, it)
+        assert_eq(@shard.get("k0", it) or "gone", "v0")
+        #assert(len(shard.entries) <= 10)
+    }
+    // Everything the index names is where it says.
+    for shard.at.keys() { assert_eq(shard.entries[shard.at[it]].key, it) }
+    assert_eq(len(shard.at.keys()), 10)
+}
+
+test "expired entries make room first" {
+    shard = Shard{limit: 3}
+    @shard.set("short", "1", 5, 0)
+    @shard.set("a", "2", Never, 0)
+    @shard.set("b", "3", Never, 0)
+    @shard.set("c", "4", Never, 5)
+    assert_eq(["short", "a", "b", "c"].map(@shard.get(it, 5) or "gone"), ["gone", "2", "3", "4"])
+    @shard.set("d", "5", 9, 5)
+    @shard.sweep(9)
+    assert_eq(len(shard.entries), 2)
+}
+
+test "many tasks share one store" {
+    store = Store.open(4, 1000)
+    scope {
+        for w in 0..8 {
+            spawn { for 0..50 { store.set("{w}/{it}", "{w * it}", 0) } }
+        }
+    }
+    assert_eq(store.count(), 400)
+    for w in 0..8 {
+        #assert((0..50).all((store.get("{w}/{it}") or "") == "{w * it}"))
+    }
+    assert_eq([store.delete("3/4"), store.delete("3/4"), store.expire("3/4", 10)], [true, false, false])
+    assert_eq(store.count(), 399)
+    store.close()
+}
+
+test "time to live ends on the clock" {
+    store = Store.open(2, 10)
+    store.set("a", "1", 30)
+    store.set("b", "2", 60000)
+    #assert(store.expire("b", 30))
+    store.set("c", "3", 30)
+    #assert(store.expire("c", 0))
+    sleep_ms(60)
+    assert_eq(["a", "b", "c"].map(store.get(it) or "gone"), ["gone", "gone", "3"])
+    store.close()
+}
+
+test "write-behind passes on every change, in order and in batches" {
+    batches = chan[_](100)
+    store = Store.open(2, 100)
+    store.changes = chan[_](500)
+    // The writer starts late, so the changes have piled up.
+    for 0..250 { store.set("k{it}", "{it}", 0) }
+    store.expire("k1", 500)
+    store.delete("k2")
+    store.close()
+    write_behind(store.changes, |batch| { batches.send(batch) })
+    batches.close()
+    seen = []
+    for batch in batches {
+        #assert(len(batch) <= 100)
+        @seen.extend(batch)
+    }
+    wanted = (0..250).map(["SET", "k{it}", "{it}"])
+    @wanted.push(["PEXPIRE", "k1", "500"])
+    @wanted.push(["DEL", "k2"])
+    assert_eq(seen, wanted)
+}
+
+test "live: write-behind to Redis" {
+    url = env_get_or("SUPER_TEST_REDIS_URL", "")
+    ensure url != "" else { return print("skipped (set SUPER_TEST_REDIS_URL): write-behind") }
+    redis = Redis.open(url, 2) or err { panic err }
+    store = Store.open(2, 100)
+    store.changes = chan[_](100)
+    writer = spawn write_behind(store.changes, |batch| { redis.pipeline(batch) or err { panic err } })
+    store.set("super:kv:1", "10", 0)
+    store.set("super:kv:2", "20", 60000)
+    store.delete("super:kv:1")
+    store.close()
+    await writer
+    assert_eq(redis.get("super:kv:1") or "gone", "gone")
+    assert_eq(redis.get("super:kv:2") or "", "20")
+    #assert((redis.ttl("super:kv:2") or 0) > 50000)
+    redis.del("super:kv:2") or err { panic err }
+    @redis.close()
+}

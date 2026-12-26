@@ -1,0 +1,555 @@
+//! Laws for `std.net.http`: messages have one reading, values stay inside their field, routing
+//! agrees with a plain scan of the patterns, and what is written reads back.
+
+/// `s` without CR, LF, NUL and outer blanks: what a header can carry.
+law_value(s: str) : str => http_trim(header_value_clean(s))
+
+/// Text with the pieces of `pool` that `marks` picks around `text`.
+law_mix(pool: _, text: str, marks: i64) : str {
+    n = host.sys_arr_len(pool)
+    out = ""
+    for 0..6 { out = out + pool[((marks >>> (8 * it)) & 255) % n] + if it == 2 { text } else { "" } }
+    out
+}
+
+/// The segments of `p` after its first slash.
+law_segments(p: str) : _ {
+    out = []
+    cur = ""
+    for 1..host.sys_str_len(p) {
+        if p[it] == "/" {
+            out = out + [cur]
+            cur = ""
+        } else {
+            cur = cur + p[it]
+        }
+    }
+    out + [cur]
+}
+
+// --- characters and values ---
+
+#law("token characters are those of RFC 9110")
+http_token_char_alnum() {
+    marks = "!#$%&'*+-.^_`|~"
+    for 0..300 {
+        c = host.sys_chr(it)
+        alnum = (it >= 48 && it <= 57) || (it >= 65 && it <= 90) || (it >= 97 && it <= 122)
+        #assert(http_is_token_char(it) == (alnum || (it > 32 && it < 127 && host.sys_str_find(marks, c) >= 0)))
+        #assert(http_is_token("a" + c) == http_is_token_char(it))
+    }
+    #assert(!http_is_token(""))
+}
+
+#law("trimming takes the blanks of both ends and nothing else")
+http_trim_idempotent(s: str, marks: i64) {
+    t = http_trim(s)
+    #assert(http_trim(t) == t && host.sys_str_find(s, t) >= 0)
+    #assert(t == "" || (!http_is_space_tab(t[0]) && !http_is_space_tab(t[host.sys_str_len(t) - 1])))
+    pad = law_mix([" ", "\t", ""], "", marks)
+    #assert(http_trim(pad + "x" + s + "x" + pad) == "x" + s + "x" && http_trim(pad) == "")
+}
+
+#law("case is folded for letters of ascii only")
+http_case(a: str, b: str) {
+    l = http_lower(a)
+    #assert(http_ieq(a, l) && !http_has_upper(l) && http_lower(l) == l && http_ieq(a, b) == (l == http_lower(b)))
+    c = canonical_header(a)
+    #assert(http_ieq(c, a) && canonical_header(c) == c && (!http_is_token(a) || canonical_header(l) == c))
+    // Capitals stand at the start and after a dash.
+    t = "x-aQ" + http_escape(b)
+    if http_is_token(t) {
+        d = canonical_header(t)
+        for 0..host.sys_str_len(d) {
+            o = host.sys_ord(d[it])
+            head = it == 0 || d[it - 1] == "-"
+            #assert(if head { o < 97 || o > 122 } else { o < 65 || o > 90 })
+        }
+    }
+}
+
+#law("a cleaned value has no line end and loses nothing else")
+http_clean(a: str, b: str, c: str) {
+    v = header_value_clean(a + "\r\n" + b + "\n" + host.sys_chr(0) + c + "\r")
+    #assert(host.sys_str_find(v, "\r") < 0 && host.sys_str_find(v, "\n") < 0 && !http_has_nul(v))
+    #assert(v == header_value_clean(a) + header_value_clean(b) + header_value_clean(c) && header_valid_value(v))
+}
+
+#law("hexadecimal numbers read back")
+http_hex_round(n: i64, width: i64) {
+    v = n & 0xFFFFFFFFFFFFFF
+    s = http_hex(v, width & 15)
+    #assert(http_parse_hex(s) == v && host.sys_str_len(s) >= (width & 15) && (http_parse_uint("{v & 0xFFFFFFFFFFFF}")) == (v & 0xFFFFFFFFFFFF))
+    for ["-", "+", " ", "x", "."] { #assert(http_parse_hex(it + s) == -1 && http_parse_uint(it + "1") == -1 && http_parse_uint("1" + it) == -1) }
+}
+
+// --- messages ---
+
+#law("a request reads back as it was written")
+http_request_round(path: str, value: str, body: str) {
+    r = req_with_header(req_with_header(request("POST", "/" + path, body), "Host", "h"), "x-value", value)
+    wire = render_request(r)
+    got = parse_request(wire) or request("bad", "", "")
+    #assert(got.method == "POST" && got.body == body && host.sys_arr_len(got.hdr_names) == if body == "" { 2 } else { 3 })
+    #assert((req_header(got, "X-Value") or "?") == law_value(value) && got.path == http_target("/" + path))
+    if host.sys_str_find(path, "%") < 0 { #assert((http_unescape(got.path, false) or "?") == "/" + path) }
+}
+
+#law("a request is taken only when all of it is there, and takes no byte of the next")
+http_request_frames(body: str, value: str) {
+    a = render_request(req_with_header(req_with_header(request("PUT", "/a", body), "Host", "h"), "X-V", value))
+    b = "POST /b HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n" + chunk_encode(body, 3)
+    f = frame_request(a + b, 1000, 1000)
+    #assert(f.stage == 0 && f.consumed == host.sys_byte_len(a) && f.req.body == body && f.req.path == "/a")
+    g = frame_request(b + a, 1000, 1000)
+    #assert(g.stage == 0 && g.consumed == host.sys_byte_len(b) && g.req.body == body && g.req.path == "/b")
+    raw = host.sys_str_to_bytes(b)
+    for 0..host.sys_arr_len(raw) { #assert(frame_request(raw[0..it], 1000, 1000).stage == 1) }
+}
+
+#law("a request whose end two readers could see at two places is refused")
+http_ambiguous(n: i64, m: i64) {
+    a = n & 0xFFFF
+    b = m & 0xFFFF
+    head = "POST / HTTP/1.1\r\nHost: h\r\n"
+    for ["Content-Length: {a}\r\nContent-Length: {b}", "Content-Length: {a}\r\nTransfer-Encoding: chunked", "Transfer-Encoding: chunked\r\ncontent-length: {a}", "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked", "Transfer-Encoding: x, chunked", "Transfer-Encoding: chunked, x", "Content-Length: +{a}", "Content-Length: -{a}", "Content-Length: {a}, {a}", "Content-Length: {a} {b}", "Content-Length: 0x{a}", "Content-Length:", "Content-Length : {a}", "Transfer-Encoding : chunked", " Content-Length: {a}", "X: 1\r\n Content-Length: {a}", "X: 1\nContent-Length: {a}", "X: 1\rContent-Length: {a}", "Host: b"] {
+        #assert(read_request_head(head + it).stage == 2 && frame_request(head + it + "\r\n\r\n", 1000, 100000).stage == 2)
+    }
+    #assert(read_request_head(head + "Content-Length: {a}").stage == 0)
+    #assert(read_request_head("GET / HTTP/1.0\r\nTransfer-Encoding: chunked").stage == 2)
+}
+
+#law("a request line has three parts and nothing beside them")
+http_request_line(text: str) {
+    t = http_target(text)
+    ensure t != "" else { return }
+    f = read_request_head("GET /" + t + " HTTP/1.1\r\nHost: h")
+    #assert(f.stage == 0 && f.req.path == "/" + t)
+    for ["GET  /" + t + " HTTP/1.1", "GET /" + t + "  HTTP/1.1", "GET /" + t + " HTTP/1.1 ", "GET /" + t, " GET /" + t + " HTTP/1.1", "G/T /" + t + " HTTP/1.1", "GET /" + t + " HTTP/2.0", "GET /" + t + " x HTTP/1.1"] {
+        #assert(read_request_head(it + "\r\nHost: h").stage == 2)
+    }
+    #assert(read_request_head("GET /" + t + " HTTP/1.1").stage == 2)
+}
+
+#law("a response reads back, however its body is delimited")
+http_response_round(body: str, value: str, code: i64) {
+    k = 200 + (code & 255)
+    r = with_header(with_header(response(k, body, "t/p"), "X-V", value), "bad name", "x")
+    wire = render(r)
+    got = parse_response(wire) or response(0, "", "")
+    want = if status_has_body(k) { body } else { "" }
+    #assert(got.status == k && got.body == want && (header_of(got, "x-v") or "?") == law_value(value) && host.sys_arr_len(got.headers) == 1)
+    ensure status_has_body(k) else { return }
+    n = host.sys_byte_len(wire)
+    f = frame_response(wire + "HTTP/1.1 ", false, false, 1000)
+    #assert(f.stage == 0 && f.consumed == n && !f.closes && response_wire_size(wire) == n)
+    raw = host.sys_str_to_bytes(wire)
+    #assert(frame_response(raw[0..(n - 1)], false, false, 1000).stage == 1)
+    #assert(body == "" || frame_response(raw[0..(n - 1)], false, true, 1000).stage == 2)
+    open = frame_response("HTTP/1.1 {k} x\r\n\r\n" + body, false, true, 1000)
+    #assert(open.stage == 0 && open.res.body == body && open.closes)
+    // The answer to HEAD has the same head and no body.
+    #assert(starts_with(wire, render_head_only(r)) && frame_response(render_head_only(r), true, false, 1000).stage == 0)
+}
+
+#law("interim, empty and unchanged answers have no body")
+http_bodiless() {
+    for [100, 101, 103, 199, 204, 304] { #assert(!status_has_body(it) && !ends_with(render(response(it, "body", "t/p")), "body")) }
+    for [200, 201, 203, 205, 206, 301, 303, 400, 404, 500] { #assert(status_has_body(it)) }
+}
+
+// --- chunks ---
+
+#law("chunks of every size come together again")
+http_chunks_round(data: str, size: i64) {
+    wire = chunk_encode(data, size & 15)
+    #assert((chunk_decode(wire) or data + "?") == data)
+    c = chunk_scan(wire + "next", 0, 1000)
+    #assert(c.stage == 0 && c.end == host.sys_byte_len(wire))
+    #assert(data == "" || chunk_scan(wire, 0, host.sys_byte_len(data) - 1).stage == 2)
+}
+
+#law("both chunk scanners give the same answer to any input")
+http_chunk_scanners(text: str, marks: i64) {
+    wire = law_mix(["1\r\nx\r\n", "0\r\n", "\r\n", "2;a=b\r\nxy\r\n", "A", "\n", ";", " ", "\r", "0", "1", "X: 1\r\n", "+1", "g"], text, marks)
+    a = chunk_scan(wire, 0, 40)
+    b = chunk_scan_plain(wire, 0, 40)
+    #assert(a.stage == b.stage && a.why == b.why && a.end == b.end)
+    #assert(host.sys_bytes_to_str(a.body) == socket_buf_text(b.body))
+}
+
+// --- escapes, queries, forms ---
+
+#law("percent-encoding reads back and leaves only unreserved characters")
+http_escape_round(s: str) {
+    e = http_escape(s)
+    #assert((http_unescape(e, false) or s + "?") == s && (http_unescape(e, true) or s + "?") == s)
+    for 0..host.sys_str_len(e) { #assert(host.sys_str_find("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~%", e[it]) >= 0) }
+    p = path_escape("/" + s + "/")
+    #assert((http_unescape(p, false) or "?") == "/" + s + "/" && host.sys_arr_len(law_segments(p)) == host.sys_arr_len(law_segments("/" + s + "/")))
+    for ["%", "%4", "%g0", "%0g", "%+1", "%%41"] { #assert((http_unescape(e + it, false) or "bad") == "bad" || e == "bad") }
+}
+
+#law("a query reads back pair by pair")
+http_query_round(a: str, b: str, c: str) {
+    ensure a != c && a != "" && c != "" else { return }
+    pairs = [a, b, c, a, a, c]
+    q = build_query(pairs)
+    target = "/p?" + q
+    #assert(form_pairs(q) == pairs && query_pairs(target) == pairs && path_only(target) == "/p" && query_raw(target) == q)
+    #assert((query_value(target, a) or b + "?") == b && (query_value(target, c) or a + "?") == a && pairs_get_all(pairs, a) == [b, c])
+    #assert((query_get(target, http_escape(a)) or "?") == http_escape(b) && query_has(target, http_escape(c)))
+    r = req_with_header(request("POST", "/p?z=1", q), "Content-Type", "Application/X-WWW-Form-Urlencoded; charset=utf-8")
+    for ["POST", "PUT", "PATCH", "GET"] {
+        sent = r
+        sent.method = it
+        #assert((req_form_value(sent, a) or "none") == if it != "GET" { b } else { if a == "z" { "1" } else { "none" } })
+    }
+    #assert((req_post_value(r, "z") or "none") == if a == "z" { b } else { if c == "z" { a } else { "none" } })
+}
+
+#law("a parameter reads back quoted, whatever stands beside it")
+http_params_round(a: str, b: str) {
+    ensure host.sys_str_find(a + b, "\r") < 0 && host.sys_str_find(a + b, "\n") < 0 else { return }
+    h = "form-data; filename=" + http_quote("; name=\"x" + a) + ";  NAME=" + http_quote(b) + "; q=1"
+    #assert(header_param(h, "name") == b && header_param(h, "filename") == "; name=\"x" + a && header_param(h, "q") == "1")
+    #assert(header_param(h, "none") == "")
+}
+
+#law("the parts of a form come apart as they went in")
+http_multipart_round(name: str, file: str, data: str) {
+    ensure host.sys_str_find(data, "--B7") < 0 else { return }
+    body = multipart_encode("B7", [name, "last"], [file, ""], ["t/p", ""], [data, "end"])
+    f = multipart_parse(body, "B7") or MultipartForm.{}
+    #assert(f.datas == [data, "end"] && f.ctypes == ["t/p", ""] && f.names[1] == "last" && f.filenames[1] == "")
+    if header_valid_value(name + file) { #assert(f.names[0] == name && f.filenames[0] == file && (mp_get(f, "last") or "?") == if name == "last" { data } else { "end" }) }
+    raw = host.sys_str_to_bytes(body)
+    #assert((multipart_parse(host.sys_bytes_to_str(raw[0..(host.sys_arr_len(raw) - 4)]), "B7") or MultipartForm.{names: ["bad"]}).names == ["bad"])
+}
+
+// --- dates, cookies ---
+
+#law("a date reads back to its second")
+http_dates(n: i64) {
+    t = (n & 0x7FFFFFFFFFFF) % 253402300800
+    s = http_date(t)
+    #assert(host.sys_str_len(s) == 29 && parse_http_date(s) == t)
+    if t < 253401696000 { #assert(http_date(t + 604800)[0..3] == s[0..3] && http_date(t + 86400)[0..3] != s[0..3]) }
+    for ["24:00:00", "00:60:00", "00:00:61", "0x:00:00", "00:x0:00", "00:00:x0", "00.00:00"] { #assert(parse_http_date(s[0..17] + it + " GMT") == -1) }
+    for ["00 Jan", "32 Jan", "31 Apr", "30 Feb", "01 Foo", "x1 Jan", "01 jan"] { #assert(parse_http_date(s[0..5] + it + s[11..29]) == -1) }
+    #assert(parse_http_date(s[0..28]) == -1 && parse_http_date(s + " ") == -1 && parse_http_date(" " + s[0..28]) == -1)
+}
+
+#law("a cookie reads back with its value, and its value sets no attribute")
+http_cookie_round(value: str, path: str, age: i64) {
+    c = cookie_session("id", value + "; Domain=evil.example; Path=/evil", age & 0xFFFFFFF)
+    c.path = "/" + path + "; Max-Age=0"
+    line = set_cookie_header(c)
+    #assert(header_valid_value(line))
+    got = parse_set_cookie(line) or cookie_new("bad", "")
+    #assert(got.name == "id" && got.domain == "" && got.max_age == (age & 0xFFFFFFF) && got.secure && got.http_only && got.same_site == "Lax")
+    #assert(got.path[0] == "/" && host.sys_str_find(got.value, ";") < 0)
+    // Values of plain characters come back whole.
+    plain = http_escape(value)
+    sent = parse_set_cookie(set_cookie_header(cookie_new("id", plain))) or cookie_new("bad", "")
+    #assert(sent.value == plain && (req_cookie(req_with_header(request("GET", "/", ""), "Cookie", "a=1; id=" + plain + "; b=2"), "id") or "?") == plain)
+}
+
+#law("the jar gives a cookie to its own host, path and scheme, until it ends")
+http_jar(value: str, pick: i64, secure: bool, at: i64) {
+    kept = http_escape(value)
+    sent = "k=" + kept
+    hosts = ["shop.example", "a.shop.example", "xshop.example", "example", "1.2.3.4"]
+    paths = ["/", "/a", "/a/", "/a/b", "/ab"]
+    h = hosts[(pick & 255) % 5]
+    p = paths[((pick >>> 8) & 255) % 5]
+    q = paths[((pick >>> 16) & 255) % 5]
+    c = cookie_new("k", kept)
+    c.path = p
+    c.secure = secure
+    c.max_age = 10
+    wide = c
+    wide.domain = "shop.example"
+    own = CookieJar.new(2)
+    #assert(@own.store("shop.example", c, 100))
+    all = CookieJar.new(2)
+    #assert(@all.store("a.shop.example", wide, 100) && !@all.store("other.example", wide, 100))
+    // The same end, given as a date.
+    dated = c
+    dated.max_age = -1
+    dated.expires = 110
+    until = CookieJar.new(2)
+    #assert(@until.store("shop.example", dated, 100) && !@until.store("shop.example", dated, 110))
+    @until.store("shop.example", dated, 100)
+    now = 100 + (at & 15)
+    #assert(until.header_for(h, q, true, now) == own.header_for(h, q, true, now))
+    // `q` is at or below `p`: equal, or it goes on after a slash.
+    below = p == "/" || q == p || starts_with(q, if ends_with(p, "/") { p } else { p + "/" })
+    fits = below && now < 110
+    #assert((own.header_for(h, q, true, now) == sent) == (fits && h == "shop.example"))
+    #assert((all.header_for(h, q, true, now) == sent) == (fits && (h == "shop.example" || h == "a.shop.example")))
+    #assert((own.header_for("shop.example", q, false, now) == sent) == (fits && !secure))
+}
+
+// --- paths and routing ---
+
+#law("a clean path has no empty or dot segments and stays below the root")
+http_path_clean(text: str, marks: i64) {
+    p = "/" + law_mix(["/", "..", ".", "/../", "a", "b/", "//", "/."], text, marks)
+    c = path_clean(p)
+    #assert(c[0] == "/" && path_clean(c) == c && path_clean("/.." + p) == c && path_clean("/x/.." + p) == c)
+    segs = law_segments(c)
+    for segs { #assert(it != "." && it != ".." && (it != "" || index == host.sys_arr_len(segs) - 1)) }
+    // The same names in the same order when nothing climbs.
+    names = []
+    for law_segments(p) {
+        if it == ".." { if names != [] { names = names[0..(host.sys_arr_len(names) - 1)] } } else { if it != "" && it != "." { names = names + [it] } }
+    }
+    #assert(names == if segs[host.sys_arr_len(segs) - 1] == "" { segs[0..(host.sys_arr_len(segs) - 1)] } else { segs })
+}
+
+#law("a redirect made from a path names no other host")
+http_local_redirects(text: str, marks: i64) {
+    p = "/" + law_mix(["/", "\\", "evil.example", ".", "..", "/", "a/", "%2e"], text, marks) + "/"
+    ensure host.sys_str_find(p, "?") < 0 else { return }
+    r = Router.new()
+    @r.add("GET", "/:x/", 1)
+    to = r.match("GET", p).redirect
+    bare = header_of(mw_strip_trailing_slash(request("GET", p, "")) or ok(""), "Location") or "?"
+    for ([to, bare, header_of(add_slash(path_clean(p), request("GET", p, "")), "Location") or "?"]) {
+        #assert(it == "" || (it[0] == "/" && (host.sys_str_len(it) < 2 || (it[1] != "/" && it[1] != "\\"))))
+    }
+}
+
+/// How well `pattern` fits the segments of a path: -1 not at all, else a number that puts a literal
+/// before a parameter before the rest of the path, from left to right.
+law_fit(pattern: str, path: _) : i64 {
+    want = law_segments(pattern)
+    n = host.sys_arr_len(path)
+    score = 0
+    open = true
+    rest = false
+    for 0..5 {
+        digit = 0
+        if open && it < host.sys_arr_len(want) {
+            w = want[it]
+            digit = 3
+            if w == "*" || w == "" || w == r"{r...}" {
+                rest = true
+                open = false
+                digit = 1
+                if it >= n { return -1 }
+            } else {
+                if it >= n { return -1 }
+                if w[0] == ":" || w[0] == r"{" {
+                    digit = 2
+                    if path[it] == "" { return -1 }
+                } else {
+                    if path[it] != w { return -1 }
+                }
+            }
+        }
+        score = score * 4 + digit
+    }
+    if !rest && host.sys_arr_len(want) != n { return -1 }
+    score
+}
+
+#law("the router finds what a plain scan of the patterns finds")
+http_router_scan(pick: i64, order: i64) {
+    pool = ["/a", "/a/b", "/a/:id", "/:x/b", "/a/*", "/:x", "/a/", "/:x/:y/c", "/a/b/c", "/b/*", r"/{x}/b", r"/{r...}"]
+    r = Router.new()
+    used = []
+    named = []
+    for 0..5 {
+        p = pool[((order >>> (8 * it)) & 255) % 12]
+        m = if ((order >>> (40 + it)) & 1) == 1 { "GET" } else { "" }
+        @r.add(m, p, it)
+        used = used + [p]
+        named = named + [m]
+    }
+    parts = ["a", "b", "c", "x", ""]
+    path = ""
+    for 0..(1 + (pick & 255) % 3) { path = path + "/" + parts[((pick >>> (8 * it + 8)) & 255) % 5] }
+    segs = law_segments(path)
+    best = -1
+    at = -1
+    // The best among the routes that take every method.
+    open_best = -1
+    open_at = -1
+    for used {
+        s = law_fit(it, segs)
+        if s >= 0 { s = 2 * s + if named[index] == "" { 0 } else { 1 } }
+        if s > best {
+            best = s
+            at = index
+        }
+        if named[index] == "" && s > open_best {
+            open_best = s
+            open_at = index
+        }
+    }
+    m = r.lookup("GET", path)
+    #assert(m.id == at && (m.status == 200) == (at >= 0) && r.lookup("HEAD", path).id == at)
+    // The path is there, the method is not.
+    other = r.lookup("POST", path)
+    #assert(other.id == open_at && other.status == if open_at >= 0 { 200 } else { if at >= 0 { 405 } else { 404 } })
+}
+
+#law("parameters arrive decoded, and a slash in one stays inside it")
+http_route_params(a: str, b: str) {
+    ensure a != "" && b != "" else { return }
+    r = Router.new()
+    @r.add("", r"/u/{id}/f/{rest...}", 7)
+    m = r.lookup("PUT", "/u/" + http_escape(a) + "/f/" + http_escape(b) + "/z")
+    #assert(m.id == 7 && route_param(m, "id") == a && route_param(m, "rest") == b + "/z" && route_param(m, "none") == "")
+}
+
+#law("middleware of a group runs for every path of the group and no other")
+http_group_scope(a: str, b: str) {
+    ensure host.sys_str_find(a + b, "/") < 0 && host.sys_str_find(a + b, "?") < 0 && a != "" else { return }
+    scopes = ["/adm", "/adm/", "", "/u/:id", r"/u/{id}/"]
+    #assert(app_mw_applies(scopes, 0, "/adm/" + a) && app_mw_applies(scopes, 1, "/adm/" + a + "/" + b + "?q") && app_mw_applies(scopes, 0, "/adm?" + b) && app_mw_applies(scopes, 2, "/" + a))
+    #assert(app_mw_applies(scopes, 3, "/u/" + a) && app_mw_applies(scopes, 4, "/u/" + a + "/" + b) && app_mw_applies(scopes, 3, "/u/" + a + "/" + b + "/c"))
+    for 0..5 { #assert(it == 2 || !app_mw_applies(scopes, it, "/adm" + a)) }
+    #assert(!app_mw_applies(scopes, 3, "/u"))
+}
+
+// --- caching, ranges, negotiation ---
+
+#law("a range is the bytes it names")
+http_ranges(text: str, a: i64, b: i64) {
+    raw = host.sys_str_to_bytes(text)
+    n = host.sys_arr_len(raw)
+    from = a & 31
+    to = b & 31
+    r = parse_range("bytes={from}-{to}", n)
+    #assert(r.status == if to < from { 0 } else { if from >= n { 416 } else { 206 } })
+    if r.status == 206 { #assert(r.first == from && r.last == if to < n { to } else { n - 1 }) }
+    // The start and the rest give the whole.
+    if from > 0 && from < n {
+        x = serve_content(req_with_header(request("GET", "/", ""), "Range", "bytes=0-{from - 1}"), "t/p", text, "", 0)
+        y = serve_content(req_with_header(request("GET", "/", ""), "Range", "bytes=-{n - from}"), "t/p", text, "", 0)
+        z = serve_content(req_with_header(request("GET", "/", ""), "Range", "bytes={from}-"), "t/p", text, "", 0)
+        #assert(x.status == 206 && socket_buf_text(socket_buf_concat(x.bin, y.bin)) == text && socket_buf_text(z.bin) == socket_buf_text(y.bin) && (header_of(z, "Content-Range") or "") == "bytes {from}-{n - 1}/{n}")
+    }
+    for ["bytes={from}", "bytes=-", "bytes=a-{to}", "bytes={from}-{to}-", "bytes=0-1,3-4", "lines=0-1", "bytes=+1-2", ""] { #assert(parse_range(it, n).status == 0) }
+}
+
+#law("entity tags in a list are found whole, and weak ones only where they may be")
+http_etags(a: str, b: str) {
+    ensure host.sys_str_find(a + b, "\"") < 0 && a != b else { return }
+    x = "\"" + a + "\""
+    y = "\"" + b + "\""
+    #assert(etag_list_match(y + ", " + x, x, false) && !etag_list_match(y, x, true) && etag_list_match("*", x, false))
+    #assert(etag_list_match(y + ",W/" + x, x, true) && !etag_list_match("W/" + x, x, false) && !etag_list_match("W/" + x, "W/" + x, false))
+}
+
+#law("a condition gives 304 for the copy the client has and 412 for the one it lost")
+http_conditions(a: str, b: str, t: i64) {
+    x = etag_of(a)
+    y = etag_of(b)
+    get = request("GET", "/", "")
+    put = request("PUT", "/", "")
+    #assert(check_preconditions(req_with_header(get, "If-None-Match", x), y, 0) == if x == y { 304 } else { 0 })
+    #assert(check_preconditions(req_with_header(put, "If-None-Match", x), y, 0) == if x == y { 412 } else { 0 })
+    #assert(check_preconditions(req_with_header(put, "If-Match", x), y, 0) == if x == y { 0 } else { 412 })
+    s = 1000 + (t & 0xFFFF)
+    old = http_date(s)
+    #assert(check_preconditions(req_with_header(get, "If-Modified-Since", old), "", s) == 304 && check_preconditions(req_with_header(get, "If-Modified-Since", old), "", s + 1) == 0)
+    #assert(check_preconditions(req_with_header(put, "If-Unmodified-Since", old), "", s) == 0 && check_preconditions(req_with_header(put, "If-Unmodified-Since", old), "", s + 1) == 412)
+    // The tag is the better witness.
+    both = req_with_header(req_with_header(get, "If-None-Match", x + "0"), "If-Modified-Since", old)
+    #assert(check_preconditions(both, x, s) == 0)
+}
+
+#law("quality follows the most specific range")
+http_quality(a: i64, b: i64, c: i64) {
+    x = (a & 1023) % 1000
+    y = (b & 1023) % 1000
+    z = (c & 1023) % 1000
+    d3 = |n: i64| { if n < 10 { "00{n}" } else { if n < 100 { "0{n}" } else { "{n}" } } }
+    h = "*/*;q=0." + d3(x) + ", text/*;level=1;Q=0." + d3(y) + " , text/html; q=0." + d3(z)
+    #assert(accept_quality(h, "text/html") == z && accept_quality(h, "text/css") == y && accept_quality(h, "a/b") == x)
+    r = req_with_header(request("GET", "/", ""), "Accept", h)
+    best = negotiate(r, ["text/html", "text/css", "a/b"])
+    #assert(best == if z == 0 && y == 0 && x == 0 { "" } else { if z >= y && z >= x { "text/html" } else { if y >= x { "text/css" } else { "a/b" } } })
+}
+
+// --- access ---
+
+#law("credentials read back, and equal means equal")
+http_credentials(user: str, secret: str, other: str) {
+    #assert(secure_eq(user, secret) == (user == secret) && secure_eq(user, user) && !secure_eq(user, user + "x"))
+    ensure host.sys_str_find(user, ":") < 0 else { return }
+    r = req_set_basic_auth(request("GET", "/", ""), user, secret)
+    c = req_basic_auth(r) or Credentials.{user: "?", password: "?"}
+    #assert(c.user == user && c.password == secret)
+    #assert((mw_basic_auth(r, user, secret, "x") == none) && (mw_basic_auth(r, user, other, "x") == none) == (other == secret))
+    #assert((mw_basic_auth(request("GET", "/", ""), "", "", "x") or ok("")).status == 401)
+    sent = req_header(r, "Authorization") or ""
+    for ["Bearer ", "Basix ", "Basic", ""] { #assert(req_basic_auth(req_set_header(r, "Authorization", it + sent[6..host.sys_str_len(sent)])) == none) }
+}
+
+#law("a limiter lets no more through than its burst and its rate, whatever the clock does")
+http_limiter(key: str, steps: i64, rate: i64, burst: i64) {
+    per = 1 + (rate & 7)
+    cap = 1 + (burst & 3)
+    l = RateLimiter.new(16, per, cap)
+    now = 1000
+    first = 0
+    top = 0
+    passed = 0
+    for 0..15 {
+        now += ((steps >>> (4 * it)) & 15) * 40 - 200
+        if now < 0 { now = 0 }
+        if it == 0 {
+            first = now
+            top = now
+        }
+        if now > top { top = now }
+        free = l.remaining(key, now)
+        ok_now = @l.allow(key, now)
+        #assert(ok_now == (free >= 1))
+        if ok_now { passed += 1 }
+    }
+    // A key in another slot has a burst of its own.
+    #assert(l.slot_of(key + "x") == l.slot_of(key) || l.remaining(key + "x", now) == cap)
+    #assert(passed >= 1 && passed * 1000 <= cap * 1000 + (top - first) * per)
+}
+
+// --- urls and proxies ---
+
+#law("a url reads back from its origin and target")
+http_urls(path: str, port: i64) {
+    p = 1 + (port & 0xFFFF) % 65535
+    for ["http://a.example:{p}", "https://[::1]:{p}"] {
+        u = parse_url(it + "/" + http_escape(path) + "?q=1#frag")
+        #assert(u.ok && u.port == p && u.target == "/" + http_escape(path) + "?q=1")
+        again = parse_url(url_origin(u) + u.target)
+        #assert(again.ok && again.host == u.host && again.port == u.port && again.scheme == u.scheme && again.target == u.target)
+    }
+    // Whatever stands in the path, the host stays the same and the request line stays one line.
+    any = parse_url("http://a.example/" + path)
+    #assert(!any.ok || (any.host == "a.example" && http_target(any.target) == any.target))
+}
+
+#law("a reference on the same site stays there, and only a host leads away")
+http_references(text: str) {
+    base = "http://a.example:81/x/y?z"
+    p = http_escape(text)
+    #assert(resolve_url(base, "/" + p) == "http://a.example:81" + path_clean("/" + p) && resolve_url(base, p + "?q") == if p == "" { "http://a.example:81/x/y?q" } else { "http://a.example:81" + path_clean("/x/" + p) + "?q" })
+    #assert(resolve_url(base, "//b.example/" + p) == "http://b.example/" + p && resolve_url(base, "https://b.example/" + p) == "https://b.example/" + p)
+}
+
+#law("a proxy passes on no header that belongs to one connection")
+http_hop_by_hop(name: str, value: str) {
+    ensure http_is_token(name) else { return }
+    r = req_with_header(request("GET", "/", ""), "Host", "front")
+    for (hop_by_hop_headers()) { r = req_with_header(r, it, "x") }
+    r = req_with_header(req_with_header(r, "connection", "close, " + http_lower(name)), name, value)
+    out = proxy_request(req_with_header(r, "X-Kept", "1"), "back", "9.9.9.9", "https")
+    #assert((req_host(out) == "back") && (req_header(out, "X-Forwarded-Host") or "front") == "front" && (req_header(out, "X-Forwarded-Proto") or "") == "https")
+    for (hop_by_hop_headers()) { #assert(!req_has_header(out, it)) }
+    #assert(starts_with(http_lower(name), "x-") || http_ieq(name, "host") || !req_has_header(out, name))
+}

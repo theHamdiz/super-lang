@@ -1,0 +1,267 @@
+//! The timing protocol: how often each program runs, in which order, and which number counts.
+//!
+//! `Protocol.version` changes whenever the aggregation, the warm-ups, the order of the runs or an
+//! estimator changes. `results.json` records the protocol that produced it.
+
+use std.core.str
+use std.fmt.json
+use std.sys.env
+
++ALGOS = [
+    "01_nbody",
+    "02_mandelbrot_parallel",
+    "03_astar_pathfinding",
+    "04_json_serde",
+    "05_parallel_mapreduce",
+    "06_mergesort_radix",
+    "07_crc32_lz4_compress",
+    "08_ecs_simulation",
+    "09_matmul_tiled",
+    "10_sha256_merkle_tree",
+    "11_symbolic_autodiff_ode",
+    "12_sparse_fem_fft",
+    "13_polars_data_pipeline",
+    "14_http_router_throughput",
+    "15_physics2d_broadphase_solver",
+    "16_crypto_pq_argon2_suite",
+    "17_ai_tensor_hnsw_search",
+    "18_stdlib_core_algorithms",
+    "19_distributed_raft_wal_kv",
+    "20_end_to_end_lakehouse_service",
+]
+
++TARGETS = ["c", "super_aot", "super_jit", "bun", "kotlin", "lua", "python", "julia", "rust", "zig"]
+
+/// Languages whose compile step is nothing: edit and run is the whole round.
++INTERPRETED_TARGETS = ["bun", "lua", "python", "julia", "super_jit"]
+
+/// The longest that one run may take.
++TIMEOUT_S = 900
+/// `super run` can hang on large programs; one stuck run must not hold the suite for
+/// `TIMEOUT_S` times the number of runs.
++JIT_TIMEOUT_S = 45
+
++Protocol = {
+    version: str = "2.0.0"
+    /// Runs before the timed ones. They are recorded, but no number is made of them.
+    warmups: i64 = 2
+    timed_runs: i64 = 10
+    /// `median`, `trimmed_mean` or `mean`.
+    estimator: str = "median"
+    /// The part of the samples that a trimmed mean leaves out at each end.
+    trim_fraction: f64 = 0.1
+    /// Half the width of the confidence interval, in standard errors.
+    ci_z: f64 = 1.96
+    /// The languages that take part, in the order in which they run.
+    targets: [str] = TARGETS
+
+    /// The protocol with the changes that the environment asks for.
+    from_env() : Protocol! {
+        warmups = whole_number(env_get_or("SUPER_BENCH_WARM", "2")) or err { fail err }
+        timed_runs = whole_number(env_get_or("SUPER_BENCH_TIMED", "10")) or err { fail err }
+        trim_fraction = real_number(env_get_or("SUPER_BENCH_TRIM", "0.10")) or err { fail err }
+        ci_z = real_number(env_get_or("SUPER_BENCH_CI_Z", "1.96")) or err { fail err }
+        .{warmups, timed_runs, estimator: env_get_or("SUPER_BENCH_ESTIMATOR", "median"), trim_fraction, ci_z}
+    }
+
+    /// The number that stands for the wall time of a program.
+    wall_primary(self) : str => wall_primary_of(self.estimator)
+
+    /// Take `--warm`, `--timed` and `--estimator` out of `args`; returns the other arguments.
+    apply_cli(@self, args: [str]) : [str]! {
+        rest: [str] = []
+        i = 0
+        while i < len(args) {
+            option = str_cut(args[i], "=")
+            known = ["--warm", "--timed", "--estimator"].contains(option.head)
+            if !known || (!option.found && i + 1 == len(args)) {
+                @rest.push(args[i])
+                i += 1
+                continue
+            }
+            value = option.found ? option.tail : args[i + 1]
+            i += option.found ? 1 : 2
+            when option.head {
+                "--warm" => { self.warmups = whole_number(value) or err { fail err } }
+                "--timed" => { self.timed_runs = whole_number(value) or err { fail err } }
+                else => { self.estimator = value.trim().to_lower() }
+            }
+        }
+        rest
+    }
+
+    /// The description of the protocol that every `results.json` contains.
+    block(self) : Json => Json.of([
+        ["version", Json.Str(self.version)],
+        ["warmups", Json.Int(self.warmups)],
+        ["timed_runs", Json.Int(self.timed_runs)],
+        ["estimator", Json.Str(self.estimator)],
+        ["wall_primary", Json.Str(self.wall_primary())],
+        ["trim_fraction", Json.Float(self.trim_fraction)],
+        ["ci_z", Json.Float(self.ci_z)],
+        ["interleave", Json.Str("round_robin_across_targets")],
+        ["timeout_s", Json.Int(TIMEOUT_S)],
+        ["gate", Json.Str("B_super_sr_gates_entire_algo")],
+        ["timing", Json.Str(self.timing())],
+        ["within_noise", Json.Str("When two languages' CI intervals overlap on an algorithm, the ranking is reported as within noise (no hard order).")],
+    ])
+
+    -timing(self) : str {
+        plan = "protocol {self.version}: {self.warmups} warmup(s) marked+discarded from aggregation, then {self.timed_runs} timed runs"
+        spread = "spread = stdev/min/max + {self.ci_z.fixed(2)}σ CI on mean"
+        "{plan} interleaved round-robin across languages; primary wall = {self.wall_primary()}; {spread}"
+    }
+}
+
+/// One run in the order of a suite.
++Slot = {
+    target: str
+    warmup: bool
+    /// Which warm-up or timed run of this target it is, from 0.
+    index: i64
+
+    phase(self) : str => self.warmup ? "warmup" : "timed"
+}
+
+/// The wall time that counts under `estimator`: the median for a mean over all samples too.
++wall_primary_of(estimator: str) : str => estimator == "trimmed_mean" ? estimator : "median"
+
+/// Every run of the suite, round-robin: all targets once, then all once more. The warm-ups come
+/// first. `extra_warm` gives some targets, such as Kotlin with its virtual machine, more of them.
++interleave_schedule(targets: [str], protocol: Protocol, extra_warm: {str: i64}) : [Slot] {
+    out: [Slot] = []
+    most = 0
+    for targets {
+        warmups = protocol.warmups + (extra_warm[it] or 0)
+        if warmups > most { most = warmups }
+    }
+    for round in 0..most {
+        for targets {
+            if round < protocol.warmups + (extra_warm[it] or 0) { @out.push(.{target: it, warmup: true, index: round}) }
+        }
+    }
+    for round in 0..protocol.timed_runs {
+        for targets { @out.push(.{target: it, warmup: false, index: round}) }
+    }
+    out
+}
+
+/// The algorithms that `--only a b`, `--only=a,b` or bare names ask for. The start of a name is enough
+/// when only one algorithm has it: `13`. The list is empty when `args` name none.
++parse_only_algos(args: [str]) : [str]! {
+    if len(args) == 0 || ["--rescore", "rescore", "--reaggregate", "reaggregate"].contains(args[0]) { return [] }
+    names: [str] = []
+    after_only = false
+    for args {
+        if it == "--only" {
+            after_only = true
+        } else if it.starts_with("--only=") {
+            after_only = false
+            @names.extend(names_in(it.strip_prefix("--only=")))
+        } else if it.starts_with("-") {
+            fail "unknown flag: {it}"
+        } else if after_only {
+            @names.extend(names_in(it))
+        } else {
+            @names.push(it)
+        }
+    }
+    out: [str] = []
+    for names { @out.push(resolve_algo(it) or err { fail err }) }
+    out
+}
+
+names_in(list: str) : [str] => list.split(",").keep(it != "")
+
+resolve_algo(name: str) : str! {
+    if ALGOS.contains(name) { return name }
+    hits = ALGOS.keep(it.starts_with(name))
+    if len(hits) == 1 { return hits[0] }
+    ensure len(hits) > 0 else { fail "unknown algo '{name}'" }
+    whole = hits.keep(it.starts_with("{name}_"))
+    if len(whole) == 1 { return whole[0] }
+    listed = hits.map("'" + it + "'").join(", ")
+    fail "ambiguous algo '{name}': [{listed}]"
+}
+
+whole_number(text: str) : i64! => to_i64(text) or err { fail "not a whole number: '{text}' ({err})" }
+real_number(text: str) : f64! => to_f64(text) or err { fail "not a number: '{text}' ({err})" }
+
+// --- tests ---------------------------------------------------------------------------------------------
+
+test "the version is three numbers" {
+    parts = Protocol{}.version.split(".")
+    assert_eq(len(parts), 3)
+    for parts { #assert((to_i64(it) or -1) >= 0) }
+}
+
+test "defaults are sized for runs below 10 ms" {
+    p = Protocol{}
+    #assert(p.timed_runs >= 7)
+    #assert(p.warmups >= 1 && p.warmups <= 2)
+    assert_eq(p.estimator, "median")
+    assert_eq(p.wall_primary(), "median")
+    assert_eq(["median", "trimmed_mean", "mean"].map(wall_primary_of(it)), ["median", "trimmed_mean", "median"])
+}
+
+test "the block describes the protocol" {
+    p = Protocol.{version: "2.0.0", warmups: 3, timed_runs: 11, estimator: "trimmed_mean"}
+    block = p.block()
+    assert_eq(block.get("version").str_or(""), "2.0.0")
+    assert_eq(block.get("warmups").int_or(0), 3)
+    assert_eq(block.get("timed_runs").int_or(0), 11)
+    assert_eq(block.get("estimator").str_or(""), "trimmed_mean")
+    #assert(block.get("interleave").str_or("").contains("round_robin"))
+    assert_eq(
+        block.get("timing").str_or(""),
+        "protocol 2.0.0: 3 warmup(s) marked+discarded from aggregation, then 11 timed runs interleaved round-robin across languages; primary wall = trimmed_mean; spread = stdev/min/max + 1.96σ CI on mean",
+    )
+}
+
+test "round-robin alternates languages" {
+    schedule = interleave_schedule(["rust", "zig", "super_aot"], .{warmups: 2, timed_runs: 3}, {})
+    assert_eq(schedule.take(6).map("{it.target} {it.phase()}"), [
+        "rust warmup",
+        "zig warmup",
+        "super_aot warmup",
+        "rust warmup",
+        "zig warmup",
+        "super_aot warmup",
+    ])
+    timed = schedule.keep(!it.warmup)
+    assert_eq(len(timed), 9)
+    assert_eq(timed.take(3).map(it.target), ["rust", "zig", "super_aot"])
+    assert_eq(timed.skip(3).take(3).map(it.target), ["rust", "zig", "super_aot"])
+    assert_eq(timed.map(it.index), [0, 0, 0, 1, 1, 1, 2, 2, 2])
+}
+
+test "extra warm-ups are for one language" {
+    schedule = interleave_schedule(["c", "kotlin"], .{warmups: 2, timed_runs: 1}, {kotlin: 1})
+    warm = schedule.keep(it.warmup)
+    assert_eq(warm.keep(it.target == "c").map(it.index), [0, 1])
+    assert_eq(warm.count(it.target == "kotlin"), 3)
+}
+
+test "arguments change the protocol" {
+    p = Protocol{}
+    rest = @p.apply_cli(["--warm", "1", "--timed=12", "--estimator", "Trimmed_mean", "--only", "13"]) or []
+    assert_eq(rest, ["--only", "13"])
+    assert_eq([p.warmups, p.timed_runs], [1, 12])
+    assert_eq([p.estimator, p.wall_primary()], ["trimmed_mean", "trimmed_mean"])
+    // An option without its value is left for the caller, who does not know it.
+    assert_eq(@p.apply_cli(["--warm"]) or [], ["--warm"])
+    #assert_err(@p.apply_cli(["--warm", "two"]))
+}
+
+test "choosing algorithms" {
+    polars = ["13_polars_data_pipeline"]
+    assert_eq(parse_only_algos(["--only", "13_polars_data_pipeline"]) or [], polars)
+    assert_eq(parse_only_algos(["--only", "13"]) or [], polars)
+    assert_eq(parse_only_algos(["--only=13,01", "02"]) or [], ["13_polars_data_pipeline", "01_nbody", "02_mandelbrot_parallel"])
+    assert_eq(parse_only_algos(["04", "20"]) or [], ["04_json_serde", "20_end_to_end_lakehouse_service"])
+    assert_eq(parse_only_algos([]) or polars, [])
+    assert_eq(parse_only_algos(["rescore", "13"]) or polars, [])
+    #assert_err(parse_only_algos(["--fast"]), "unknown flag: --fast")
+    #assert_err(parse_only_algos(["99"]), "unknown algo '99'")
+    #assert_err(parse_only_algos(["1"]))
+}

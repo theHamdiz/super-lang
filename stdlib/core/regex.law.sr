@@ -1,0 +1,258 @@
+//! Laws for `std.core.regex`. The matcher is compared with a reference that tracks the set of
+//! positions a pattern can reach, over texts of the four characters `a`, `b`, `1` and `-`.
+
+LAW_ALPHABET = "ab1-"
+
+/// Pattern atoms, and which characters of the alphabet each accepts.
+law_atoms() : _ => ["a", "b", ".", "[ab]", "[^ab]", "[a-b1]", "\\d", "[-1]", "\\w", "[\\d-]", "[^\\w]", "\\-", "[*+?]"]
+law_accepts() : _ => ["a", "b", "ab1-", "ab", "1-", "ab1", "1", "1-", "ab1", "1-", "-", "-", ""]
+law_quantifiers() : _ => ["", "*", "+", "?"]
+
+law_pick(xs: _, n: i64, by: i64) : _ {
+    out = []
+    for xs {
+        if host.sys_arr_len(out) < n { out = host.sys_arr_push(out, (it & 65535) % by) }
+    }
+    out
+}
+
+/// Every number chooses an atom and a quantifier.
+law_pattern(codes: _) : str {
+    atoms = law_atoms()
+    quantifiers = law_quantifiers()
+    out = ""
+    for codes { out = out + atoms[it / 4] + quantifiers[it % 4] }
+    out
+}
+
+law_text(xs: _) : str {
+    out = ""
+    for law_pick(xs, 9, 4) { out = out + LAW_ALPHABET[it] }
+    out
+}
+
+/// `ends[e]` is true when the atoms in `codes` can match exactly `text[from..e]`.
+law_ends(codes: _, text: str, from: i64) : _ {
+    accepts = law_accepts()
+    n = host.sys_str_len(text)
+    at = host.sys_arr_new(n + 1, false)
+    at[from] = true
+    for codes {
+        chars = accepts[it / 4]
+        quantifier = law_quantifiers()[it % 4]
+        next = host.sys_arr_new(n + 1, false)
+        for from..(n + 1) {
+            if at[it] && (quantifier == "*" || quantifier == "?") { next[it] = true }
+            if it < n && host.sys_str_find(chars, text[it]) >= 0 {
+                if at[it] { next[it + 1] = true }
+                // One more round of the same atom.
+                if next[it] && (quantifier == "*" || quantifier == "+") { next[it + 1] = true }
+            }
+        }
+        at = next
+    }
+    at
+}
+
+law_compile(pattern: str) : Regex => compile(pattern) or regex_none()
+
+#law("search, anchors and match ends agree with a reference matcher")
+regex_agrees_with_reference(p: _, t: _) {
+    codes = law_pick(p, 5, 52)
+    text = law_text(t)
+    n = host.sys_str_len(text)
+    pattern = law_pattern(codes)
+    first = -1
+    whole = false
+    first_at_end = -1
+    wrong = 0
+    re = law_compile(pattern)
+    #assert(re.blen >= 0)
+    for 0..(n + 1) {
+        from = it
+        ends = law_ends(codes, text, from)
+        any = false
+        for from..(n + 1) {
+            if ends[it] { any = true }
+        }
+        if any && first < 0 { first = from }
+        if ends[n] && first_at_end < 0 { first_at_end = from }
+        if from == 0 { whole = ends[n] }
+        end = match_end_at(re, text, from)
+        if any != (end >= 0) { wrong += 1 }
+        if end >= 0 && !ends[end] { wrong += 1 }
+    }
+    #assert(wrong == 0)
+    #assert(find_first(re, text) == first && is_match(re, text) == (first >= 0))
+    #assert(find_first(law_compile(pattern + "$"), text) == first_at_end)
+    #assert(is_match(law_compile("^" + pattern + "$"), text) == whole)
+}
+
+#law("one repeated atom takes the longest run it can")
+regex_is_greedy(code: i64, t: _) {
+    ensure code >= 0 && code < 13 else { return }
+    text = law_text(t)
+    chars = law_accepts()[code]
+    run = 0
+    while run < host.sys_str_len(text) && host.sys_str_find(chars, text[run]) >= 0 { run += 1 }
+    atom = law_atoms()[code]
+    #assert(match_end_at(law_compile(atom + "*"), text, 0) == run)
+    least = run
+    if run == 0 { least = -1 }
+    #assert(match_end_at(law_compile(atom + "+"), text, 0) == least)
+    if run > 1 { run = 1 }
+    #assert(match_end_at(law_compile(atom + "?"), text, 0) == run)
+}
+
+#law("counting and replacing step from match to match")
+regex_replaces_what_it_counts(p: _, t: _) {
+    codes = law_pick(p, 3, 52)
+    text = law_text(t)
+    n = host.sys_str_len(text)
+    re = law_compile(law_pattern(codes))
+    out = ""
+    found = 0
+    at = 0
+    while at <= n {
+        end = match_end_at(re, text, at)
+        if end >= 0 { found += 1 }
+        if end > at {
+            out += "<>"
+            at = end
+        } else {
+            if at < n { out += text[at] }
+            at += 1
+        }
+    }
+    #assert(count_matches(re, text) == found && replace_all(re, text, "<>") == out)
+    at = find_first(re, text)
+    if at >= 0 {
+        end = match_end_at(re, text, at)
+        #assert(match_len(re, text) == end - at && match_text(re, text) == text[at..end])
+    } else {
+        #assert(match_len(re, text) == -1 && match_text(re, text) == "")
+    }
+}
+
+#law("an escaped text is found where a plain search finds it")
+regex_literal_search(before: str, needle: str, after: str) {
+    re = law_compile(regex_escape(needle))
+    text = before + needle + after
+    #assert(re.blen >= 0 && find_first(re, text) == host.sys_str_find(text, needle))
+    #assert(match_text(re, text) == needle)
+}
+
+#law("a class matches a character by its code, whatever follows the class")
+regex_class_range(lo: i64, hi: i64, c: i64) {
+    ensure lo >= 97 && lo <= 122 && hi >= 97 && hi <= 122 && c >= 32 && c <= 300 else { return }
+    x = host.sys_chr(c)
+    ensure host.sys_str_len(x) == 1 else { return }
+    span = host.sys_chr(lo) + "-" + host.sys_chr(hi)
+    inside = c >= lo && c <= hi
+    #assert(is_match(law_compile("^[" + span + "]=.?$"), x + "=") == inside)
+    #assert(is_match(law_compile("^[^" + span + "]=.?$"), x + "=") == !inside)
+}
+
+#law("the first-character filter never names a character that a match can start without")
+regex_first_is_sound(p: _, t: _) {
+    codes = law_pick(p, 4, 52)
+    text = law_text(t)
+    re = law_compile(law_pattern(codes))
+    if match_end_at(re, text, 0) >= 0 && re.first != "" { #assert(text[0] == re.first) }
+    #assert(law_compile("^" + law_pattern(codes)).first == re.first)
+}
+
+#law("malformed patterns are rejected and only those")
+regex_rejects_malformed() {
+    accepted = 0
+    for ["*", "+a", "?", "a**", "a+?", "^*", "[a", "[^", "a[b\\]", "\\", "a\\", "[\\"] {
+        if is_valid(it) { accepted += 1 }
+    }
+    #assert(accepted == 0)
+    refused = 0
+    for ["", "^", "$", "^$", "[*+?]", "[[]", "\\*+", "]", "a]", "[a-]", "a$b", "a^b"] {
+        if !is_valid(it) { refused += 1 }
+    }
+    #assert(refused == 0)
+}
+
+#law("alternatives match what one of them does, and a repeated group what its copies do")
+regex_groups(p: _, q: _, t: _) {
+    text = law_text(t)
+    a = law_pattern(law_pick(p, 3, 52))
+    b = law_pattern(law_pick(q, 3, 52))
+    #assert(is_match(law_compile("^(?:{a}|{b})$"), text) == is_match(law_compile("^{a}$|^{b}$"), text))
+    #assert(is_match(law_compile("^{a}$|^{b}$"), text) == (is_match(law_compile("^{a}$"), text) || is_match(law_compile("^{b}$"), text)))
+    #assert(is_match(law_compile("^({a})\{2}$"), text) == is_match(law_compile("^{a}{a}$"), text))
+}
+
+#law("a counted repetition takes the longest run within its limits")
+regex_counts(code: i64, least: i64, more: i64, t: _) {
+    atom = law_atoms()[(code & 65535) % 13]
+    text = law_text(t)
+    lo = least & 3
+    hi = lo + (more & 3)
+    run = match_end_at(law_compile(atom + "*"), text, 0)
+    #assert(match_end_at(law_compile("{atom}\{{lo},{hi}}"), text, 0) == (run < lo ? -1 : (run < hi ? run : hi)))
+    #assert(match_end_at(law_compile("{atom}\{{lo},}"), text, 0) == (run < lo ? -1 : run))
+    #assert(match_end_at(law_compile("({atom})\{{hi}}"), text, 0) == (run < hi ? -1 : hi))
+}
+
+#law("groups change no match, and tell the parts of it")
+regex_captures(p: _, q: _, t: _) {
+    text = law_text(t)
+    a = law_pattern(law_pick(p, 3, 52))
+    b = law_pattern(law_pick(q, 2, 52))
+    plain = law_compile(a + b)
+    re = law_compile("({a})(?<rest>{b})")
+    at = find_first(plain, text)
+    #assert(find_first(re, text) == at && re.groups == 2 && plain.groups == 0)
+    m = captures(re, text) or {
+        #assert(at < 0)
+        return
+    }
+    #assert(m.start == at && m.end - m.start == match_len(plain, text) && m.text == match_text(plain, text))
+    first = m.span(1) or GroupSpan{start: -1, end: -1}
+    rest = m.span(2) or GroupSpan{start: -1, end: -1}
+    #assert(first.start == m.start && first.end == rest.start && rest.end == m.end)
+    #assert((m.group(1) or "-") + (m.named("rest") or "-") == m.text && m.group(0) == m.text)
+    #assert(is_match(law_compile("^(?:{a})$"), m.group(1) or "") && is_match(law_compile("^(?:{b})$"), m.group(2) or ""))
+    #assert(m.span(3) == none && m.span(-1) == none && m.groups() == [m.group(1), m.group(2)])
+}
+
+#law("captures_all has the matches that are counted, each where a search from the last one finds it")
+regex_captures_all(p: _, t: _) {
+    text = law_text(t)
+    re = law_compile("({law_pattern(law_pick(p, 3, 52))})")
+    hits = captures_all(re, text)
+    #assert(len(hits) == count_matches(re, text))
+    at = 0
+    for hits {
+        for at..it.start { #assert(match_end_at(re, text, it) < 0) }
+        #assert(it.end == match_end_at(re, text, it.start) && it.text == text[it.start..it.end] && it.group(1) == it.text)
+        at = it.end > it.start ? it.end : it.end + 1
+    }
+}
+
+#law("the three ways to replace agree")
+regex_replaces_alike(p: _, t: _, with: str) {
+    text = law_text(t)
+    re = law_compile("({law_pattern(law_pick(p, 3, 52))})")
+    plain = replace_all(re, text, with)
+    #assert(replace_with(re, text, |_| => with) == plain)
+    // A template has two signs for a dollar.
+    template = ""
+    for with { template += it == "$" ? "$$" : it }
+    #assert((replace_template(re, text, template) or "failed") == plain)
+    #assert(replace_with(re, text, |m| => m.text) == text && (replace_template(re, text, "$1") or "failed") == text)
+}
+
+#law("a repeated group tells its last round, and alternatives tell which one matched")
+regex_last_round(t: _) {
+    text = law_text(t)
+    m = captures(law_compile("^(?:(a)|(b)|([1-]))*$"), text) or panic "every text matches"
+    // Behind the last character that the group can take.
+    ends = [-1, -1, -1]
+    for text { ends[it == "a" ? 0 : (it == "b" ? 1 : 2)] = index + 1 }
+    for ends { #assert((m.span(index + 1) or GroupSpan{start: -2, end: -1}).end == it) }
+}

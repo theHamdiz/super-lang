@@ -1,0 +1,113 @@
+//! Laws for `std.game.netcode`: sequence order, acknowledgements against the plain set of packets
+//! that arrived, and the wire format.
+
+/// `n` as a sequence number.
+law_seq(n: i64) : i64 => n & 65535
+
+#law("of two different sequence numbers exactly one is newer, and the distance has its sign")
+netcode_order(a: i64, b: i64) {
+    x = law_seq(a)
+    y = law_seq(b)
+    #assert(seq_more_recent(x, y) == (x != y && !seq_more_recent(y, x)))
+    d = seq_diff(x, y)
+    #assert(d == -seq_diff(y, x) && d >= -32768 && d <= 32768 && law_seq(y + d) == x)
+    #assert((d > 0) == seq_more_recent(x, y))
+}
+
+#law("next and previous undo each other, and next is newer")
+netcode_neighbours(a: i64) {
+    s = law_seq(a)
+    #assert(seq_prev(seq_next(s)) == s && seq_next(seq_prev(s)) == s && seq_diff(seq_next(s), s) == 1)
+    #assert(seq_more_recent(seq_next(s), s) && seq_next(s) >= 0 && seq_next(s) < NET_SEQ_MOD)
+}
+
+#law("a bit is read as shifting would read it")
+netcode_bits(bits: i64, i: i64) {
+    ensure bits >= 0 else { return }
+    #assert(bit_set_at(bits, i) == (i >= 0 && i < 32 && (bits >> (i & 31) & 1) == 1))
+}
+
+#law("a header acknowledges exactly the packets that arrived among the newest and the 32 before it")
+netcode_acks_match_arrivals(start: i64, steps: _) {
+    ep = net_endpoint()
+    seen = []
+    at = law_seq(start)
+    newest = at
+    for steps {
+        // Mostly near the newest, some late, some twice, now and then a jump.
+        at = law_seq(newest + (it & 15) - 7)
+        if (it >> 4 & 15) == 0 { at = law_seq(newest + (it >> 8 & 63)) }
+        if len(seen) == 0 || seq_more_recent(at, newest) { newest = at }
+        fresh = len(seen.keep(it == at)) == 0 && seq_diff(newest, at) <= 32
+        before = ep.received
+        ep = net_on_receive(ep, at)
+        #assert(ep.received == before + if fresh { 1 } else { 0 })
+        seen = arr_push(seen, at)
+    }
+    ensure len(steps) > 0 else {
+        #assert(ep.received == 0 && !net_acked(net_header(ep), 0))
+        return
+    }
+    h = net_header(ep)
+    #assert(h.ack == newest)
+    for 0..80 {
+        seq = law_seq(newest + 20 - it)
+        #assert(net_acked(h, seq) == (len(seen.keep(it == seq)) > 0 && it >= 20 && it <= 52))
+    }
+}
+
+#law("the packets not acknowledged are the sent ones of the window less those that arrived")
+netcode_unacked(lost: i64, count: i64) {
+    n = (count & 63) + 1
+    a = net_endpoint()
+    b = net_endpoint()
+    missing = 0
+    for 0..n {
+        h = net_header(a)
+        #assert(h.seq == it)
+        // The newest always arrives, so that the window of the reply ends there.
+        if (lost >> it & 1) == 0 || it == n - 1 { b = net_on_receive(b, h.seq) } else if it >= n - 32 { missing += 1 }
+        a = net_sent(a)
+    }
+    #assert(a.sent == n && a.local_seq == n && net_unacked(a.local_seq, a.sent, net_header(b)) == missing)
+}
+
+#law("a packed header reads back, and with any byte changed it is refused")
+netcode_wire(a: i64, b: i64, bits: i64, at: i64, by: i64) {
+    h = PacketHeader.{seq: law_seq(a), ack: law_seq(b), ack_bits: bits & 4294967295}
+    wire = net_pack(h)
+    #assert(len(wire) == NET_HEADER_BYTES && len(wire.keep(it < 0 || it > 255)) == 0)
+    back = net_unpack(arr_push(wire, 9)) or err { panic "{err}" }
+    #assert(back.seq == h.seq && back.ack == h.ack && back.ack_bits == h.ack_bits)
+    i = law_seq(at) % 12
+    #assert_err(net_unpack(arr_set(wire, i, (wire[i] + 1 + law_seq(by) % 255) & 255)))
+    #assert_err(net_unpack(wire[0..i]))
+}
+
+#law("the checksum is the two running sums of its definition")
+netcode_checksum(xs: _) {
+    data = xs.map(it & 255)
+    n = len(data)
+    a = 1
+    b = n
+    for data {
+        a += it
+        b += it * (n - index)
+    }
+    #assert(net_adler32(data) == b % 65521 * 65536 + a % 65521)
+    // "Wikipedia"
+    #assert(net_adler32([87, 105, 107, 105, 112, 101, 100, 105, 97]) == 0x11E60398)
+}
+
+#law("the smoothed round trip lies between the old value and the sample, and loss is a share")
+netcode_statistics(a: i64, b: i64) {
+    rtt = law_seq(a) / 8.0
+    sample = law_seq(b) / 8.0
+    got = net_rtt_update(rtt, sample)
+    low = rtt < sample ? rtt : sample
+    high = rtt < sample ? sample : rtt
+    #assert(got >= low && got <= high && (rtt > 0.0 || got == sample))
+    acked = law_seq(a) % (law_seq(b) + 1)
+    loss = net_loss_pct(law_seq(b), acked)
+    #assert(loss >= 0.0 && loss <= 100.0 && (loss == 0.0) == (acked == law_seq(b)))
+}

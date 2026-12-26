@@ -1,0 +1,338 @@
+//! std.sec.jwt — JSON Web Tokens signed with HMAC-SHA256 (HS256)
+//!
+//! Import with:
+//!   use std.sec.jwt
+//!
+//! Then:  token = jwt_make("s3cret", "user-42", now, now + 3600)
+//!        res = jwt_verify("s3cret", token, now)
+//!        ensure res.valid else { return http.unauthorized(res.reason) }
+//!        res.sub                                   // "user-42"
+//!
+//! Tokens are `base64url(header).base64url(payload).base64url(HMAC-SHA256)`.
+//! Verification is strict: only `alg: HS256` is accepted (`none` and every other
+//! algorithm are rejected before any signature work), as is a header with `crit`; the
+//! signature is compared in constant time and checked *before* the claims are trusted, then
+//! `exp`, `nbf`, `iss` and `aud` are enforced. A name that occurs twice makes a header or
+//! payload invalid, because another reader might see the other value. Time is always passed in
+//! (`now`, unix seconds), so every path is deterministic in tests.
+//!
+//! Reasons returned by `jwt_verify*`:
+//!   "ok" "no_secret" "malformed" "bad_header" "unsupported_alg" "bad_signature"
+//!   "bad_payload" "expired" "not_yet_valid" "bad_issuer" "bad_audience"
+
+use std.core.str
+use std.fmt.json
+use std.sec.crypto
+use std.sec.encoding
+use std.sec.sha2
+
+/// `JWT_HEADER` is `"\{\"alg\":\"HS256\",\"typ\":\"JWT\"\}"`.
++JWT_HEADER = "\{\"alg\":\"HS256\",\"typ\":\"JWT\"\}"
+
+/// `JwtResult` is a checked JWT. Every claim is empty unless `valid` is true.
++JwtResult = {
+    /// True when the token may be trusted. Defaults to `false`.
+    valid: bool = false
+    /// Why not, or `"ok"`. Defaults to `"malformed"`.
+    reason: str = "malformed"
+    /// The claims as JSON text; see `jwt_claim_str`. Defaults to `""`.
+    payload: str = ""
+    /// Subject. Defaults to `""`.
+    sub: str = ""
+    /// Issuer. Defaults to `""`.
+    iss: str = ""
+    /// Audience when the token names one; empty for a list. Defaults to `""`.
+    aud: str = ""
+    /// Issued at, unix seconds. Defaults to `0`.
+    iat: i64 = 0
+    /// Not valid before, unix seconds. Defaults to `0`.
+    nbf: i64 = 0
+    /// Expires at, unix seconds. Defaults to `0`.
+    exp: i64 = 0
+}
+
+// --- parts of a token --------------------------------------------------------------------
+
+/// Text of one token part, or fail. The other base64 alphabet and padding are not allowed here.
+jwt_part(part: str) : str! {
+    ensure !contains(part, "+") && !contains(part, "/") && !contains(part, "=") else {
+        fail "jwt: not base64url"
+    }
+    base64_decode(part)
+}
+
+/// True for a JSON object in which no name occurs twice.
+jwt_is_object(text: str) : bool {
+    ensure json_valid(text) && json_type(text) == "object" else { return false }
+    names = json_object_keys(text)
+    for names {
+        name = it
+        i = index
+        for 0..i {
+            if names[it] == name { return false }
+        }
+    }
+    true
+}
+
+/// The claim `key` as unix seconds, 0 when absent; fails unless it is a number. A fraction is
+/// rounded up, which decides like the exact value for a `now` in whole seconds.
+jwt_time(claims: str, key: str) : i64! {
+    raw = json_get_raw_or(claims, key, "0")
+    whole = json_parse_int(raw) or none
+    if whole != none { return whole }
+    t = json_parse_float(raw) or 1.0e300
+    ensure t > -1.0e15 && t < 1.0e15 else { fail "jwt: {key} is not a time" }
+    host.sys_to_int(host.sys_ceil(t))
+}
+
+/// True when the `aud` claim is `want`, or a list that holds it.
+jwt_for(claims: str, want: str) : bool {
+    if (json_get_str(claims, "aud") or "") == want { return true }
+    for json_array_items(json_get_raw_or(claims, "aud", "")) {
+        if json_type(it) == "string" && json_unescape(byte_slice(it, 1, byte_len(it) - 1)) == want { return true }
+    }
+    false
+}
+
+// --- signing -------------------------------------------------------------------------------
+
+/// Third part of the token whose first two are `signing_input`.
+jwt_mac(secret: str, signing_input: str) : str {
+    base64url_encode_bytes(sha2_hmac(host.sys_str_to_bytes(secret), host.sys_str_to_bytes(signing_input)))
+}
+
+/// Sign an arbitrary JSON payload text.
++jwt_sign(secret: str, payload_json: str) : str {
+    input = base64url_encode(JWT_HEADER) + "." + base64url_encode(payload_json)
+    input + "." + jwt_mac(secret, input)
+}
+
+/// Standard claims: sub, iat, exp.
++jwt_make(secret: str, sub: str, iat: i64, exp: i64) : str {
+    claims = "\{\"sub\":" + json_quote(sub) + ",\"iat\":{iat},\"exp\":{exp}\}"
+    jwt_sign(secret, claims)
+}
+
+/// Standard claims plus issuer and audience.
++jwt_make_full(secret: str, sub: str, iss: str, aud: str, iat: i64, exp: i64) : str {
+    claims = "\{\"sub\":" + json_quote(sub) + ",\"iss\":" + json_quote(iss) + ",\"aud\":" + json_quote(aud) + ",\"iat\":{iat},\"exp\":{exp}\}"
+    jwt_sign(secret, claims)
+}
+
+/// Payload JSON without verifying anything (for logging / routing only).
++jwt_peek(token: str) : str {
+    parts = split(token, ".")
+    ensure len(parts) == 3 else { return "" }
+    jwt_part(parts[1]) or ""
+}
+
+// --- verifying -----------------------------------------------------------------------------
+
+/// The answer for a refused token.
+jwt_refused(reason: str) : JwtResult => JwtResult.{reason}
+
+/// Full verification. `leeway` seconds of clock skew are tolerated; non-empty
+/// `want_iss` / `want_aud` must match the token's `iss` / `aud`. An empty `secret` accepts no
+/// token, because that is what a missing setting looks like.
++jwt_verify_with(secret: str, token: str, now: i64, leeway: i64, want_iss: str, want_aud: str) : JwtResult {
+    ensure secret != "" else { return jwt_refused("no_secret") }
+    parts = split(token, ".")
+    ensure len(parts) == 3 else { return jwt_refused("malformed") }
+    ensure parts[0] != "" && parts[1] != "" && parts[2] != "" else { return jwt_refused("malformed") }
+    head = jwt_part(parts[0]) or ""
+    ensure jwt_is_object(head) && json_get_raw_or(head, "crit", "") == "" else { return jwt_refused("bad_header") }
+    ensure (json_get_str(head, "alg") or "") == "HS256" else { return jwt_refused("unsupported_alg") }
+    ensure ct_eq(parts[2], jwt_mac(secret, parts[0] + "." + parts[1])) else { return jwt_refused("bad_signature") }
+    claims = jwt_part(parts[1]) or ""
+    ensure jwt_is_object(claims) else { return jwt_refused("bad_payload") }
+    exp = jwt_time(claims, "exp") or err { return jwt_refused("bad_payload") }
+    nbf = jwt_time(claims, "nbf") or err { return jwt_refused("bad_payload") }
+    iat = jwt_time(claims, "iat") or err { return jwt_refused("bad_payload") }
+    if json_get_raw_or(claims, "exp", "") != "" && now - leeway >= exp { return jwt_refused("expired") }
+    if json_get_raw_or(claims, "nbf", "") != "" && now + leeway < nbf { return jwt_refused("not_yet_valid") }
+    iss = json_get_str(claims, "iss") or ""
+    if want_iss != "" && iss != want_iss { return jwt_refused("bad_issuer") }
+    if want_aud != "" && !jwt_for(claims, want_aud) { return jwt_refused("bad_audience") }
+    JwtResult.{
+        valid: true,
+        reason: "ok",
+        payload: claims,
+        sub: json_get_str(claims, "sub") or "",
+        iss,
+        aud: json_get_str(claims, "aud") or "",
+        iat,
+        nbf,
+        exp,
+    }
+}
+
+/// `jwt_verify_with` without leeway, issuer or audience.
++jwt_verify(secret: str, token: str, now: i64) : JwtResult => jwt_verify_with(secret, token, now, 0, "", "")
+
+/// Text claim `key` of a payload, `""` when absent or not text.
++jwt_claim_str(payload: str, key: str) : str => json_get_str(payload, key) or ""
+
+/// Integer claim `key` of a payload, `dflt` when absent or not an integer.
++jwt_claim_int(payload: str, key: str, dflt: i64) : i64 => json_get_int(payload, key) or dflt
+
+// --- tests ---------------------------------------------------------------------------------
+
+/// Test that jwt.io reference token.
+test "jwt.io reference token" {
+    payload = "\{\"sub\":\"1234567890\",\"name\":\"John Doe\",\"iat\":1516239022\}"
+    token = jwt_sign("your-256-bit-secret", payload)
+    assert_eq(token, "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c")
+    res = jwt_verify("your-256-bit-secret", token, 1516239100)
+    #assert(res.valid)
+    assert_eq(res.sub, "1234567890")
+    assert_eq(res.iat, 1516239022)
+    assert_eq(jwt_claim_str(res.payload, "name"), "John Doe")
+    assert_eq(jwt_peek(token), payload)
+}
+
+/// Test that make and verify.
+test "make and verify" {
+    token = jwt_make("s3cret", "user-42", 1000, 4600)
+    res = jwt_verify("s3cret", token, 2000)
+    #assert(res.valid)
+    assert_eq(res.reason, "ok")
+    assert_eq(res.sub, "user-42")
+    assert_eq(res.iat, 1000)
+    assert_eq(res.exp, 4600)
+    assert_eq(jwt_claim_int(res.payload, "exp", 0), 4600)
+}
+
+/// Test that wrong secret is a bad signature.
+test "wrong secret is a bad signature" {
+    token = jwt_make("s3cret", "u", 0, 100)
+    res = jwt_verify("other", token, 1)
+    #assert(!(res.valid))
+    assert_eq(res.reason, "bad_signature")
+    assert_eq(res.sub, "")
+}
+
+/// Test that tampered payload and signature are rejected.
+test "tampered payload and signature are rejected" {
+    token = jwt_make("k", "alice", 0, 1000)
+    parts = split(token, ".")
+    forged_body = base64url_encode("\{\"sub\":\"root\",\"iat\":0,\"exp\":1000\}")
+    forged = parts[0] + "." + forged_body + "." + parts[2]
+    assert_eq(jwt_verify("k", forged, 1).reason, "bad_signature")
+    bad_sig = parts[0] + "." + parts[1] + "." + "AAAA"
+    assert_eq(jwt_verify("k", bad_sig, 1).reason, "bad_signature")
+    #assert(jwt_verify("k", token, 1).valid)
+}
+
+/// Test that alg none and foreign algorithms are refused.
+test "alg none and foreign algorithms are refused" {
+    none_head = base64url_encode("\{\"alg\":\"none\",\"typ\":\"JWT\"\}")
+    body = base64url_encode("\{\"sub\":\"root\"\}")
+    assert_eq(jwt_verify("k", none_head + "." + body + ".x", 1).reason, "unsupported_alg")
+    rs_head = base64url_encode("\{\"alg\":\"RS256\"\}")
+    assert_eq(jwt_verify("k", rs_head + "." + body + ".x", 1).reason, "unsupported_alg")
+    lower = base64url_encode("\{\"alg\":\"hs256\"\}")
+    assert_eq(jwt_verify("k", lower + "." + body + ".x", 1).reason, "unsupported_alg")
+}
+
+/// Test that malformed tokens.
+test "malformed tokens" {
+    assert_eq(jwt_verify("k", "", 1).reason, "malformed")
+    assert_eq(jwt_verify("k", "a.b", 1).reason, "malformed")
+    assert_eq(jwt_verify("k", "a.b.c.d", 1).reason, "malformed")
+    assert_eq(jwt_verify("k", "..", 1).reason, "malformed")
+    assert_eq(jwt_verify("k", "!!!.b.c", 1).reason, "bad_header")
+    head = base64url_encode("not json")
+    assert_eq(jwt_verify("k", head + ".YQ.c", 1).reason, "bad_header")
+    assert_eq(jwt_peek("nonsense"), "")
+}
+
+/// Test that payload must be a JSON object.
+test "payload must be a JSON object" {
+    token = jwt_sign("k", "[1,2,3]")
+    assert_eq(jwt_verify("k", token, 1).reason, "bad_payload")
+    token2 = jwt_sign("k", "not json at all")
+    assert_eq(jwt_verify("k", token2, 1).reason, "bad_payload")
+}
+
+/// Test that expiry and not-before windows.
+test "expiry and not-before windows" {
+    token = jwt_make("k", "u", 100, 200)
+    #assert(jwt_verify("k", token, 150).valid)
+    #assert(jwt_verify("k", token, 199).valid)
+    assert_eq(jwt_verify("k", token, 200).reason, "expired")
+    assert_eq(jwt_verify("k", token, 5000).reason, "expired")
+    nbf = jwt_sign("k", "\{\"sub\":\"u\",\"nbf\":500\}")
+    assert_eq(jwt_verify("k", nbf, 499).reason, "not_yet_valid")
+    #assert(jwt_verify("k", nbf, 500).valid)
+    forever = jwt_sign("k", "\{\"sub\":\"u\"\}")
+    #assert(jwt_verify("k", forever, 99999999).valid)
+}
+
+/// Test that clock skew leeway.
+test "clock skew leeway" {
+    token = jwt_make("k", "u", 100, 200)
+    #assert(jwt_verify_with("k", token, 205, 10, "", "").valid)
+    assert_eq(jwt_verify_with("k", token, 210, 10, "", "").reason, "expired")
+    nbf = jwt_sign("k", "\{\"nbf\":500\}")
+    #assert(jwt_verify_with("k", nbf, 492, 10, "", "").valid)
+    assert_eq(jwt_verify_with("k", nbf, 489, 10, "", "").reason, "not_yet_valid")
+}
+
+/// Test that issuer and audience checks.
+test "issuer and audience checks" {
+    token = jwt_make_full("k", "u", "auth.sr.dev", "api", 0, 1000)
+    ok = jwt_verify_with("k", token, 1, 0, "auth.sr.dev", "api")
+    #assert(ok.valid)
+    assert_eq(ok.iss, "auth.sr.dev")
+    assert_eq(ok.aud, "api")
+    assert_eq(jwt_verify_with("k", token, 1, 0, "evil", "api").reason, "bad_issuer")
+    assert_eq(jwt_verify_with("k", token, 1, 0, "auth.sr.dev", "web").reason, "bad_audience")
+    #assert(jwt_verify_with("k", token, 1, 0, "", "").valid)
+    plain = jwt_make("k", "u", 0, 1000)
+    assert_eq(jwt_verify_with("k", plain, 1, 0, "auth.sr.dev", "").reason, "bad_issuer")
+}
+
+/// Test that special characters in claims survive signing.
+test "special characters in claims survive signing" {
+    token = jwt_make("k", "na\"me\\ é", 0, 100)
+    res = jwt_verify("k", token, 1)
+    #assert(res.valid)
+    assert_eq(res.sub, "na\"me\\ é")
+}
+
+/// Test that tokens are deterministic for fixed inputs.
+test "tokens are deterministic for fixed inputs" {
+    a = jwt_make("k", "u", 1, 2)
+    b = jwt_make("k", "u", 1, 2)
+    assert_eq(a, b)
+    #assert(jwt_make("k", "u", 1, 3) != a)
+    assert_eq(len(split(a, ".")), 3)
+}
+
+/// Test that claims which readers could take differently are refused.
+test "ambiguous payloads and headers are refused" {
+    for ["\{\"sub\":\"a\",\"sub\":\"b\"\}", "\{\"sub\":\"a\",\}", "\{\"exp\":\"9999\"\}", "\{\"nbf\":\"9999\"\}", "\{\"nbf\":null\}", "\{\"exp\":1e300\}", "\{\"sub\":abc\}", "\{\"x\":[1\}\}"] {
+        assert_eq(jwt_verify("k", jwt_sign("k", it), 1).reason, "bad_payload")
+    }
+    for ["\{\"alg\":\"none\",\"alg\":\"HS256\"\}", "\{\"alg\":\"HS256\",\"crit\":[\"b64\"],\"b64\":false\}"] {
+        input = base64url_encode(it) + "." + base64url_encode("\{\}")
+        assert_eq(jwt_verify("k", input + "." + jwt_mac("k", input), 1).reason, "bad_header")
+    }
+}
+
+/// Test that an unset secret does not accept what anybody can sign.
+test "an empty secret accepts nothing" {
+    assert_eq(jwt_verify("", jwt_make("", "root", 0, 100), 1).reason, "no_secret")
+}
+
+/// Test that fractional times, far times and audience lists are read as RFC 7519 has them.
+test "times and audiences" {
+    t = jwt_sign("k", "\{\"exp\":100.5,\"aud\":[\"web\",\"a\\u0070i\"]\}")
+    #assert(jwt_verify("k", t, 100).valid)
+    assert_eq(jwt_verify("k", t, 101).reason, "expired")
+    #assert(jwt_verify_with("k", t, 1, 0, "", "api").valid)
+    assert_eq(jwt_verify_with("k", t, 1, 0, "", "ap").reason, "bad_audience")
+    far = jwt_make("k", "u", 0, 9223372036854775807)
+    #assert(jwt_verify_with("k", far, 1, 60, "", "").valid)
+}

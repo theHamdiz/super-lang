@@ -1,0 +1,398 @@
+//! std.math.stats — descriptive statistics over contiguous f64 slices
+//!
+//! Import with:
+//!   use std.math.stats
+//!
+//!   xs = [1.0, 2.0, 3.0, 4.0, 5.0]
+//!   assert_eq(mean(xs), 3.0)
+//!   p95 = percentile(xs, 0.95)
+//!
+//! Streaming reductions (`sum`, `mean`, `variance`) are O(n) time / O(1) space
+//! via Iterable pipelines / Welford. Order statistics (`median`, `quantile`,
+//! `percentile`) require a contiguous indexable slice and use in-place
+//! selection (introselect) — they are not available on unsized streams.
+//!
+//! `sum_exact` and `stddev_exact` calculate without rounding and round once at the end, so the order
+//! of the samples does not matter. They are slower and meant for short lists, such as the times of
+//! a few runs.
+
+use std.math.rational
+
+/// Spread, relative to the mean, below which values count as equal: rounding alone causes as much.
++ST_EPS = 0.00000000000001
+
+/// True when values with mean `mu` and standard deviation `sd` really differ.
+st_varies(sd: f64, mu: f64) : bool => sd > ST_EPS * host.sys_abs(mu)
+
+/// Number of elements in `a`.
++st_len(a: _) : i64 => host.sys_arr_len(a)
+
+/// Sum of samples in `a` (Iterable.sum pipeline).
++st_sum(a: _) : f64 => a.sum()
+
+/// Arithmetic mean via Welford (single pass, O(n) time, O(1) space).
++mean(a: _) : f64 {
+    n = st_len(a)
+    ensure n > 0 else { return 0.0 }
+    a.mean()
+}
+
+/// Lesser of samples in `a`.
++st_min(a: _) : f64 {
+    n = st_len(a)
+    ensure n > 0 else { return 0.0 }
+    a.min()
+}
+
+/// Greater of samples in `a`.
++st_max(a: _) : f64 {
+    n = st_len(a)
+    ensure n > 0 else { return 0.0 }
+    a.max()
+}
+
+/// Same as `st_max - st_min`.
++st_range(a: _) : f64 => st_max(a) - st_min(a)
+
+/// Population variance via Welford (single pass).
++variance(a: _) : f64 {
+    n = st_len(a)
+    ensure n > 0 else { return 0.0 }
+    a.variance()
+}
+
+/// Sample variance (Bessel's correction) via one Welford pass.
++sample_var(a: _) : f64 {
+    n = st_len(a)
+    ensure n > 1 else { return 0.0 }
+    // Welford M2 / (n-1): reuse pipeline variance * n / (n-1)
+    variance(a) * host.sys_to_float(n) / host.sys_to_float(n - 1)
+}
+
+/// Stddev of the samples in `a`.
++stddev(a: _) : f64 => host.sys_sqrt(variance(a))
+/// Sample stddev of the samples in `a`.
++sample_stddev(a: _) : f64 => host.sys_sqrt(sample_var(a))
+
+/// The samples as fractions, or none when one of them is not finite.
+st_fractions(a: _) : [Rational]? {
+    out: [Rational] = []
+    for a { @out.push(Rational.from_f64(it) or return none) }
+    out
+}
+
+/// The float nearest to the exact sum of the samples in `a`. NaN when one of them is not finite.
++sum_exact(a: _) : f64 {
+    parts = st_fractions(a) or return 0.0 / 0.0
+    total = Rational.zero()
+    for parts { total = total + it }
+    total.to_f64()
+}
+
+/// The float nearest to the exact population standard deviation of the samples in `a`: 0 for none,
+/// NaN when one of them is not finite.
++stddev_exact(a: _) : f64 {
+    n = st_len(a)
+    ensure n > 0 else { return 0.0 }
+    parts = st_fractions(a) or return 0.0 / 0.0
+    total, squares = Rational.zero(), Rational.zero()
+    for parts {
+        total = total + it
+        squares = squares + it * it
+    }
+    count = Rational.of(n, 1)
+    ((count * squares - total * total) / (count * count)).sqrt_f64() or 0.0
+}
+
+/// Sum of the samples in `a` with the rounding errors added up on the side (Neumaier): nearly as good
+/// as `sum_exact` and much faster.
++sum_compensated(a: _) : f64 {
+    total, lost = 0.0, 0.0
+    for a {
+        x: f64 = it
+        next = total + x
+        if host.sys_abs(total) >= host.sys_abs(x) { lost += (total - next) + x } else { lost += (x - next) + total }
+        total = next
+    }
+    // An infinite sum has no error to add.
+    if lost - lost == 0.0 { total + lost } else { total }
+}
+
+/// Copy of `a` into a fresh buffer (selection mutates the copy).
++st_copy(a: _) {
+    out = []
+    for a { out = host.sys_arr_push(out, it) }
+    out
+}
+
+/// The middle one of three values.
+st_mid3(a: f64, b: f64, c: f64) : f64 => a < b ? (b < c ? b : (a < c ? c : a)) : (a < c ? a : (b < c ? c : b))
+
+/// The median of the medians of five in `s[lo..=hi]`: at least three tenths of the values are on
+/// either side of it.
+st_mid_of_mids(s: _, lo: i64, hi: i64) : f64 {
+    mids = []
+    at = lo
+    while at + 4 <= hi {
+        five = [s[at], s[at + 1], s[at + 2], s[at + 3], s[at + 4]]
+        for i in 1..5 {
+            j = i
+            while j > 0 && five[j] < five[j - 1] {
+                t = five[j]
+                five[j] = five[j - 1]
+                five[j - 1] = t
+                j -= 1
+            }
+        }
+        @mids.push(five[2])
+        at += 5
+    }
+    st_select_value(mids, len(mids) / 2)
+}
+
+/// k-th smallest value (0-based), found by splitting the values around a pivot into smaller, equal and
+/// larger ones and going on in one part. Contiguous slices only.
+///
+/// O(n) time on average, and O(n log n) for any order of the values and any number of equal ones: when
+/// the quick choice of pivots goes wrong too often, a careful one takes over.
++st_select_value(a: _, k: i64) : f64 {
+    n = st_len(a)
+    ensure n > 0 && k >= 0 && k < n else { return 0.0 }
+    s = st_copy(a)
+    lo = 0
+    hi = n - 1
+    // Twice the rounds that halving takes.
+    quick = 2
+    left = n
+    while left > 1 {
+        left = left / 2
+        quick += 2
+    }
+    while lo < hi {
+        pivot = if quick > 0 || hi - lo < 5 { st_mid3(s[lo], s[lo + (hi - lo) / 2], s[hi]) } else { st_mid_of_mids(s, lo, hi) }
+        quick -= 1
+        // s[lo..below] < pivot, s[below..i] equal to it, s[above + 1..=hi] > pivot.
+        below = lo
+        above = hi
+        i = lo
+        while i <= above {
+            v = s[i]
+            if v < pivot {
+                s[i] = s[below]
+                s[below] = v
+                below += 1
+                i += 1
+            } else if v > pivot {
+                s[i] = s[above]
+                s[above] = v
+                above -= 1
+            } else {
+                i += 1
+            }
+        }
+        if k < below {
+            hi = below - 1
+        } else if k > above {
+            lo = above + 1
+        } else {
+            return s[k]
+        }
+    }
+    s[k]
+}
+
+/// Median via introselect on a working copy (contiguous slices only).
++median(a: _) : f64 {
+    n = st_len(a)
+    ensure n > 0 else { return 0.0 }
+    mid = n / 2
+    if n % 2 == 1 { return st_select_value(a, mid) }
+    low = st_select_value(a, mid - 1)
+    upper = st_select_value(a, mid)
+    return (low + upper) * 0.5
+}
+
+/// Linear-interpolated percentile; p in [0, 1]. Uses selection, not full sort.
++percentile(a: _, p: f64) : f64 {
+    n = st_len(a)
+    ensure n > 0 else { return 0.0 }
+    if p <= 0.0 { return st_select_value(a, 0) }
+    if p >= 1.0 { return st_select_value(a, n - 1) }
+    pos = p * host.sys_to_float(n - 1)
+    lo_i = host.sys_to_int(host.sys_floor(pos))
+    hi_i = lo_i + 1
+    lo_v = st_select_value(a, lo_i)
+    if hi_i >= n { return lo_v }
+    hi_v = st_select_value(a, hi_i)
+    t = pos - host.sys_to_float(lo_i)
+    lo_v + (hi_v - lo_v) * t
+}
+
+/// Same as `percentile`.
++quantile(a: _, q: f64) : f64 => percentile(a, q)
+
+/// Pearson correlation; returns 0 when variance is zero.
++correlation(xs: _, ys: _) : f64 {
+    n = st_len(xs)
+    ensure n > 0 && n == st_len(ys) else { return 0.0 }
+    mx = mean(xs)
+    my = mean(ys)
+    num = 0.0
+    dx = 0.0
+    dy = 0.0
+    for 0..n {
+        i = it
+        ax = xs[i] - mx
+        ay = ys[i] - my
+        num += ax * ay
+        dx += ax * ax
+        dy += ay * ay
+    }
+    count = host.sys_to_float(n)
+    ensure st_varies(host.sys_sqrt(dx / count), mx) && st_varies(host.sys_sqrt(dy / count), my) else { return 0.0 }
+    r = num / (host.sys_sqrt(dx) * host.sys_sqrt(dy))
+    // Rounding may lead just past the ends.
+    if r > 1.0 { return 1.0 }
+    if r < -1.0 { return -1.0 }
+    r
+}
+
+/// `Histogram` counts samples that fall into successive edges.
++Histogram = {
+    /// Edges on `Histogram`. Defaults to `[]`.
+    edges: _ = []
+    /// Counts on `Histogram`. Defaults to `[]`.
+    counts: _ = []
+
+    /// Build equal-width bins over [lo, hi) with `bins` buckets (+ overflow in last).
+    equal_width(a: _, bins: i64, lo: f64, hi: f64) : Histogram {
+        ensure bins > 0 && hi > lo else { return Histogram.{edges: [], counts: []} }
+        width = (hi - lo) / host.sys_to_float(bins)
+        edges = []
+        counts = []
+        for 0..bins { edges = host.sys_arr_push(edges, lo + host.sys_to_float(it) * width) }
+        edges = host.sys_arr_push(edges, hi)
+        for 0..bins { counts = host.sys_arr_push(counts, 0) }
+        for a {
+            x = it
+            idx = 0
+            if x >= hi { idx = bins - 1 }
+            if x > lo && x < hi {
+                idx = host.sys_to_int(host.sys_floor((x - lo) / width))
+                // The division may round to the bin next door.
+                if idx >= bins || x < edges[idx] { idx -= 1 }
+                if x >= edges[idx + 1] { idx += 1 }
+            }
+            counts = host.sys_arr_set(counts, idx, counts[idx] + 1)
+        }
+        Histogram.{edges, counts}
+    }
+
+    /// Total on this `Histogram`. Returns `i64`.
+    total(self) : i64 => self.counts.sum()
+}
+
+/// Zscore (`a`).
++zscore(a: _) {
+    mu = mean(a)
+    sd = sample_stddev(a)
+    out = []
+    ensure st_varies(sd, mu) else {
+        for a { out = host.sys_arr_push(out, 0.0) }
+        return out
+    }
+    for a { out = host.sys_arr_push(out, (it - mu) / sd) }
+    out
+}
+
+/// Test that mean median variance.
+test "mean median variance" {
+    xs = [1.0, 2.0, 3.0, 4.0, 5.0]
+    assert_eq(mean(xs), 3.0)
+    assert_eq(median(xs), 3.0)
+    assert_eq(st_min(xs), 1.0)
+    assert_eq(st_max(xs), 5.0)
+    #assert(host.sys_abs(variance(xs) - 2.0) < 0.0001)
+    #assert(host.sys_abs(sample_var(xs) - 2.5) < 0.0001)
+    #assert(host.sys_abs(stddev(xs) - host.sys_sqrt(2.0)) < 0.0001)
+}
+
+/// Test that the unit of the values does not matter, and that equal values have no spread.
+test "small and equal values" {
+    xs = [1.0e-9, 2.0e-9, 3.0e-9, 5.0e-9]
+    ys = [-2.0e-9, -4.0e-9, -6.0e-9, -10.0e-9]
+    #assert(host.sys_abs(correlation(xs, ys) + 1.0) < 1.0e-12)
+    #assert(host.sys_abs(zscore(xs)[3] - 1.3174651) < 1.0e-6)
+    assert_eq(correlation([0.1, 0.1, 0.1], [1.0, 2.0, 3.0]), 0.0)
+    assert_eq(zscore([0.1, 0.1, 0.1]), [0.0, 0.0, 0.0])
+}
+
+/// Test that a value on an edge belongs to the bin that starts there.
+test "histogram edges" {
+    h = Histogram.equal_width([], 49, 0.0, 4.9)
+    full = Histogram.equal_width(h.edges, 49, 0.0, 4.9)
+    for 0..48 { assert_eq(full.counts[it], 1) }
+    assert_eq(full.counts[48], 2)
+    assert_eq(Histogram.equal_width([-1.0, 9.0], 2, 0.0, 1.0).counts, [1, 1])
+}
+
+/// Test that percentile correlation histogram.
+test "percentile correlation histogram" {
+    xs = [1.0, 2.0, 3.0, 4.0, 5.0]
+    #assert(host.sys_abs(percentile(xs, 0.0) - 1.0) < 0.0001)
+    #assert(host.sys_abs(percentile(xs, 1.0) - 5.0) < 0.0001)
+    #assert(host.sys_abs(percentile(xs, 0.5) - 3.0) < 0.0001)
+    ys = [2.0, 4.0, 6.0, 8.0, 10.0]
+    #assert(host.sys_abs(correlation(xs, ys) - 1.0) < 0.0001)
+    h = Histogram.equal_width(xs, 5, 1.0, 6.0)
+    assert_eq(h.total(), 5)
+    z = zscore(xs)
+    assert_eq(host.sys_arr_len(z), 5)
+}
+
+test "selection stays quick for equal values and for an order that misleads it" {
+    n = 20000
+    same = host.sys_arr_new(n, 1.5)
+    start = host.sys_mono_ns()
+    assert_eq(median(same), 1.5)
+    // Two values, then the order that makes the middle of three the second smallest each time.
+    two = []
+    hard = []
+    for 0..n {
+        @two.push(it % 2 == 0 ? 0.0 : 1.0)
+        @hard.push(0.0)
+    }
+    half = n / 2
+    for 1..(half + 1) {
+        x = host.sys_to_float(it)
+        if it % 2 == 1 {
+            hard[it - 1] = x
+            hard[it] = host.sys_to_float(half) + x
+        }
+        hard[half + it - 1] = 2.0 * x
+    }
+    assert_eq(st_select_value(two, half - 1), 0.0)
+    assert_eq(st_select_value(two, half), 1.0)
+    for k in [0, 1, half, n - 2, n - 1] { #assert(st_select_value(hard, k) >= 1.0) }
+    assert_eq(st_select_value(hard, 0), 1.0)
+    assert_eq(st_select_value(hard, n - 1), host.sys_to_float(n))
+    // Comparing every pair would take minutes.
+    #assert(host.sys_mono_ns() - start < 20000000000)
+}
+
+test "exact sums and deviations" {
+    assert_eq(sum_exact([1.0e16, 1.0, -1.0e16]), 1.0)
+    assert_eq(sum_exact([0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1]), 1.0)
+    assert_eq(sum_exact([]), 0.0)
+    assert_eq(stddev_exact([1.5, 2.5, 2.5, 2.75, 3.25, 4.75]), 0.986893273527251)
+    assert_eq(stddev_exact([0.1, 0.1, 0.1]), 0.0)
+    assert_eq(stddev_exact([]), 0.0)
+    #assert(sum_exact([1.0, 1.0 / 0.0]) != sum_exact([1.0]))
+}
+
+test "compensated sums keep small samples" {
+    assert_eq(sum_compensated([1.0e16, 1.0, -1.0e16]), 1.0)
+    assert_eq(sum_compensated([1, 2.5]), 3.5)
+    assert_eq(sum_compensated([]), 0.0)
+    assert_eq(sum_compensated([1.0 / 0.0, 1.0]), 1.0 / 0.0)
+}

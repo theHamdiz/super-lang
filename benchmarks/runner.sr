@@ -1,0 +1,173 @@
+//! Super's benchmark suite: 20 algorithms in C, Super (native and JIT), JavaScript, Kotlin, Lua,
+//! Python, Julia, Rust and Zig.
+//!
+//!     super run benchmarks/runner.sr                       # the whole suite
+//!     super run benchmarks/runner.sr -- --only 01_nbody    # one algorithm
+//!     super run benchmarks/runner.sr -- --rescore          # new scores from results.json
+//!     super run benchmarks/runner.sr -- --reaggregate      # new averages from the recorded runs
+//!
+//! Every program prints `CHECKSUM=<value>`. When the one in Super fails its gate, the algorithm is
+//! skipped for all languages; the gate also keeps LAW-BENCH-001 and LAW-BENCH-002.
+//!
+//! `--warm N`, `--timed N` and `--estimator median|trimmed_mean|mean` change the protocol, as do
+//! `SUPER_BENCH_WARM`, `SUPER_BENCH_TIMED`, `SUPER_BENCH_ESTIMATOR`, `SUPER_BENCH_TRIM` and
+//! `SUPER_BENCH_CI_Z`. `SUPER_BENCH_JULIA_WARM` is the number of warm-ups inside Julia.
+
+use harness.command
+use harness.measure
+use harness.protocol
+use harness.scoring
+use harness.summary
+use report.site
+use std.core.str
+use std.fmt.json
+use std.io.stdio
+use std.sys.cli
+use std.sys.fs
+use std.sys.path
+
++main() : i64 {
+    args: [str] = cli_args().skip(1)
+    root = suite_dir()
+    // The words work without the dashes too.
+    done = when strip_prefix(args.first() or "", "--") {
+        "rescore" => rescore(root)
+        "reaggregate" => reaggregate(root, args.skip(1))
+        else => measure_suite(root, args)
+    }
+    _ = done or err {
+        _ = eprintln("{err}")
+        return 1
+    }
+    0
+}
+
+/// Run the suite, or the algorithms that `args` name, and write everything.
+measure_suite(root: str, args: [str]) : bool! {
+    protocol = Protocol.from_env() or err { fail err }
+    rest = @protocol.apply_cli(args) or err { fail err }
+    only = parse_only_algos(rest) or err { fail err }
+    previous = previous_run(root)
+    report = run_suite(root, only, protocol)
+    results = path_join(root, "results.json")
+    if len(only) > 0 { @keep_other_algorithms(@report, read_json(results) or Json.Null) }
+    @attach_run_comparison(@report, previous, protocol)
+    @attach_composite_scores(@report, protocol)
+    text = write_results(root, results, report, protocol) or err { fail err }
+    print("\nWrote {results}")
+    print("Wrote {markdown_path(root)}")
+    print(winner_line(report))
+    page = write_page(root, text) or err { fail err }
+    print("Wrote {page}")
+    document = path_join(root, "report.pdf")
+    _ = fs_write_bytes(document, pdf("Super Benchmark Report", pdf_lines(report, protocol))) or err { fail err }
+    print("Wrote {document}")
+    true
+}
+
+/// New scores for `results.json` without running anything.
+rescore(root: str) : bool! {
+    protocol = Protocol.from_env() or err { fail err }
+    results = path_join(root, "results.json")
+    ensure fs_is_file(results) else { fail "missing {results}" }
+    report = read_json(results) or err { fail err }
+    previous = previous_run(root)
+    if previous.get("_baseline_path").str_or("") == results {
+        // The file itself is no earlier run.
+        previous = read_json(baseline(root)) or Json.Null
+    }
+    if !previous.is_null() { @attach_run_comparison(@report, previous, protocol) }
+    @attach_composite_scores(@report, protocol)
+    text = write_results(root, results, report, protocol) or err { fail err }
+    page = write_page(root, text) or err { fail err }
+    print("Rescored {results}")
+    print("Wrote {markdown_path(root)}")
+    print("Wrote {page}")
+    print(winner_line(report))
+    true
+}
+
+/// New averages from the recorded runs of `results.json`, or of the file that `args` name.
+reaggregate(root: str, args: [str]) : bool! {
+    protocol = Protocol.from_env() or err { fail err }
+    rest = @protocol.apply_cli(args) or err { fail err }
+    results = rest.first() or path_join(root, "results.json")
+    ensure fs_is_file(results) else { fail "missing {results}" }
+    report = read_json(results) or err { fail err }
+    @reaggregate_report(@report, protocol)
+    text = write_results(root, results, report, protocol) or err { fail err }
+    print("Reaggregated {results} under protocol {protocol.version} estimator={protocol.estimator}")
+    print("Wrote {markdown_path(root)}")
+    _ = write_page(root, text) or err { fail err }
+    true
+}
+
+/// Write the report as JSON and Markdown; returns the JSON.
+write_results(root: str, results: str, report: Json, protocol: Protocol) : str! {
+    _ = fs_write_str(markdown_path(root), markdown_report(report, protocol)) or err { fail err }
+    text = json_ascii(report.pretty(2))
+    _ = fs_write_str(results, text) or err { fail err }
+    text
+}
+
+write_page(root: str, text: str) : str! => site.render_html(text, path_join(root, "report.html")) or err { fail err }
+
+winner_line(report: Json) : str {
+    winner = member(report, "overall_winner")
+    score = member(report.get("composite_scores").get(winner), "score")
+    "Overall winner: {winner} ({score})"
+}
+
+read_json(path: str) : Json! {
+    text = fs_read_str(path) or err { fail err }
+    json_tree(text) or err { fail "{path}: {err}" }
+}
+
+markdown_path(root: str) : str => path_join(root, "REPORT.md")
+baseline(root: str) : str => path_join(root, "run1_baseline/results.json")
+
+/// The run to compare with: the kept baseline, or else the last results. Its member
+/// `_baseline_path` tells which. `Json.Null` for neither.
+previous_run(root: str) : Json {
+    for [baseline(root), path_join(root, "results.json")] {
+        found = read_json(it) or Json.Null
+        if !found.get("algorithms").is_null() {
+            @found.set("_baseline_path", Json.Str(it))
+            return found
+        }
+    }
+    Json.Null
+}
+
+/// Put the algorithms of the last full report around those that ran now, so that a run of one does not
+/// lose the others.
+keep_other_algorithms(@report: Json, prior: Json) {
+    old = prior.get("algorithms").items_or_none()
+    fresh = report.get("algorithms").items_or_none()
+    if len(old) == 0 { return }
+    names = fresh.map(name_of(it))
+    kept: [Json] = []
+    for old {
+        at = names.index_of(name_of(it))
+        if at >= 0 { @kept.push(fresh[at]) } else if ALGOS.contains(name_of(it)) { @kept.push(it) }
+    }
+    before = old.map(name_of(it))
+    for fresh {
+        if !before.contains(name_of(it)) { @kept.push(it) }
+    }
+    @report.set("algorithms", Json.List(kept))
+}
+
+name_of(algo: Json) : str => algo.get("name").str_or("")
+
+// --- tests ---------------------------------------------------------------------------------------------
+
+named(name: str, gate: str) : Json => Json.of([["name", Json.Str(name)], ["gate", Json.Str(gate)]])
+
+test "one algorithm takes its old place in the report" {
+    report = Json.of([["algorithms", Json.List([named("02_mandelbrot_parallel", "new"), named("04_json_serde", "new")])]])
+    prior = Json.of([["algorithms", Json.List([named("01_nbody", "old"), named("--only", "old"), named("02_mandelbrot_parallel", "old")])]])
+    @keep_other_algorithms(@report, prior)
+    shown_algos = report.get("algorithms").items_or_none().map(name_of(it) + " " + member(it, "gate"))
+    assert_eq(shown_algos, ["01_nbody old", "02_mandelbrot_parallel new", "04_json_serde new"])
+}

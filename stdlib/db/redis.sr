@@ -1,0 +1,882 @@
+//! std.db.redis — Redis and Valkey client: pool, pipelines, transactions, publish / subscribe
+//!
+//! Import with:
+//!   use std.db.redis
+//!
+//!   kv = Redis.open("redis://:secret@localhost:6379/0", 8) or err { return print(err) }
+//!   kv.set("greeting", "hello") or err { return print(err) }
+//!   print(kv.get("greeting") or "nobody wrote it")
+//!   hits = kv.incr("hits") or err { return print(err) }
+//!   kv.command(["ZADD", "scores", 10, "amina"]) or err { return print(err) }
+//!
+//! A `Redis` is a pool that any number of tasks may share. `command` sends any command there is; the
+//! named methods are the common ones. Arguments are sent with their length, so no text in them can
+//! become another command.
+//!
+//! A connection serves many tasks in turn, so a command that changes the connection itself (`SELECT`,
+//! `AUTH`, `HELLO`, `SUBSCRIBE`, `CLIENT REPLY`, a `MULTI` or `WATCH` left open …) counts only for the
+//! commands sent with it, in one `pipeline`. Afterwards that connection is replaced. The database for
+//! everything belongs in the url.
+//!
+//! Replies: integers are `i64`, arrays are arrays, and strings are text, or bytes when they are not
+//! UTF-8. A missing value is `none`; since `or` fires on `none` too, `kv.get(k) or fallback` covers both
+//! a missing key and a failed command. One reply string may hold up to 64 MB.
+//!
+//! Url: `redis://user:password@host:port/db`, or `rediss://` for TLS, which always verifies the
+//! certificate and the host name (`sslrootcert=<file>` adds a private CA). Characters such as `@` in a
+//! password are written `%40`. Settings, in seconds: `timeout` for a reply (default 30, and `0`
+//! waits forever, for long blocking commands) and `pool_timeout` for a free connection (default 30).
+
+use std.core.collections
+use std.core.str
+use std.io.socket
+use std.sys.env
+use std.sys.fs
+use std.sys.time
+
+/// Bytes a connection buffers.
+REDIS_BUFFER = 65536
+/// The longest string accepted in a reply.
+REDIS_MAX_STRING = 67108000
+/// The deepest nesting of arrays accepted in a reply.
+REDIS_MAX_DEPTH = 64
+/// Commands after which a connection is not as it was.
+REDIS_STATEFUL = ["SELECT", "AUTH", "HELLO", "RESET", "QUIT", "MONITOR", "SUBSCRIBE", "PSUBSCRIBE", "SSUBSCRIBE", "UNSUBSCRIBE", "PUNSUBSCRIBE", "SUNSUBSCRIBE", "READONLY", "READWRITE", "ASKING", "SYNC", "PSYNC"]
+/// The subcommands of CLIENT that do the same. The others ask, or act on other connections.
+REDIS_CLIENT_STATEFUL = ["REPLY", "TRACKING", "CACHING", "SETNAME", "SETINFO", "NO-EVICT", "NO-TOUCH"]
+/// How errors of the connection itself start. After one, whether the command ran is unknown.
++REDIS_LOST = "redis: connection"
+
+/// Where and how to connect.
++RedisConfig = {
+    host: str = "localhost"
+    port: i64 = 6379
+    user: str = ""
+    password: str = ""
+    db: i64 = 0
+    tls: bool = false
+    /// PEM text of an extra certificate authority.
+    ca: str = ""
+    timeout_ms: i64 = 30000
+    pool_timeout_ms: i64 = 30000
+
+    /// Read a `redis://` or `rediss://` url.
+    parse(url: str) : RedisConfig! {
+        u = host.sys_db_url(url, "redis,rediss") or err { fail "redis: {err}" }
+        c = RedisConfig.{host: u.host, user: u.user, password: u.password, tls: u.scheme == "rediss"}
+        if u.port > 0 { c.port = u.port }
+        if u.db != "" { c.db = to_i64(u.db) or -1 }
+        ensure c.db >= 0 else { fail "redis: `{u.db}` is not a database number" }
+        c.timeout_ms = redis_seconds(u, "timeout") or err { fail err }
+        c.pool_timeout_ms = redis_seconds(u, "pool_timeout") or err { fail err }
+        file = u.params["sslrootcert"] or ""
+        if file != "" { c.ca = fs_read_str(file) or err { fail "redis: sslrootcert: {err}" } }
+        c
+    }
+}
+
+/// An open connection: its socket and the ring its replies are read into. `fd` is -1 for a place in
+/// the pool that has no connection yet.
+Link = {
+    fd: i64 = -1
+    ring: i64 = -1
+}
+
+/// One reply. `value` may hold `none`, so it is boxed here rather than answered with `!`.
+Reply = {
+    value: _ = none
+    /// The server's message when it, or something inside it, is an error.
+    error: str = ""
+}
+
+/// A pool of connections to one server.
++Redis: Drop = {
+    config: RedisConfig
+    size: i64 = 0
+    /// Shelf of the connections nobody is using.
+    idle: i64 = 0
+
+    /// A pool of at most `size` connections. One is opened at once, so a wrong url or password
+    /// fails here.
+    open(url: str, size: i64) : Redis! {
+        config = RedisConfig.parse(url) or err { fail err }
+        ensure size > 0 else { fail "redis: the pool size must be at least 1" }
+        first = link_open(config) or err { fail err }
+        idle = host.sys_shelf_new()
+        for 1..size { host.sys_shelf_put(idle, Link.{fd: -1, ring: -1}) }
+        host.sys_shelf_put(idle, first)
+        Redis.{config, size, idle}
+    }
+
+    /// Close every connection, after the commands that are running.
+    close(@self) {
+        for 0..self.size {
+            link = host.sys_shelf_take(self.idle, -1) or err { break }
+            link_drop(link)
+        }
+        host.sys_shelf_close(self.idle)
+        self.size = 0
+    }
+
+    /// Run any command: `kv.command(["SET", "k", "v", "EX", 60])`.
+    command(self, args: _) : _! {
+        replies = self.roundtrip([args]) or err { fail err }
+        r = replies[0]
+        ensure r.error == "" else { fail "redis: {r.error}" }
+        r.value
+    }
+
+    /// Send all `commands` at once and answer their replies in order. They do not run as one unit;
+    /// `multi` does that. When some are refused the others still ran, and this fails with the first
+    /// refusal.
+    pipeline(self, commands: _) : _! {
+        replies = self.roundtrip(commands) or err { fail err }
+        for replies {
+            ensure it.error == "" else { fail "redis: command {index + 1} of {len(replies)}: {it.error}" }
+        }
+        replies.map(it.value)
+    }
+
+    /// Run `commands` as one unit (MULTI … EXEC), with nobody else's in between; answers their
+    /// replies. A command the server cannot parse cancels them all. One that fails while running, as
+    /// INCR on a list does, makes this fail but does not undo the others. No commands, no replies.
+    multi(self, commands: _) : _! {
+        if len(commands) == 0 { return [] }
+        all = arr_push([["MULTI"]], commands[0])
+        for 1..len(commands) { all = arr_push(all, commands[it]) }
+        replies = self.roundtrip(arr_push(all, ["EXEC"])) or err { fail err }
+        for replies { ensure it.error == "" else { fail "redis: {it.error}" } }
+        last = replies[len(replies) - 1]
+        last.value
+    }
+
+    /// Answers `PONG`.
+    ping(self) : str! => self.command(["PING"])
+
+    /// The value of `key`, or `none`.
+    get(self, key: str) : _! => self.command(["GET", key])
+
+    set(self, key: str, value: _) : bool! {
+        self.command(["SET", key, value]) or err { fail err }
+        true
+    }
+
+    /// `set` a value that disappears after `ms` milliseconds.
+    set_for(self, key: str, value: _, ms: i64) : bool! {
+        self.command(["SET", key, value, "PX", ms]) or err { fail err }
+        true
+    }
+
+    /// `set_for` unless `key` exists; answers whether it was set. The base of a lock.
+    set_new(self, key: str, value: _, ms: i64) : bool! {
+        replies = self.roundtrip([["SET", key, value, "NX", "PX", ms]]) or err { fail err }
+        r = replies[0]
+        ensure r.error == "" else { fail "redis: {r.error}" }
+        r.value != none
+    }
+
+    /// Delete `keys`; answers how many existed.
+    del(self, keys: _) : i64! => self.command(redis_args("DEL", keys))
+
+    exists(self, key: str) : bool! {
+        n = self.command(["EXISTS", key]) or err { fail err }
+        n > 0
+    }
+
+    incr(self, key: str) : i64! => self.command(["INCR", key])
+    incr_by(self, key: str, by: i64) : i64! => self.command(["INCRBY", key, by])
+
+    /// Make `key` disappear after `ms` milliseconds; answers whether it exists.
+    expire(self, key: str, ms: i64) : bool! {
+        n = self.command(["PEXPIRE", key, ms]) or err { fail err }
+        n > 0
+    }
+
+    /// Milliseconds `key` has left: -1 when it stays, -2 when it does not exist.
+    ttl(self, key: str) : i64! => self.command(["PTTL", key])
+
+    /// Every key that matches `pattern` (`user:*`), found with SCAN, so the server is not blocked.
+    keys(self, pattern: str) : _! {
+        found = {}
+        cursor = "0"
+        names = []
+        while true {
+            page = self.command(["SCAN", cursor, "MATCH", pattern, "COUNT", 500]) or err { fail err }
+            cursor = page[0]
+            // SCAN may repeat a key.
+            for page[1] {
+                if (found[it] or 0) == 0 {
+                    found[it] = 1
+                    names = arr_push(names, it)
+                }
+            }
+            if cursor == "0" { break }
+        }
+        names
+    }
+
+    hset(self, key: str, field: str, value: _) : i64! => self.command(["HSET", key, field, value])
+
+    /// The value of one field, or `none`.
+    hget(self, key: str, field: str) : _! => self.command(["HGET", key, field])
+
+    /// A whole hash, as a map.
+    hgetall(self, key: str) : _! {
+        flat = self.command(["HGETALL", key]) or err { fail err }
+        out = {}
+        for 0..(len(flat) / 2) { out[flat[it * 2]] = flat[it * 2 + 1] }
+        out
+    }
+
+    /// Add `values` at the end of a list; answers its length.
+    rpush(self, key: str, values: _) : i64! => self.command(redis_args2("RPUSH", key, values))
+
+    /// Add `values` at the front of a list, one by one; answers its length.
+    lpush(self, key: str, values: _) : i64! => self.command(redis_args2("LPUSH", key, values))
+
+    /// Remove and answer the first element, or `none`.
+    lpop(self, key: str) : _! => self.command(["LPOP", key])
+
+    /// Remove and answer the last element, or `none`.
+    rpop(self, key: str) : _! => self.command(["RPOP", key])
+
+    /// Elements `from` to `to`, both included; `-1` is the last one.
+    lrange(self, key: str, from: i64, to: i64) : _! => self.command(["LRANGE", key, from, to])
+
+    /// Send `payload` to everyone subscribed to `channel`; answers how many there were.
+    publish(self, channel: str, payload: _) : i64! => self.command(["PUBLISH", channel, payload])
+
+    /// Listen on `channels`, on a connection of its own.
+    subscribe(self, channels: _) : RedisSub! => sub_open(self.config, "SUBSCRIBE", channels)
+
+    /// Listen on every channel that matches one of `patterns`, such as `job.*`.
+    psubscribe(self, patterns: _) : RedisSub! => sub_open(self.config, "PSUBSCRIBE", patterns)
+
+    /// Send `commands` on one connection and read a `Reply` for each.
+    -roundtrip(self, commands: _) : _! {
+        link = self.take() or err { fail err }
+        out = link_run(link, commands) or err {
+            link_drop(link)
+            self.give(Link.{fd: -1, ring: -1})
+            fail err
+        }
+        if redis_leaves_state(commands) {
+            link_drop(link)
+            self.give(Link.{fd: -1, ring: -1})
+        } else {
+            self.give(link)
+        }
+        out
+    }
+
+    /// A connection that works, waiting for one if all are busy.
+    -take(self) : Link! {
+        wait = self.config.pool_timeout_ms
+        link = host.sys_shelf_take(self.idle, wait == 0 ? -1 : wait) or err {
+            ensure "{err}" == "closed" else { fail "redis: all {self.size} pool connections are busy" }
+            fail "redis: the pool is closed"
+        }
+        if link.fd >= 0 {
+            if link_alive(link) { return link }
+            link_drop(link)
+        }
+        link_open(self.config) or err {
+            self.give(Link.{fd: -1, ring: -1})
+            fail err
+        }
+    }
+
+    -give(self, link: Link) => host.sys_shelf_put(self.idle, link)
+
+    /// A forgotten pool is closed when its last holder goes away.
+    drop(@self) {
+        for host.sys_shelf_close(self.idle) { link_drop(it) }
+    }
+}
+
+/// A connection that listens. See `Redis.subscribe`.
++RedisSub: Drop = {
+    link: Link
+    timeout_ms: i64 = 0
+
+    /// Wait up to `ms` milliseconds for a message: an array of `{channel, payload}`, empty when none
+    /// came. Fails when the connection is lost; messages sent until you subscribe again are gone.
+    ///
+    ///   for sub.wait(1000) or err { fail err } { print("{it.channel}: {it.payload}") }
+    wait(self, ms: i64) : _! {
+        ring = self.link.ring
+        if (host.sys_rbuf_len(ring) or 0) == 0 {
+            socket_set_timeout(self.link.fd, ms < 1 ? 1 : ms, self.timeout_ms) or err { fail "{REDIS_LOST} closed" }
+            quiet = false
+            link_fill(self.link) or err {
+                ensure redis_timed_out("{err}") else { fail err }
+                quiet = true
+            }
+            socket_set_timeout(self.link.fd, self.timeout_ms, self.timeout_ms) or false
+            if quiet { return [] }
+        }
+        out = []
+        while (host.sys_rbuf_len(ring) or 0) > 0 {
+            r = link_read(self.link) or err { fail err }
+            ensure r.error == "" else { fail "redis: {r.error}" }
+            m = r.value
+            if m[0] == "message" { out = arr_push(out, {channel: m[1], payload: m[2]}) }
+            if m[0] == "pmessage" { out = arr_push(out, {channel: m[2], payload: m[3]}) }
+        }
+        out
+    }
+
+    close(self) { link_drop(self.link) }
+
+    /// A forgotten connection is closed when its last holder goes away.
+    drop(@self) { self.close() }
+}
+
+sub_open(config: RedisConfig, verb: str, names: _) : RedisSub! {
+    link = link_open(config) or err { fail err }
+    // The server answers once per name, and nothing can come in between.
+    link_write(link, redis_encode(redis_args(verb, names))) or err {
+        link_drop(link)
+        fail err
+    }
+    for names {
+        r = link_read(link) or err {
+            link_drop(link)
+            fail err
+        }
+        ensure r.error == "" else {
+            link_drop(link)
+            fail "redis: {r.error}"
+        }
+    }
+    RedisSub.{link, timeout_ms: config.timeout_ms}
+}
+
+// --- the connection ------------------------------------------------------------------------------
+
+/// Connect, log in and select the database.
+link_open(c: RedisConfig) : Link! {
+    name = contains(c.host, ":") ? "[{c.host}]" : c.host
+    fd = -1
+    if c.tls {
+        fd = host.sys_tls_connect("{name}:{c.port}", c.host, "", c.ca) or err { fail "{REDIS_LOST} failed: {err}" }
+    } else {
+        fd = socket_tcp_connect("{name}:{c.port}") or err { fail "{REDIS_LOST} failed: {err}" }
+    }
+    link = Link.{fd, ring: host.sys_rbuf_new(REDIS_BUFFER)}
+    socket_set_timeout(fd, c.timeout_ms, c.timeout_ms) or false
+    hello = []
+    if c.password != "" { hello = arr_push(hello, c.user == "" ? ["AUTH", c.password] : ["AUTH", c.user, c.password]) }
+    if c.db != 0 { hello = arr_push(hello, ["SELECT", "{c.db}"]) }
+    // Fails right here when the server wants a password and the url has none.
+    hello = arr_push(hello, ["PING"])
+    replies = link_run(link, hello) or err {
+        link_drop(link)
+        fail err
+    }
+    for replies {
+        ensure it.error == "" else {
+            link_drop(link)
+            fail "redis: {it.error}"
+        }
+    }
+    link
+}
+
+link_drop(link: Link) {
+    if link.fd >= 0 {
+        socket_fd_close(link.fd)
+        host.sys_rbuf_close(link.ring)
+    }
+}
+
+/// Nothing may arrive between commands, so anything to read is the server hanging up.
+link_alive(link: Link) : bool {
+    socket_set_nonblock(link.fd, true) or err { return false }
+    waiting = false
+    socket_tcp_read(link.fd, 1) or err { waiting = redis_timed_out("{err}") }
+    socket_set_nonblock(link.fd, false) or err { return false }
+    waiting
+}
+
+link_run(link: Link, commands: _) : _! {
+    sb = []
+    for commands { sb = arr_push(sb, redis_encode(it)) }
+    link_write(link, redis_join(sb)) or err { fail err }
+    out = []
+    for 0..len(commands) {
+        r = link_read(link) or err { fail err }
+        out = arr_push(out, r)
+    }
+    out
+}
+
+link_write(link: Link, data: _) : i64! {
+    total = data.len
+    sent = 0
+    while sent < total {
+        rest = sent == 0 ? data : host.sys_bytes_slice(data, sent, total)
+        n = socket_tcp_write(link.fd, rest) or err { fail "{REDIS_LOST} lost: {err}" }
+        ensure n > 0 else { fail "{REDIS_LOST} lost: nothing could be written" }
+        sent += n
+    }
+    total
+}
+
+/// Read what has arrived, waiting for at least one byte.
+link_fill(link: Link) : i64! {
+    data = socket_tcp_read(link.fd, host.sys_rbuf_free(link.ring) or 0) or err { fail "{REDIS_LOST} lost: {err}" }
+    ensure data.len > 0 else { fail "{REDIS_LOST} lost: the server closed it" }
+    host.sys_rbuf_put(link.ring, data)
+}
+
+/// The next line, without its line break.
+link_line(link: Link) : str! {
+    end = host.sys_rbuf_find(link.ring, 10) or -1
+    while end < 0 {
+        ensure (host.sys_rbuf_free(link.ring) or 0) > 0 else { fail "{REDIS_LOST} lost: the reply is not RESP" }
+        link_fill(link) or err { fail err }
+        end = host.sys_rbuf_find(link.ring, 10) or -1
+    }
+    line = host.sys_bytes_to_str(host.sys_rbuf_take(link.ring, end))
+    host.sys_rbuf_consume(link.ring, 1)
+    strip_suffix(line, "\r")
+}
+
+/// `n` bytes and the line break after them.
+link_bytes(link: Link, n: i64) : _! {
+    ensure n <= REDIS_MAX_STRING else { fail "{REDIS_LOST} dropped: a reply of {n} bytes is too long" }
+    // A long string gets a ring of its own size.
+    long = n + 2 > REDIS_BUFFER
+    ring = long ? host.sys_rbuf_new(n + 2) : link.ring
+    if long { host.sys_rbuf_put(ring, host.sys_rbuf_take(link.ring, n + 2)) }
+    while (host.sys_rbuf_len(ring) or 0) < n + 2 {
+        link_fill(Link.{fd: link.fd, ring}) or err {
+            if long { host.sys_rbuf_close(ring) }
+            fail err
+        }
+    }
+    data = host.sys_rbuf_take(ring, n)
+    host.sys_rbuf_consume(ring, 2)
+    if long { host.sys_rbuf_close(ring) }
+    data
+}
+
+/// Read one reply.
+link_read(link: Link) : Reply! => link_read_at(link, 0)
+
+/// Read one reply that lies in `depth` arrays.
+link_read_at(link: Link, depth: i64) : Reply! {
+    line = link_line(link) or err { fail err }
+    kind = substr(line, 0, 1)
+    rest = substr(line, 1, char_count(line) - 1)
+    if kind == "+" { return Reply.{value: rest, error: ""} }
+    if kind == "-" { return Reply.{value: none, error: rest} }
+    ensure kind == ":" || kind == "$" || kind == "*" else { fail "{REDIS_LOST} lost: the reply is not RESP" }
+    n = to_i64(rest) or err { fail "{REDIS_LOST} lost: the reply is not RESP" }
+    if kind == ":" { return Reply.{value: n, error: ""} }
+    if n < 0 { return Reply.{value: none, error: ""} }
+    if kind == "$" {
+        data = link_bytes(link, n) or err { fail err }
+        return Reply.{value: host.sys_text_or_bytes(data), error: ""}
+    }
+    ensure depth < REDIS_MAX_DEPTH else { fail "{REDIS_LOST} dropped: the reply is nested too deeply" }
+    items = []
+    error = ""
+    for 0..n {
+        r = link_read_at(link, depth + 1) or err { fail err }
+        if error == "" { error = r.error }
+        items = arr_push(items, r.value)
+    }
+    Reply.{value: items, error}
+}
+
+// --- helpers ---------------------------------------------------------------------------------------
+
+/// A command as bytes, in RESP: an array of strings, each with its length.
+redis_encode(args: _) : _ {
+    parts = [redis_bytes("*{len(args)}\r\n")]
+    for args {
+        b = redis_bytes(it)
+        parts = arr_push(parts, redis_bytes("${b.len}\r\n"))
+        parts = arr_push(parts, b)
+        parts = arr_push(parts, redis_bytes("\r\n"))
+    }
+    redis_join(parts)
+}
+
+/// `v` as bytes: bytes as they are, anything else as its text.
+redis_bytes(v: _) : _ => host.sys_bytes_concat(v, "")
+
+/// `parts` (bytes) end to end.
+redis_join(parts: _) : _ {
+    n = len(parts)
+    ensure n > 1 else { return n == 1 ? parts[0] : redis_bytes("") }
+    half = n / 2
+    host.sys_bytes_concat(redis_join(parts[0..half]), redis_join(parts[half..n]))
+}
+
+/// True when `commands` leave the connection in another state than a new one.
+redis_leaves_state(commands: _) : bool {
+    changed = false
+    queued = false
+    watched = false
+    for commands {
+        ensure len(it) > 0 else { continue }
+        verb = redis_word(it[0])
+        if verb == "MULTI" { queued = true }
+        if verb == "WATCH" { watched = true }
+        if verb == "UNWATCH" && !queued { watched = false }
+        if verb == "EXEC" || verb == "DISCARD" {
+            queued = false
+            watched = false
+        }
+        if verb == "CLIENT" && len(it) > 1 {
+            what = redis_word(it[1])
+            if REDIS_CLIENT_STATEFUL.contains(what) { changed = true }
+        }
+        if REDIS_STATEFUL.contains(verb) { changed = true }
+    }
+    changed || queued || watched
+}
+
+redis_word(v: _) : str => to_upper(host.sys_bytes_to_str(redis_bytes(v)))
+
+redis_args(verb: str, rest: _) : _ {
+    out = [verb]
+    for rest { out = arr_push(out, it) }
+    out
+}
+
+redis_args2(verb: str, key: str, rest: _) : _ {
+    out = [verb, key]
+    for rest { out = arr_push(out, it) }
+    out
+}
+
+/// True for the error of a read whose time ran out: EAGAIN on Linux and macOS, WSAETIMEDOUT or
+/// WSAEWOULDBLOCK on Windows.
+redis_timed_out(why: str) : bool => contains(why, "os error 11)") || contains(why, "os error 35)") || contains(why, "os error 10060)") || contains(why, "os error 10035)")
+
+redis_seconds(u: _, name: str) : i64! {
+    text = u.params[name] or "30"
+    n = to_i64(text) or -1
+    // The upper bound is about 31 years; milliseconds of far more would overflow.
+    ensure n >= 0 && n <= 1000000000 else { fail "redis: {name}={text} is not a number of seconds" }
+    n * 1000
+}
+
+// --- tests ----------------------------------------------------------------------------------------
+//
+// The live tests need a server: SUPER_TEST_REDIS_URL=redis://user:password@host:port/db. They use keys
+// that start with `super:` and delete them.
+
+live(name: str, size: i64) : Redis? {
+    url = env_get_or("SUPER_TEST_REDIS_URL", "")
+    ensure url != "" else {
+        print("skipped (set SUPER_TEST_REDIS_URL): redis {name}")
+        return none
+    }
+    kv = Redis.open(redis_with(url, "pool_timeout=1"), size) or err { panic "{err}" }
+    old = kv.keys("super:*") or err { panic "{err}" }
+    if len(old) > 0 { kv.del(old) or err { panic "{err}" } }
+    kv
+}
+
+/// Clean up and close; nothing may work afterwards.
+done(@kv: Redis) {
+    old = kv.keys("super:*") or err { panic "{err}" }
+    if len(old) > 0 { kv.del(old) or err { panic "{err}" } }
+    @kv.close()
+    why = ""
+    kv.ping() or err { why = "{err}" }
+    #assert(contains(why, "closed"))
+}
+
+unsubscribe(sub: RedisSub) { sub.close() }
+
+redis_with(url: str, setting: str) : str => url + (contains(url, "?") ? "&" : "?") + setting
+
+why_not(url: str) : str {
+    kv = Redis.open(url, 1) or err { return "{err}" }
+    @kv.close()
+    "it connected"
+}
+
+test "urls" {
+    c = RedisConfig.parse("rediss://app:p%40ss%3A%C3%A9@cache.local:6380/3?timeout=5&pool_timeout=0") or err { panic "{err}" }
+    assert_eq(c.host, "cache.local")
+    assert_eq(c.port, 6380)
+    assert_eq(c.user, "app")
+    assert_eq(c.password, "p@ss:é")
+    assert_eq(c.db, 3)
+    #assert(c.tls)
+    assert_eq(c.timeout_ms, 5000)
+    assert_eq(c.pool_timeout_ms, 0)
+    plain = RedisConfig.parse("redis://localhost") or err { panic "{err}" }
+    assert_eq(plain.port, 6379)
+    assert_eq(plain.password, "")
+    #assert_err(RedisConfig.parse("http://localhost"))
+    #assert_err(RedisConfig.parse("redis://localhost/x"))
+    #assert_err(RedisConfig.parse("redis://localhost/-1"))
+    #assert_err(RedisConfig.parse("redis://localhost?timeout=9223372036854775807"))
+    #assert_err(RedisConfig.parse("redis://:%zz@localhost"))
+    #assert(contains(why_not("redis://127.0.0.1:1"), REDIS_LOST))
+}
+
+test "commands are encoded with byte lengths" {
+    assert_eq(host.sys_bytes_to_str(redis_encode(["SET", "é", 42])), "*3\r\n$3\r\nSET\r\n$2\r\né\r\n$2\r\n42\r\n")
+}
+
+/// Answer one connection with `reply`, whatever it asks, then hang up.
+fake_server(reply: str) : i64 {
+    listener = socket_tcp_listen("127.0.0.1:0") or err { panic "{err}" }
+    spawn {
+        fd = socket_tcp_accept(listener) or -1
+        socket_tcp_read(fd, 1000) or none
+        socket_tcp_write(fd, reply) or 0
+        socket_fd_close(fd)
+        socket_fd_close(listener)
+    }
+    listener
+}
+
+test "a server that hangs up or talks nonsense is an error" {
+    for ["+PO", "HTTP/1.1 400 Bad Request\r\n\r\n", "$5\r\nab", "*2\r\n:1\r\n", "$99999999999\r\n", ":x\r\n"] {
+        listener = fake_server(it)
+        addr = socket_local_addr(listener) or err { panic "{err}" }
+        #assert(contains(why_not("redis://{addr}?timeout=2"), REDIS_LOST))
+    }
+}
+
+/// Answer `+PONG` or `+OK` to each command and the number of the connection to `WHICH`, for `count`
+/// connections. `NEST` gets arrays nested 5000 deep.
+fake_redis(count: i64) : i64 {
+    listener = socket_tcp_listen("127.0.0.1:0") or err { panic "{err}" }
+    spawn {
+        for 0..count {
+            n = it + 1
+            fd = socket_tcp_accept(listener) or -1
+            loop {
+                asked = host.sys_bytes_to_str(socket_tcp_read(fd, 4000) or "")
+                ensure asked != "" else { break }
+                reply = "+OK\r\n"
+                if contains(asked, "PING") { reply = "+PONG\r\n" }
+                if contains(asked, "WHICH") { reply = ":{n}\r\n" }
+                if contains(asked, "SELECT") && contains(asked, "WHICH") { reply = "+OK\r\n:{n}\r\n" }
+                if contains(asked, "NEST") { reply = repeat("*1\r\n", 5000) + ":1\r\n" }
+                socket_tcp_write(fd, reply) or 0
+            }
+            socket_fd_close(fd)
+        }
+        socket_fd_close(listener)
+    }
+    listener
+}
+
+test "a changed connection does not go back to the pool" {
+    listener = fake_redis(3)
+    addr = socket_local_addr(listener) or err { panic "{err}" }
+    kv = Redis.open("redis://{addr}?timeout=5", 1) or err { panic "{err}" }
+    assert_eq(kv.command(["WHICH"]) or 0, 1)
+    kv.command(["GET", "SELECT"]) or err { panic "{err}" }
+    assert_eq(kv.command(["WHICH"]) or 0, 1)
+    kv.command(["select", 3]) or err { panic "{err}" }
+    assert_eq(kv.command(["WHICH"]) or 0, 2)
+    got = kv.pipeline([["SELECT", 3], ["WHICH"]]) or err { panic "{err}" }
+    assert_eq(got[1], 2)
+    assert_eq(kv.command(["WHICH"]) or 0, 3)
+    @kv.close()
+}
+
+test "commands that change the connection are known" {
+    for [[["SELECT", 1]], [["GET", "a"], ["auth", "x"]], [["MULTI"], ["SET", "a", 1]], [["WATCH", "a"]], [["CLIENT", "reply", "OFF"]], [["EXEC"], ["MULTI"]]] {
+        #assert(redis_leaves_state(it))
+    }
+    for [[], [["GET", "SELECT"]], [["MULTI"], ["SET", "a", 1], ["EXEC"]], [["WATCH", "a"], ["UNWATCH"]], [["WATCH", "a"], ["MULTI"], ["DISCARD"]], [["CLIENT", "ID"]]] {
+        #assert(!redis_leaves_state(it))
+    }
+}
+
+test "a deeply nested reply is an error, and an empty transaction is empty" {
+    listener = fake_redis(2)
+    addr = socket_local_addr(listener) or err { panic "{err}" }
+    kv = Redis.open("redis://{addr}?timeout=5", 1) or err { panic "{err}" }
+    assert_eq(len(kv.multi([]) or [1]), 0)
+    why = ""
+    kv.command(["NEST"]) or err { why = "{err}" }
+    #assert(contains(why, "nested too deeply"))
+    assert_eq(kv.command(["WHICH"]) or 0, 2)
+    @kv.close()
+}
+
+test "live: a selected database is not kept" {
+    kv = live("select", 1) or none
+    ensure kv != none else { return }
+    kv.set("super:db", "home") or err { panic "{err}" }
+    kv.command(["SELECT", 1]) or err { panic "{err}" }
+    assert_eq(kv.get("super:db") or "", "home")
+    done(@kv)
+}
+
+test "live: values make the round trip" {
+    kv = live("values", 2) or none
+    ensure kv != none else { return }
+    assert_eq(kv.ping() or "", "PONG")
+    evil = "x\r\n$3\r\nDEL \"日本\" ☕"
+    kv.set("super:a", evil) or err { panic "{err}" }
+    assert_eq(kv.get("super:a") or "", evil)
+    kv.set("super:n", 41) or err { panic "{err}" }
+    assert_eq(kv.incr("super:n") or 0, 42)
+    assert_eq(kv.incr_by("super:n", -2) or 0, 40)
+    assert_eq(kv.get("super:missing") or "none", "none")
+    raw = host.sys_bytes_concat([0, 255, 13, 10], "")
+    kv.set("super:raw", raw) or err { panic "{err}" }
+    assert_eq(host.sys_io_bytes_to_array(kv.get("super:raw") or ""), [0, 255, 13, 10])
+    kv.set("super:empty", "") or err { panic "{err}" }
+    assert_eq(kv.get("super:empty") or "?", "")
+    for [65533, 65534, 65535, 65536, 3000000] {
+        big = "0123456789"
+        while byte_len(big) < it { big = big + big }
+        big = substr(big, 0, it)
+        kv.set("super:big", big) or err { panic "{err}" }
+        #assert((kv.get("super:big") or "") == big)
+    }
+    why = ""
+    kv.incr("super:a") or err { why = "{err}" }
+    #assert(contains(why, "redis: ERR value is not an integer"))
+    #assert(kv.exists("super:a") or false)
+    assert_eq(kv.del(["super:a", "super:n", "super:missing"]) or 0, 2)
+    #assert(!(kv.exists("super:a") or true))
+    done(@kv)
+}
+
+test "live: expiry, hashes, lists and scanning" {
+    kv = live("types", 1) or none
+    ensure kv != none else { return }
+    #assert(kv.set_new("super:lock", "me", 60) or false)
+    #assert(!(kv.set_new("super:lock", "you", 60) or true))
+    left = kv.ttl("super:lock") or 0
+    #assert(left > 0 && left <= 60)
+    sleep_ms(90)
+    assert_eq(kv.ttl("super:lock") or 0, -2)
+    kv.set_for("super:t", "v", 60000) or err { panic "{err}" }
+    #assert(kv.expire("super:t", 1000) or false)
+    #assert(!(kv.expire("super:none", 1000) or true))
+    kv.hset("super:h", "name", "Amina") or err { panic "{err}" }
+    kv.hset("super:h", "age", 30) or err { panic "{err}" }
+    assert_eq(kv.hget("super:h", "name") or "", "Amina")
+    h = kv.hgetall("super:h") or err { panic "{err}" }
+    assert_eq(h["age"], "30")
+    assert_eq(kv.rpush("super:l", [1, "two", 3]) or 0, 3)
+    assert_eq(kv.lrange("super:l", 0, -1) or [], ["1", "two", "3"])
+    assert_eq(kv.lpop("super:l") or "", "1")
+    assert_eq(kv.rpop("super:l") or "", "3")
+    commands = (0..1200).map(["SET", "super:k:{it}", it])
+    assert_eq(len(kv.pipeline(commands) or []), 1200)
+    names = kv.keys("super:k:*") or err { panic "{err}" }
+    assert_eq(len(names), 1200)
+    kv.del(names) or err { panic "{err}" }
+    done(@kv)
+}
+
+test "live: pipelines and transactions" {
+    kv = live("multi", 2) or none
+    ensure kv != none else { return }
+    got = kv.pipeline([["SET", "super:p", 1], ["INCR", "super:p"], ["GET", "super:none"], ["GET", "super:p"]]) or err { panic "{err}" }
+    assert_eq(got[1], 2)
+    #assert(got[2] == none)
+    assert_eq(got[3], "2")
+    why = ""
+    kv.pipeline([["LPUSH", "super:p", 1], ["INCR", "super:p"]]) or err { why = "{err}" }
+    #assert(contains(why, "command 1 of 2: WRONGTYPE"))
+    assert_eq(kv.get("super:p") or "", "3")
+    both = kv.multi([["INCR", "super:p"], ["INCR", "super:p"]]) or err { panic "{err}" }
+    assert_eq(both, [4, 5])
+    kv.multi([["INCR", "super:p"], ["NOSUCH"]]) or err { why = "{err}" }
+    #assert(contains(why, "unknown command"))
+    assert_eq(kv.get("super:p") or "", "5")
+    done(@kv)
+}
+
+test "live: a wrong password is refused" {
+    url = env_get_or("SUPER_TEST_REDIS_URL", "")
+    ensure url != "" else { return print("skipped (set SUPER_TEST_REDIS_URL): redis password") }
+    c = RedisConfig.parse(url) or err { panic "{err}" }
+    why = ""
+    c.password = "wrong"
+    link_open(c) or err { why = "{err}" }
+    #assert(contains(why, "redis: WRONGPASS"))
+    c.password = ""
+    link_open(c) or err { why = "{err}" }
+    #assert(contains(why, "redis: NOAUTH"))
+}
+
+test "live: subscribers get what is published" {
+    kv = live("pubsub", 1) or none
+    ensure kv != none else { return }
+    sub = kv.subscribe(["super:jobs", "super:news"]) or err { panic "{err}" }
+    every = kv.psubscribe(["super:*"]) or err { panic "{err}" }
+    quiet = sub.wait(20) or err { panic "{err}" }
+    assert_eq(len(quiet), 0)
+    assert_eq(kv.publish("super:jobs", "42") or 0, 2)
+    since = monotonic_ms()
+    got = sub.wait(5000) or err { panic "{err}" }
+    #assert(monotonic_ms() - since < 2000)
+    first = got[0]
+    assert_eq(first.channel, "super:jobs")
+    assert_eq(first.payload, "42")
+    got = every.wait(5000) or err { panic "{err}" }
+    first = got[0]
+    assert_eq(first.channel, "super:jobs")
+    unsubscribe(sub)
+    unsubscribe(every)
+    done(@kv)
+}
+
+test "live: a full pool times out, a killed connection is replaced" {
+    kv = live("kill", 1) or none
+    ensure kv != none else { return }
+    said = chan[str](4)
+    scope {
+        spawn { kv.command(["BLPOP", "super:never", 2]) or none }
+        spawn {
+            sleep_ms(200)
+            kv.ping() or err { said.send("{err}") }
+        }
+    }
+    why = said.recv() or ""
+    #assert(contains(why, "all 1 pool connections are busy"))
+    admin = Redis.open(env_get_or("SUPER_TEST_REDIS_URL", ""), 1) or err { panic "{err}" }
+    // Idle when it dies: nobody notices.
+    id = kv.command(["CLIENT", "ID"]) or err { panic "{err}" }
+    admin.command(["CLIENT", "KILL", "ID", id]) or err { panic "{err}" }
+    sleep_ms(50)
+    assert_eq(kv.ping() or "", "PONG")
+    // Busy when it dies: that command fails, and the next one works.
+    id = kv.command(["CLIENT", "ID"]) or err { panic "{err}" }
+    scope {
+        spawn {
+            sleep_ms(200)
+            admin.command(["CLIENT", "KILL", "ID", id]) or err { print("{err}") }
+        }
+        spawn { kv.command(["BLPOP", "super:never", 20]) or err { said.send("{err}") } }
+    }
+    why = said.recv() or ""
+    #assert(contains(why, REDIS_LOST))
+    assert_eq(kv.ping() or "", "PONG")
+    @admin.close()
+    done(@kv)
+}
+
+test "live: many tasks share one pool" {
+    kv = live("tasks", 4) or none
+    ensure kv != none else { return }
+    scope {
+        for 0..16 {
+            spawn { for 0..50 { kv.incr("super:n") or err { print("{err}") } } }
+        }
+    }
+    assert_eq(kv.get("super:n") or "", "800")
+    done(@kv)
+}

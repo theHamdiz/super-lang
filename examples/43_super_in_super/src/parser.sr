@@ -1,0 +1,2466 @@
+//! From tokens to the tree. Expressions are read by the strength of their operators, everything
+//! else by a method per construct.
+
+use std.core.str
+use attribute
+use contract
+use lexer
+use text
+use token
+use tree
+use walk
+
+NO_TYPE = "only the name of a module or a type can stand before the fields of a new value"
+
+/// A file as a tree, and what is wrong with it.
++Parse = {
+    module: Module
+    problems: _
+}
+
++parse(source: str) : Parse {
+    scanned = scan(source)
+    parser = Parser{source, tokens: scanned.tokens, problems: scanned.problems}
+    module = @parser.module()
+    Parse{module, problems: parser.problems}
+}
+
+/// How strongly an operator holds what is on its left; on its right it is one more. Where both
+/// neighbours want an operand, the stronger one gets it.
+STRENGTH = {
+    "||": 3
+    "&&": 5
+    "|": 7
+    "^": 9
+    "&": 11
+    "==": 13
+    "!=": 13
+    "<": 13
+    "<=": 13
+    ">": 13
+    ">=": 13
+    "<<": 15
+    ">>": 15
+    ">>>": 15
+    "+": 17
+    "-": 17
+    "*": 19
+    "/": 19
+    "%": 19
+}
+OR = 1
+ASSIGN = 2
+CHOICE = 2
+RANGE = 8
+PREFIX_WORD = 12
+UNARY = 21
+
+ASSIGNMENTS = {"=": true, "+=": true, "-=": true, "*=": true, "/=": true}
+
+BUILTIN_TYPES = {
+    "_": true, i8: true, i16: true, i32: true, i64: true, u8: true, u16: true, u32: true, u64: true
+    usize: true, isize: true, f32: true, f64: true, bool: true, str: true, ptr: true
+}
+
+UNITS = {ms: true, us: true, s: true}
+
+Preamble = {
+    docs: str
+    /// Lines of `//!`: they are about what is around them.
+    inner: _
+    attributes: _
+}
+
+Arguments = {
+    list: _
+    fill: bool
+}
+
+/// Does `name` begin with a capital letter?
++is_capital(name: str) : bool => is_upper_byte(byte_at(name, 0))
+
+/// Types are written `LikeThis`, and constants `LIKE_THIS` or `like_this`.
+is_type_name(name: str) : bool {
+    if !is_capital(name) { return false }
+    for 1..len(name) {
+        b = byte_at(name, it)
+        if b >= 97 && b <= 122 { return true }
+    }
+    false
+}
+
+/// The value of an integer as it is written. None if it needs more than 64 bits.
++int_value(text: str) : i64? {
+    digits = replace(text, "_", "")
+    base = when byte_at(digits, 1) | 32 {
+        120 => 16
+        98 => 2
+        111 => 8
+        else => 10
+    }
+    if base == 10 { return to_i64(digits) or none }
+    digits = byte_slice(digits, 2, len(digits))
+    value = 0
+    // The highest number that can take one more digit; the top bit may be used too.
+    limit = ((-1) >>> 1) / (base / 2)
+    for 0..len(digits) {
+        if value < 0 || value > limit { return none }
+        value = value * base + digit_value(byte_at(digits, it))
+    }
+    value
+}
+
+/// Longer extracts of the source are cut in messages.
+SNIPPET = 48
+
+Parser = {
+    source: str
+    tokens: _
+    problems: _
+    at: i64 = 0
+    /// In the head of `if c {`, a brace after a name begins the body.
+    head: bool = false
+    module_docs: _ = []
+    /// The names of the laws made from contracts.
+    laws: _ = {}
+    /// What stands for the type parameters in the condition of a law.
+    integers: Integers = Integers{}
+
+    // --- tokens ---
+
+    kind(self, ahead: i64) : Kind {
+        at = self.at + ahead
+        if at >= len(self.tokens) { return Kind.End }
+        self.tokens[at].kind
+    }
+
+    is(self, kind: Kind) : bool => self.kind(0) == kind
+
+    /// The text of the token `ahead` of here if it is a name, else nothing.
+    word(self, ahead: i64) : str {
+        if self.kind(ahead) != Kind.Ident { return "" }
+        self.tokens[self.at + ahead].text
+    }
+
+    lo(self) : i64 => self.tokens[self.at].lo
+
+    /// The end of the last token that was read.
+    done(self) : i64 {
+        if self.at == 0 { return 0 }
+        self.tokens[self.at - 1].hi
+    }
+
+    /// Is token `ahead` the first one on its line?
+    begins_line(self, ahead: i64) : bool {
+        at = self.at + ahead
+        at < len(self.tokens) && self.tokens[at].first
+    }
+
+    /// Does the current token begin a line after others?
+    after_break(self) : bool => self.at > 0 && self.begins_line(0)
+
+    take(@self) : Token {
+        token = self.tokens[self.at]
+        if token.kind != Kind.End { self.at += 1 }
+        token
+    }
+
+    eat(@self, kind: Kind) : bool {
+        if self.kind(0) != kind { return false }
+        self.at += 1
+        true
+    }
+
+    expect(@self, kind: Kind) {
+        if self.is(kind) {
+            self.at += 1
+        } else {
+            @self.wrong("expected `{kind.text()}`")
+        }
+    }
+
+    name(@self) : str {
+        if self.kind(0).is_name() { return @self.take().text }
+        @self.wrong("expected identifier")
+        // Going on is what matters.
+        @self.take()
+        "error"
+    }
+
+    is_word(self, word: str) : bool => self.word(0) == word
+
+    report(@self, lo: i64, hi: i64, message: str) { @self.problems.push(Problem{lo, hi, message}) }
+
+    /// Something wrong at the current token.
+    wrong(@self, message: str) {
+        token = self.tokens[self.at]
+        near = trim_ascii(byte_slice(self.source, token.lo, token.hi))
+        if len(near) > SNIPPET { near = near[0..(SNIPPET - 3)] + "…" }
+        if near != "" { message += " near `{near}`" }
+        @self.report(token.lo, token.hi, message)
+    }
+
+    // --- declarations ---
+
+    module(@self) : Module {
+        lo = self.lo()
+        items = []
+        while !self.is(Kind.End) {
+            before = self.at
+            known = len(self.problems)
+            group = @self.item_group()
+            if len(self.problems) > known {
+                end = @self.recover(known)
+                group = group.keep(it.lo() < end)
+            }
+            for item in group { @items.push(item) }
+            if len(group) == 0 && self.at == before { @self.take() }
+        }
+        docs = self.module_docs.join(NL)
+        if self.at == 0 { return Module{items, docs, lo: 0, hi: lo} }
+        Module{items, docs, lo, hi: self.done()}
+    }
+
+    /// Go on after a declaration with mistakes; `known` counts the problems from before it. One
+    /// mistake tends to confuse everything after it: parsing continues at the next line that begins
+    /// at the margin, and of the problems before that only the first on each line stays. Gives the
+    /// place where it goes on.
+    recover(@self, known: i64) : i64 {
+        first = self.problems[known].lo
+        for known..len(self.problems) {
+            if self.problems[it].lo < first { first = self.problems[it].lo }
+        }
+        next = 0
+        while !self.may_go_on(self.tokens[next], first) { next += 1 }
+        self.at = next
+        end = self.lo()
+        if end <= first { end = first + 1 }
+        kept = self.problems.take(known)
+        lines = {}
+        for known..len(self.problems) {
+            problem = self.problems[it]
+            if problem.lo < end {
+                line = "{line_at(self.source, problem.lo)}"
+                if !lines.has(line) { @kept.push(problem) }
+                lines[line] = true
+            }
+        }
+        self.problems = kept
+        end
+    }
+
+    may_go_on(self, token: Token, first: i64) : bool {
+        if token.kind == Kind.End { return true }
+        token.lo > first && byte_at(self.source, token.lo - 1) == 10
+            && token.kind != Kind.RBrace && token.kind != Kind.RParen
+    }
+
+    preamble(@self) : Preamble {
+        docs = []
+        inner = []
+        attributes = []
+        loop {
+            kind = self.kind(0)
+            if kind == Kind.DocOuter {
+                @docs.push(@self.take().text)
+            } else if kind == Kind.DocInner {
+                @inner.push(@self.take().text)
+            } else if kind == Kind.MetaLine || kind == Kind.MetaBlock {
+                token = @self.take()
+                @attributes.push(attribute(token.text, token.lo, token.hi))
+            } else if kind == Kind.Hash && is_attribute_name(self.word(1)) {
+                @attributes.push(@self.hash_attribute())
+            } else {
+                return Preamble{docs: docs.join(NL), inner, attributes}
+            }
+        }
+    }
+
+    hash_attribute(@self) : Attribute {
+        lo = self.lo()
+        @self.take()
+        raw = @self.take().text
+        if is_contract(raw) { return @self.contract(raw, lo) }
+        if self.is(Kind.LParen) {
+            depth = 0
+            loop {
+                token = @self.take()
+                if token.kind == Kind.End { break }
+                raw += token.kind == Kind.Str ? "\"" + token.text + "\"" : token.text
+                if token.kind == Kind.LParen { depth += 1 }
+                if token.kind == Kind.RParen { depth -= 1 }
+                if depth == 0 { break }
+            }
+        }
+        attribute(raw, lo, self.done())
+    }
+
+    /// `(cond)` after `#requires` or `#ensures`.
+    contract(@self, name: str, lo: i64) : Attribute {
+        @self.expect(Kind.LParen)
+        head = self.head
+        self.head = false
+        begins = self.at
+        cond = @self.expr(0)
+        self.head = head
+        @self.expect(Kind.RParen)
+        source = on_single_line(byte_slice(self.source, cond.lo, cond.hi))
+        Attribute{name, args: [], raw: "{name}({source})", cond, begins, lo, hi: self.done()}
+    }
+
+    /// Build the contracts of the functions and methods in `items` into them, and add the laws
+    /// that state what they ensure.
+    apply_contracts(@self, items: _) : _ {
+        kept = []
+        laws = []
+        for item in items {
+            when item {
+                Item.Fn { item: function } => {
+                    @kept.push(Item.Fn(@self.apply_contract(function, [], @laws)))
+                }
+                Item.Struct { item: struct } => {
+                    changed = struct
+                    changed.methods = []
+                    for method in struct.methods {
+                        @changed.methods.push(@self.apply_contract(method, struct.generics, @laws))
+                    }
+                    @kept.push(Item.Struct(changed))
+                }
+                Item.Extend { item: extension } => {
+                    changed = extension
+                    changed.methods = []
+                    for method in extension.methods {
+                        @changed.methods.push(@self.apply_contract(method, extension.generics, @laws))
+                    }
+                    @kept.push(Item.Extend(changed))
+                }
+                Item.Sum { item: sum } => {
+                    changed = sum
+                    changed.methods = []
+                    for method in sum.methods {
+                        @changed.methods.push(@self.apply_contract(method, sum.generics, @laws))
+                    }
+                    @kept.push(Item.Sum(changed))
+                }
+                else => { @kept.push(item) }
+            }
+        }
+        kept + laws
+    }
+
+    apply_contract(@self, function: Function, of: _, @laws: _) : Function {
+        about = @self.about_integers(function.attributes, integers(function, of))
+        result = agreed(function, of, about, @self.laws)
+        if result.problem != none { @self.report(result.lo, result.hi, result.problem or "") }
+        if result.law != none { @laws.push(Item.Fn(result.law or function)) }
+        result.function
+    }
+
+    /// The attributes with their conditions as the law about `values` needs them, read once more.
+    about_integers(@self, attributes: _, values: Integers) : _ {
+        if !values.needed() { return attributes }
+        at = self.at
+        problems = self.problems
+        self.integers = values
+        changed = []
+        for attribute in attributes {
+            if attribute.cond != none {
+                self.at = attribute.begins
+                attribute.cond = @self.expr(0)
+            }
+            @changed.push(attribute)
+        }
+        self.integers = Integers{}
+        // They have been reported the first time.
+        self.problems = problems
+        self.at = at
+        changed
+    }
+
+    /// Those that mean something at `place`; the others are mistakes.
+    placed(@self, attributes: _, place: Place) : _ {
+        kept = []
+        for attribute in attributes {
+            why = misplaced(attribute, place)
+            if why == none { @kept.push(attribute) } else { @self.report(attribute.lo, attribute.hi, why) }
+        }
+        kept
+    }
+
+    unattached(@self, docs: str) {
+        if docs != "" { @self.wrong("documentation comment is not attached to a declaration") }
+    }
+
+    /// One preamble may stand before several items: `+a, +b, c = 1, 2, 3`.
+    item_group(@self) : _ {
+        before = @self.preamble()
+        for line in before.inner { @self.module_docs.push(line) }
+        guards = before.attributes.keep(it.name == "cfg")
+        facts = before.attributes.keep(stands_alone(it))
+        attributes = before.attributes.keep(it.name != "cfg" && !stands_alone(it))
+        items = []
+        if len(facts) > 0 {
+            @items.push(Item.Note(Remark{attributes: facts, lo: facts[0].lo, hi: facts[0].hi}))
+        }
+        if self.is(Kind.End) {
+            @self.unattached(before.docs)
+            @self.placed(guards + attributes, Place.Other)
+            return items
+        }
+        if self.several_ahead() {
+            items = items + @self.several(attributes, before.docs)
+        } else {
+            item = @self.item(attributes, before.docs)
+            if item != none { @items.push(item) }
+        }
+        items = @self.apply_contracts(items)
+        if len(guards) == 0 { return items }
+        guarded = []
+        for item in items {
+            @guarded.push(Item.Note(Remark{attributes: guards, lo: guards[0].lo, hi: guards[0].hi}))
+            @guarded.push(item)
+        }
+        guarded
+    }
+
+    item(@self, attributes: _, docs: str) : Item? {
+        kind = self.kind(0)
+        exported = kind == Kind.Plus
+        after = self.kind(1)
+        if kind == Kind.Use || exported && after == Kind.Use {
+            @self.placed(attributes, Place.Other)
+            if exported { @self.take() }
+            return Item.Use(@self.import(exported, docs))
+        }
+        if kind == Kind.Test {
+            @self.placed(attributes, Place.Other)
+            return Item.Test(@self.test_case(docs))
+        }
+        if kind == Kind.State {
+            @self.placed(attributes, Place.Other)
+            return Item.State(@self.state(docs))
+        }
+        if kind == Kind.Hash || exported && after == Kind.Hash {
+            if exported { @self.take() }
+            if self.macro_ahead() { return Item.Macro(@self.macro_rules(exported, docs)) }
+            return @self.comptime_item(exported, attributes, docs)
+        }
+        if kind == Kind.Ident || exported {
+            if exported { @self.take() }
+            return @self.named_item(exported, attributes, docs)
+        }
+        @self.unattached(docs)
+        @self.wrong("expected item")
+        none
+    }
+
+    /// `+tasks, +next_id, name = [], 1, "Ahmad"`?
+    several_ahead(self) : bool {
+        at = 0
+        if self.kind(0) == Kind.Plus || self.kind(0) == Kind.Minus { at = 1 }
+        if !self.kind(at).names_binding() || self.declares_traits(at) { return false }
+        at += 1
+        if self.kind(at) == Kind.Colon {
+            end = self.type_end(at + 1)
+            at = end < 0 ? self.after_type(at + 1) : end
+        }
+        self.kind(at) == Kind.Comma
+    }
+
+    /// Where the type that begins at `at` ends.
+    after_type(self, at: i64) : i64 {
+        depth = 0
+        loop {
+            kind = self.kind(at)
+            if kind == Kind.End { return at }
+            if depth == 0 && (kind == Kind.Comma || kind == Kind.Eq || kind == Kind.LBrace || kind == Kind.RBrace) {
+                return at
+            }
+            if kind == Kind.LBracket || kind == Kind.LParen { depth += 1 }
+            if kind == Kind.RBracket || kind == Kind.RParen { depth -= 1 }
+            at += 1
+        }
+        at
+    }
+
+    several(@self, attributes: _, docs: str) : _ {
+        attributes = @self.placed(attributes, Place.Binding)
+        targets = []
+        loop {
+            exported = @self.eat(Kind.Plus)
+            if !exported { @self.eat(Kind.Minus) }
+            lo = self.lo()
+            name = @self.name()
+            type = @self.type_after_colon()
+            @targets.push(Binding{exported, name, type, value: Expr{kind: ExprKind.Absent, lo, hi: lo}, lo, hi: self.done()})
+            if !@self.eat(Kind.Comma) { break }
+        }
+        @self.expect(Kind.Eq)
+        values = @self.values()
+        if len(targets) != len(values) {
+            @self.wrong("multi-binding has {len(targets)} names but {len(values)} values")
+        }
+        items = []
+        for target in targets {
+            if index >= len(values) { break }
+            binding = target
+            binding.value = values[index]
+            if binding.value.hi > binding.hi { binding.hi = binding.value.hi }
+            if index == 0 {
+                binding.attributes = attributes
+                binding.docs = docs
+            }
+            @items.push(Item.Bind(binding))
+        }
+        items
+    }
+
+    /// `1, 2, 3` after the `=` for several names.
+    values(@self) : _ {
+        values = [@self.expr(OR)]
+        while @self.eat(Kind.Comma) { @values.push(@self.expr(OR)) }
+        values
+    }
+
+    comptime_item(@self, exported: bool, attributes: _, docs: str) : Item? {
+        lo = self.lo()
+        @self.expect(Kind.Hash)
+        kind = self.kind(0)
+        if kind == Kind.If || kind == Kind.For || kind == Kind.Each || kind == Kind.LBrace {
+            value = @self.after_hash(lo)
+            hi = self.done()
+            return Item.Code(Binding{exported, comptime: true, name: "", type: none, value, attributes, docs, lo, hi})
+        }
+        name = @self.name()
+        if self.is(Kind.LParen) {
+            params = @self.params(none)
+            result = @self.type_after_colon()
+            body = @self.body()
+            @self.placed(attributes, Place.Function)
+            return Item.Fn(Function{exported, name, owner: none, params, result, body, attributes, docs, lo, hi: self.done()})
+        }
+        type = @self.type_after_colon()
+        @self.expect(Kind.Eq)
+        value = @self.expr(0)
+        Item.Bind(Binding{exported, comptime: true, name, type, value, attributes, docs, lo, hi: self.done()})
+    }
+
+    named_item(@self, exported: bool, attributes: _, docs: str) : Item? {
+        if self.is(Kind.Ident) && self.kind(1 + self.params_length(1)) == Kind.LParen {
+            function = @self.function(exported, none, docs)
+            function.attributes = @self.placed(attributes, Place.Function)
+            return Item.Fn(function)
+        }
+        defines = self.is(Kind.Ident) && self.kind(1) == Kind.Eq
+        if defines && self.kind(2) == Kind.Trait {
+            @self.placed(attributes, Place.Other)
+            return Item.Trait(@self.trait_def(exported, docs))
+        }
+        if defines && self.kind(2) == Kind.LBrace && !self.map_ahead() || self.declares_traits(0) {
+            @self.placed(attributes, Place.Other)
+            return @self.type_def(exported, docs)
+        }
+        if defines && self.condition_ahead() {
+            @self.placed(attributes, Place.Other)
+            return Item.Conditional(@self.conditional_type(exported, docs))
+        }
+        after = 1 + self.params_length(1)
+        if self.is(Kind.Ident) && after > 1 && (self.kind(after) == Kind.Eq || self.kind(after) == Kind.Colon) {
+            @self.placed(attributes, Place.Other)
+            if self.kind(after) == Kind.Eq && self.kind(after + 1) == Kind.Trait {
+                return Item.Trait(@self.trait_def(exported, docs))
+            }
+            return @self.type_def(exported, docs)
+        }
+        if self.binding_ahead() {
+            binding = @self.binding(exported, docs)
+            binding.attributes = @self.placed(attributes, Place.Binding)
+            return Item.Bind(binding)
+        }
+        @self.wrong("expected declaration")
+        none
+    }
+
+    /// `Month = i64 where …`, with `where` in the same line. Elsewhere `where` is a name.
+    condition_ahead(self) : bool {
+        end = self.type_end(2)
+        end > 0 && self.word(end) == "where" && !self.begins_line(end)
+    }
+
+    conditional_type(@self, exported: bool, docs: str) : ConditionalType {
+        lo = self.lo()
+        name = @self.name()
+        @self.expect(Kind.Eq)
+        base = @self.type()
+        @self.take()
+        condition = @self.expr(0)
+        ConditionalType{exported, name, base, condition, docs, lo, hi: self.done()}
+    }
+
+    /// How many tokens `[T, U: Ord]` has from `at` on; 0 if something else stands there.
+    params_length(self, at: i64) : i64 {
+        if self.kind(at) != Kind.LBracket { return 0 }
+        end = at + 1
+        bound = false
+        loop {
+            kind = self.kind(end)
+            if kind == Kind.LBracket && bound {
+                // `T: Into[[str]]`
+                end = self.types_end(end)
+                if end < 0 { return 0 }
+                continue
+            }
+            if kind != Kind.Ident && kind != Kind.Comma && kind != Kind.Colon && kind != Kind.Plus { break }
+            if kind == Kind.Colon { bound = true }
+            end += 1
+        }
+        self.kind(end) == Kind.RBracket && end > at + 1 ? end + 1 - at : 0
+    }
+
+    /// `[T, U: Ord + Display]` after a name, or nothing.
+    type_params(@self) : _ {
+        params = []
+        if !@self.eat(Kind.LBracket) { return params }
+        while !self.is(Kind.RBracket) && !self.is(Kind.End) {
+            lo = self.lo()
+            name = @self.name()
+            for param in params {
+                if param.name == name { @self.wrong("two type parameters have the same name") }
+            }
+            bounds = []
+            bound_types = []
+            if @self.eat(Kind.Colon) { @self.bounds(@bounds, @bound_types) }
+            @params.push(TypeParam{name, bounds, bound_types, lo, hi: self.done()})
+            if !@self.eat(Kind.Comma) { break }
+        }
+        @self.expect(Kind.RBracket)
+        params
+    }
+
+    /// `Ord + Into[str]`.
+    bounds(@self, @names: _, @given: _) {
+        loop {
+            lo = self.lo()
+            name = @self.name()
+            types = @self.type_args()
+            if len(types) > 0 { @given.push(TraitTypes{at: len(names), types, lo, hi: self.done()}) }
+            @names.push(name)
+            if self.begins_line(0) || !@self.eat(Kind.Plus) { break }
+        }
+    }
+
+    /// `ports = {http: 80}` is a value, `Port = {number: i64}` a type. What follows the first key
+    /// tells; where both read the same (`{a: b}`, `{a, b}`, `{}`), the name does.
+    map_ahead(self) : bool {
+        value_name = len(self.word(0)) > 1 && !is_type_name(self.word(0))
+        first = self.kind(3)
+        second = self.kind(4)
+        if first == Kind.Str || first == Kind.LBracket { return true }
+        if first == Kind.RBrace { return value_name }
+        if first == Kind.Ident && (second == Kind.Comma || second == Kind.RBrace) { return value_name }
+        if !first.names_binding() || second != Kind.Colon { return false }
+        value = self.kind(5)
+        if (value == Kind.LBracket || value == Kind.LBrace) && self.type_in_brackets_at(5) { return false }
+        if value == Kind.Ident {
+            word = self.word(5)
+            after = self.kind(6)
+            if after == Kind.LParen || after == Kind.LBrace { return value_name }
+            // `Kind.When` is a case, `http.Request` a type.
+            if after == Kind.Dot { return value_name && (is_type_name(word) || !is_type_name(self.word(7)) && BUILTIN_TYPES[word] == none) }
+            return value_name && !is_type_name(word) && BUILTIN_TYPES[word] == none
+        }
+        value == Kind.Int || value == Kind.Float || value == Kind.Str || value == Kind.True
+            || value == Kind.False || value == Kind.None || value == Kind.LBrace
+            || value == Kind.LBracket || value == Kind.LParen || value == Kind.Pipe
+            || value == Kind.PipePipe || value == Kind.Minus || value == Kind.Dot
+    }
+
+    binding_ahead(self) : bool =>
+        self.kind(0).names_binding() && (self.kind(1) == Kind.Eq || self.kind(1) == Kind.Colon)
+
+    import(@self, exported: bool, docs: str) : Import {
+        lo = self.lo()
+        @self.take()
+        path = [@self.name()]
+        names = none
+        renames = []
+        while @self.eat(Kind.Dot) {
+            if self.is(Kind.LBrace) { break }
+            @path.push(@self.name())
+        }
+        if @self.eat(Kind.LBrace) {
+            chosen = []
+            while !self.is(Kind.RBrace) && !self.is(Kind.End) {
+                name = @self.name()
+                @chosen.push(name)
+                if self.is_word("as") {
+                    @self.take()
+                    @renames.push([name, @self.name()])
+                }
+                if !@self.eat(Kind.Comma) { break }
+            }
+            @self.expect(Kind.RBrace)
+            names = chosen
+        }
+        alias: str? = none
+        if self.is_word("as") {
+            @self.take()
+            alias = @self.name()
+        }
+        Import{exported, path, alias, names, renames, docs, lo, hi: self.done()}
+    }
+
+    text_value(@self) : str {
+        if self.is(Kind.Str) { return unescaped(@self.take().text) }
+        @self.wrong("expected string")
+        ""
+    }
+
+    test_case(@self, docs: str) : TestCase {
+        lo = self.lo()
+        @self.take()
+        name = @self.text_value()
+        body = @self.block()
+        TestCase{name, body, docs, lo, hi: self.done()}
+    }
+
+    state(@self, docs: str) : StateVar {
+        lo = self.lo()
+        @self.take()
+        name = @self.name()
+        type = @self.type_after_colon()
+        @self.expect(Kind.Eq)
+        value = @self.expr(0)
+        StateVar{name, type, value, docs, lo, hi: self.done()}
+    }
+
+    trait_def(@self, exported: bool, docs: str) : Trait {
+        lo = self.lo()
+        name = @self.name()
+        generics = @self.type_params()
+        @self.expect(Kind.Eq)
+        @self.expect(Kind.Trait)
+        @self.expect(Kind.LBrace)
+        methods = []
+        members = []
+        notes = [docs].keep(it != "")
+        while !self.is(Kind.RBrace) && !self.is(Kind.End) {
+            before = @self.preamble()
+            notes = notes + before.inner
+            if self.is(Kind.RBrace) || self.is(Kind.End) { break }
+            if self.member_ahead(true) {
+                @self.placed(before.attributes, Place.Other)
+                @members.push(@self.own_member(true, before.docs))
+                @self.eat(Kind.Comma)
+                continue
+            }
+            method = @self.signature(name, before.docs)
+            method.attributes = @self.placed(before.attributes, method.body == none ? Place.Other : Place.Function)
+            @methods.push(method)
+            @self.eat(Kind.Comma)
+        }
+        @self.expect(Kind.RBrace)
+        Trait{exported, name, generics, members, methods, docs: notes.join(NL), lo, hi: self.done()}
+    }
+
+    /// Does `Item: type` or `LIMIT = 10` stand here? In a trait, `LIMIT: i64` is one too.
+    member_ahead(self, in_trait: bool) : bool {
+        self.member_at(self.is(Kind.Plus) || self.is(Kind.Minus) ? 1 : 0, in_trait)
+    }
+
+    member_at(self, at: i64, in_trait: bool) : bool {
+        if !self.kind(at).is_name() { return false }
+        next = self.kind(at + 1)
+        next == Kind.Eq || next == Kind.Colon && (in_trait || self.kind(at + 2) == Kind.Type)
+    }
+
+    own_member(@self, in_trait: bool, docs: str) : Member {
+        lo = self.lo()
+        if !@self.eat(Kind.Plus) && self.is(Kind.Minus) {
+            @self.wrong("types and constants of a type are visible wherever the type is")
+            @self.take()
+        }
+        name = @self.name()
+        typed = @self.eat(Kind.Colon)
+        if typed && @self.eat(Kind.Type) {
+            bounds = []
+            bound_types = []
+            // On the next line, `+` stands before a public member.
+            if !self.begins_line(0) && @self.eat(Kind.Plus) { @self.bounds(@bounds, @bound_types) }
+            type: TypeExpr? = none
+            if @self.eat(Kind.Eq) { type = @self.type() }
+            if !in_trait && type == none { @self.wrong("say which type it is: `Name: type = i64`") }
+            return Member{name, is_type: true, bounds, bound_types, type, docs, lo, hi: self.done()}
+        }
+        type: TypeExpr? = none
+        value: Expr? = none
+        if typed { type = @self.type() }
+        if @self.eat(Kind.Eq) { value = @self.expr(0) }
+        if in_trait && type == none { @self.wrong("a trait says the type of a constant: `NAME: i64 = 10`") }
+        Member{name, is_type: false, type, value, docs, lo, hi: self.done()}
+    }
+
+    /// The token after the member that starts at `at`.
+    after_member(self, at: i64) : i64 {
+        depth = 0
+        end = at + 1
+        loop {
+            kind = self.kind(end)
+            if kind == Kind.End { return end }
+            if depth == 0 {
+                if kind == Kind.Comma { return end + 1 }
+                if kind == Kind.RBrace || self.begins_line(end) { return end }
+            }
+            if kind == Kind.LBrace || kind == Kind.LParen || kind == Kind.LBracket { depth += 1 }
+            if kind == Kind.RBrace || kind == Kind.RParen || kind == Kind.RBracket { depth -= 1 }
+            end += 1
+        }
+        end
+    }
+
+    /// `paint(self, x: i64) : str`, with a body or without.
+    signature(@self, owner: str, docs: str) : Signature {
+        lo = self.lo()
+        @self.eat(Kind.Plus)
+        @self.eat(Kind.Minus)
+        name = @self.name()
+        params = @self.params(owner)
+        result = @self.type_after_colon()
+        body: Body? = none
+        if self.is(Kind.Eq) || self.is(Kind.FatArrow) || self.is(Kind.LBrace) { body = @self.body() }
+        Signature{name, params, result, body, attributes: [], docs, lo, hi: self.done()}
+    }
+
+    /// `Name: Widget, Other = {` begins a type, `name: Type = {key: "value"}` a value.
+    declares_traits(self, name_at: i64) : bool {
+        if !self.kind(name_at).names_binding() || self.kind(name_at + 1) != Kind.Colon { return false }
+        at = name_at + 2
+        loop {
+            if self.kind(at) != Kind.Ident { return false }
+            at += 1
+            if self.kind(at) == Kind.LBracket {
+                at = self.types_end(at)
+                if at < 0 { return false }
+            }
+            if self.kind(at) != Kind.Comma { break }
+            at += 1
+        }
+        if self.kind(at) != Kind.Eq { return false }
+        if self.extends_at(at + 1) { return true }
+        self.kind(at + 1) == Kind.LBrace && self.type_body_at(self.after_comments(at + 2))
+    }
+
+    /// `extend {`
+    extends_at(self, at: i64) : bool => self.word(at) == "extend" && self.kind(at + 1) == Kind.LBrace
+
+    after_comments(self, at: i64) : i64 {
+        while self.kind(at) == Kind.DocOuter || self.kind(at) == Kind.DocInner
+            || self.kind(at) == Kind.MetaLine || self.kind(at) == Kind.MetaBlock { at += 1 }
+        at
+    }
+
+    type_body_at(self, at: i64) : bool {
+        first = self.kind(at)
+        if first == Kind.RBrace || first == Kind.Plus || first == Kind.Minus { return true }
+        if first != Kind.Ident { return false }
+        if self.kind(at + 1) != Kind.Colon || self.type_in_brackets_at(at + 2) { return true }
+        value = self.kind(at + 2)
+        !(value == Kind.Str || value == Kind.Int || value == Kind.Float || value == Kind.True
+                || value == Kind.False || value == Kind.LBrace || value == Kind.LBracket || value == Kind.Dot)
+    }
+
+    type_def(@self, exported: bool, docs: str) : Item {
+        lo = self.lo()
+        name = @self.name()
+        generics = @self.type_params()
+        traits = []
+        trait_types = []
+        if @self.eat(Kind.Colon) {
+            loop {
+                from = self.lo()
+                declared = @self.name()
+                types = @self.type_args()
+                if len(types) > 0 { @trait_types.push(TraitTypes{at: len(traits), types, lo: from, hi: self.done()}) }
+                if len(types) > 0 || !traits.contains(declared) { @traits.push(declared) }
+                if !@self.eat(Kind.Comma) { break }
+            }
+        }
+        @self.expect(Kind.Eq)
+        extends = self.extends_at(0)
+        if extends {
+            if exported { @self.wrong("an extension has no `+`: it is there wherever its file is used") }
+            if len(traits) == 0 { @self.wrong("an extension names a trait: `User: Loud = extend \{ … }`") }
+            @self.take()
+        }
+        // The methods of an extension are as public as the type.
+        exported = exported || extends
+        @self.expect(Kind.LBrace)
+        is_sum = self.cases_ahead()
+        own = []
+        members = []
+        methods = []
+        notes = [docs].keep(it != "")
+        while !self.is(Kind.RBrace) && !self.is(Kind.End) {
+            before = @self.preamble()
+            notes = notes + before.inner
+            if self.is(Kind.RBrace) || self.is(Kind.End) {
+                @self.unattached(before.docs)
+                break
+            }
+            if self.member_ahead(false) {
+                @self.placed(before.attributes, Place.Other)
+                @own.push(@self.own_member(false, before.docs))
+            } else if is_sum ? self.sum_method_ahead() : self.method_ahead() {
+                method = @self.function(exported && !self.is(Kind.Minus), name, before.docs)
+                method.attributes = @self.placed(before.attributes, Place.Function)
+                @methods.push(method)
+            } else {
+                @self.placed(before.attributes, Place.Other)
+                if is_sum { @members.push(@self.case(before.docs)) } else { @members.push(@self.field(before.docs)) }
+            }
+            // A line or a comma ends a member.
+            @self.eat(Kind.Comma)
+        }
+        @self.expect(Kind.RBrace)
+        docs = notes.join(NL)
+        hi = self.done()
+        // With methods alone it is a struct without fields.
+        if is_sum && (len(members) > 0 || len(methods) == 0) {
+            if extends { @self.wrong("an extension cannot add a case to a type") }
+            return Item.Sum(SumType{exported, name, cases: members, methods, generics, traits, trait_types, members: own, docs, lo, hi})
+        }
+        if extends && len(members) > 0 { @self.wrong("an extension cannot add a field to a type") }
+        type = StructType{exported, name, fields: members, methods, generics, traits, trait_types, members: own, docs, lo, hi}
+        extends ? Item.Extend(type) : Item.Struct(type)
+    }
+
+    /// `name(`, with a sign before it or not.
+    method_ahead(self) : bool {
+        at = self.is(Kind.Plus) || self.is(Kind.Minus) ? 1 : 0
+        self.kind(at).is_name() && self.kind(at + 1 + self.params_length(at + 1)) == Kind.LParen
+    }
+
+    /// A method and a case with values both read `Name(…)`. After that, a method has a body.
+    sum_method_ahead(self) : bool {
+        if !self.method_ahead() { return false }
+        at = self.is(Kind.Plus) || self.is(Kind.Minus) ? 2 : 1
+        at += self.params_length(at)
+        depth = 0
+        loop {
+            kind = self.kind(at)
+            if kind == Kind.End { return false }
+            if kind == Kind.At && depth == 1 { return true }
+            if kind == Kind.LParen { depth += 1 }
+            if kind == Kind.RParen { depth -= 1 }
+            at += 1
+            if depth == 0 { break }
+        }
+        next = self.kind(at)
+        next == Kind.Colon || next == Kind.LBrace || next == Kind.Eq || next == Kind.FatArrow
+    }
+
+    /// Do cases stand here, and not fields?
+    cases_ahead(self) : bool {
+        at = self.after_comments(0)
+        while self.member_at(at, false) { at = self.after_comments(self.after_member(at)) }
+        if self.kind(at) == Kind.Plus || self.kind(at) == Kind.Minus { at += 1 }
+        (self.kind(at) == Kind.Ident || self.kind(at) == Kind.Code) && self.kind(at + 1) != Kind.Colon
+    }
+
+    case(@self, docs: str) : CaseType {
+        lo = self.lo()
+        name = @self.name()
+        fields = []
+        if @self.eat(Kind.LParen) {
+            while !self.is(Kind.RParen) && !self.is(Kind.End) {
+                field = @self.name()
+                @self.expect(Kind.Colon)
+                @fields.push([field, @self.type()])
+                @self.eat(Kind.Comma)
+            }
+            @self.expect(Kind.RParen)
+        }
+        CaseType{name, fields, docs, lo, hi: self.done()}
+    }
+
+    field(@self, docs: str) : FieldType {
+        lo = self.lo()
+        private = @self.eat(Kind.Minus)
+        @self.eat(Kind.Plus)
+        name = @self.name()
+        @self.expect(Kind.Colon)
+        type = @self.type()
+        default: Expr? = none
+        if @self.eat(Kind.Eq) { default = @self.expr(0) }
+        FieldType{private, name, type, default, docs, lo, hi: self.done()}
+    }
+
+    function(@self, exported: bool, owner: str?, docs: str) : Function {
+        lo = self.lo()
+        @self.eat(Kind.Plus)
+        @self.eat(Kind.Minus)
+        name = @self.name()
+        generics = @self.type_params()
+        params = @self.params(owner)
+        result = @self.type_after_colon()
+        body = @self.body()
+        Function{exported, name, owner, generics, params, result, body, docs, lo, hi: self.done()}
+    }
+
+    params(@self, owner: str?) : _ {
+        @self.expect(Kind.LParen)
+        params = []
+        while !self.is(Kind.RParen) && !self.is(Kind.End) {
+            @params.push(@self.param(owner))
+            if !@self.eat(Kind.Comma) { break }
+        }
+        @self.expect(Kind.RParen)
+        params
+    }
+
+    param(@self, owner: str?) : Param {
+        lo = self.lo()
+        first = self.tokens[self.at].hi
+        comptime = @self.eat(Kind.Hash)
+        changes = @self.eat(Kind.At)
+        name = @self.name()
+        hi = self.done()
+        type = TypeExpr{kind: TypeKind.Named("_"), lo: self.tokens[self.at - 1].lo, hi}
+        if name == "self" && owner != none && !self.is(Kind.Colon) {
+            type = TypeExpr{kind: TypeKind.Named(owner or "_"), lo, hi: first}
+        } else if @self.eat(Kind.Colon) {
+            type = @self.type()
+        }
+        Param{changes, comptime, name, type, lo, hi: self.done()}
+    }
+
+    body(@self) : Body {
+        if @self.eat(Kind.FatArrow) { return Body.Value(@self.expr(0)) }
+        if self.is(Kind.Eq) {
+            @self.wrong("expression function bodies use `=>`, not `=`; write `f(...) => expr` or `f(...) \{ … }`")
+            @self.take()
+            return Body.Value(@self.expr(0))
+        }
+        Body.Steps(@self.block())
+    }
+
+    binding(@self, exported: bool, docs: str) : Binding {
+        lo = self.lo()
+        name = @self.name()
+        type = @self.type_after_colon()
+        @self.expect(Kind.Eq)
+        value = @self.expr(0)
+        Binding{exported, name, type, value, docs, lo, hi: self.done()}
+    }
+
+    // --- macros ---
+
+    /// `#name {` with a `(` after it defines a macro.
+    macro_ahead(self) : bool => self.is(Kind.Hash) && self.kind(1).is_name() && self.kind(2) == Kind.LBrace
+        && (self.kind(3) == Kind.LParen || self.kind(3) == Kind.RBrace) && !is_attribute_name(self.word(1))
+
+    macro_rules(@self, exported: bool, docs: str) : MacroRules {
+        lo = self.lo()
+        hi = self.tokens[self.at].hi
+        @self.expect(Kind.Hash)
+        name = @self.name()
+        @self.expect(Kind.LBrace)
+        rules = []
+        while !self.is(Kind.RBrace) && !self.is(Kind.End) {
+            rule_lo = self.lo()
+            if !self.is(Kind.LParen) {
+                @self.wrong("expected `(pattern) => \{ template }` in macro definition")
+                @self.next_rule()
+                continue
+            }
+            pattern = @self.group()
+            @self.expect(Kind.FatArrow)
+            if !self.is(Kind.LBrace) {
+                @self.wrong("expected `\{` to start the macro template")
+                @self.next_rule()
+                continue
+            }
+            template = @self.group()
+            @rules.push(MacroRule{pattern, template, lo: rule_lo, hi: self.done()})
+            @self.eat(Kind.Comma)
+        }
+        @self.expect(Kind.RBrace)
+        if len(rules) == 0 {
+            @self.report(lo, hi, "macro definition needs at least one `(pattern) => \{ template }` rule")
+        }
+        MacroRules{exported, name, rules, docs, lo, hi: self.done()}
+    }
+
+    next_rule(@self) {
+        while !self.is(Kind.RBrace) && !self.is(Kind.End) && !self.is(Kind.LParen) { @self.take() }
+        if self.is(Kind.LParen) && !self.begins_line(0) { @self.take() }
+    }
+
+    /// The tokens between two brackets. The opening one is next.
+    group(@self) : _ {
+        open = @self.take()
+        depth = 1
+        inside = []
+        loop {
+            kind = self.kind(0)
+            if kind == Kind.End {
+                @self.report(open.lo, open.hi, "unclosed macro input")
+                break
+            }
+            if kind.opens() { depth += 1 }
+            if kind.closes() { depth -= 1 }
+            token = @self.take()
+            if depth == 0 { break }
+            @inside.push(token)
+        }
+        inside
+    }
+
+    macro_call(@self, lo: i64) : Expr {
+        name = @self.name()
+        open = ""
+        if !self.after_break() {
+            if self.is(Kind.LParen) { open = "(" }
+            if self.is(Kind.LBrace) && !self.head { open = "\{" }
+        }
+        input = []
+        if open != "" { input = @self.group() }
+        @self.made(lo, ExprKind.Macro(name, open, input))
+    }
+
+    /// What `#` begins, apart from bindings; `lo` is where it stands.
+    after_hash(@self, lo: i64) : Expr {
+        if self.is(Kind.LBrace) { return @self.made(lo, ExprKind.ComptimeBlock(@self.block())) }
+        if @self.eat(Kind.If) {
+            cond = @self.head_expr()
+            yes = @self.block()
+            no: Block? = none
+            if @self.eat(Kind.Else) { no = @self.block() }
+            return @self.made(lo, ExprKind.ComptimeIf(cond, yes, no))
+        }
+        if @self.eat(Kind.For) || @self.eat(Kind.Each) {
+            name = @self.name()
+            @self.expect(Kind.In)
+            items = @self.head_expr()
+            return @self.made(lo, ExprKind.ComptimeFor(name, items, @self.block()))
+        }
+        @self.macro_call(lo)
+    }
+
+    // --- types ---
+
+    type_after_colon(@self) : TypeExpr? {
+        if @self.eat(Kind.Colon) { return @self.type() }
+        none
+    }
+
+    type(@self) : TypeExpr {
+        lo = self.lo()
+        if @self.eat(Kind.Type) { return TypeExpr{kind: TypeKind.Type, lo, hi: self.done()} }
+        if @self.eat(Kind.Code) {
+            inner = @self.type_in_brackets()
+            return TypeExpr{kind: TypeKind.Quoted(inner), lo, hi: self.done()}
+        }
+        if @self.eat(Kind.Chan) {
+            inner = @self.type_in_brackets()
+            return @self.type_suffix(TypeExpr{kind: TypeKind.Chan(inner), lo, hi: self.done()})
+        }
+        if self.is(Kind.LBracket) {
+            item = @self.type_in_brackets()
+            return @self.type_suffix(TypeExpr{kind: TypeKind.List(item), lo, hi: self.done()})
+        }
+        if @self.eat(Kind.LBrace) {
+            key = @self.type()
+            @self.expect(Kind.Colon)
+            value = @self.type()
+            @self.expect(Kind.RBrace)
+            return @self.type_suffix(TypeExpr{kind: TypeKind.Map(key, value), lo, hi: self.done()})
+        }
+        if !self.is(Kind.Ident) {
+            @self.wrong("expected type")
+            return TypeExpr{kind: TypeKind.Named("_"), lo, hi: lo}
+        }
+        path = [@self.name()]
+        while @self.eat(Kind.Dot) { @path.push(@self.name()) }
+        kind = len(path) == 1 ? self.integers.named(path[0], lo, self.done()) : TypeKind.Path(path)
+        if len(path) <= 2 && self.is(Kind.LBracket) {
+            kind = TypeKind.Apply(path.join("."), @self.type_args())
+            while self.is(Kind.Dot) && !self.begins_line(0) && self.kind(1) == Kind.Ident {
+                of = TypeExpr{kind, lo, hi: self.done()}
+                @self.take()
+                kind = TypeKind.Member(of, @self.name())
+            }
+        }
+        @self.type_suffix(TypeExpr{kind, lo, hi: self.done()})
+    }
+
+    /// `[i64, str]` after a name, or nothing.
+    type_args(@self) : _ {
+        args = []
+        if !@self.eat(Kind.LBracket) { return args }
+        while !self.is(Kind.RBracket) && !self.is(Kind.End) {
+            @args.push(@self.type())
+            if !@self.eat(Kind.Comma) { break }
+        }
+        @self.expect(Kind.RBracket)
+        args
+    }
+
+    /// Where the type at token `at` from here ends, or -1 if there is none.
+    type_end(self, at: i64) : i64 {
+        kind = self.kind(at)
+        if kind == Kind.LBracket {
+            at = self.type_end(at + 1)
+            if at < 0 || self.kind(at) != Kind.RBracket { return -1 }
+            at += 1
+        } else if kind == Kind.LBrace {
+            at = self.type_end(at + 1)
+            if at < 0 || self.kind(at) != Kind.Colon { return -1 }
+            at = self.type_end(at + 1)
+            if at < 0 || self.kind(at) != Kind.RBrace { return -1 }
+            at += 1
+        } else if kind == Kind.Ident || kind == Kind.Chan {
+            at += 1
+            while self.kind(at) == Kind.Dot && self.kind(at + 1) == Kind.Ident { at += 2 }
+            if self.kind(at) == Kind.LBracket {
+                at = self.types_end(at)
+                if at < 0 { return -1 }
+                while self.kind(at) == Kind.Dot && self.kind(at + 1) == Kind.Ident { at += 2 }
+            }
+        } else {
+            return -1
+        }
+        while self.kind(at) == Kind.Question || self.kind(at) == Kind.Bang { at += 1 }
+        at
+    }
+
+    /// Where `[T, U]` at token `at` from here ends, or -1 if there is more than types in it.
+    types_end(self, at: i64) : i64 {
+        loop {
+            at = self.type_end(at + 1)
+            if at < 0 { return -1 }
+            if self.kind(at) == Kind.RBracket { return at + 1 }
+            if self.kind(at) != Kind.Comma { return -1 }
+        }
+        -1
+    }
+
+    /// Is `[i64]` or `{str: User}`, a type in brackets, at `at`? `[x]` and `{a: b}` are values.
+    type_in_brackets_at(self, at: i64) : bool {
+        end = self.type_end(at)
+        end > at + 1 && self.types_only(at, end)
+    }
+
+    /// Is every name in these tokens written like the name of a type?
+    types_only(self, at: i64, end: i64) : bool {
+        for at..end {
+            word = self.word(it)
+            if word != "" && word != "_" && !is_capital(word) && BUILTIN_TYPES[word] == none { return false }
+        }
+        true
+    }
+
+    /// Is there a sign in these tokens that only types have between brackets?
+    type_signs(self, at: i64, end: i64) : bool {
+        for at..end {
+            kind = self.kind(it)
+            if kind == Kind.Comma || kind == Kind.Question || kind == Kind.Bang || kind == Kind.LBrace { return true }
+        }
+        false
+    }
+
+    /// `Stack[i64].`, `Stack[i64] {`, `wrap[i64](`: do types stand between these brackets?
+    applied_ahead(self, name: str) : bool {
+        if !self.is(Kind.LBracket) || self.begins_line(0) { return false }
+        end = self.types_end(0)
+        if end < 0 { return false }
+        next = self.kind(end)
+        if next == Kind.LParen { return !self.begins_line(end) && self.types_only(1, end - 1) }
+        if !is_capital(name) { return false }
+        if next == Kind.Dot { return true }
+        // `json_decode(Pair[i64, str], text)`. One plain name may be an index as well.
+        if next == Kind.Comma || next == Kind.RParen {
+            return self.type_signs(1, end - 1) && self.types_only(1, end - 1)
+        }
+        if next != Kind.LBrace || self.begins_line(end) || self.head { return false }
+        after = self.kind(end + 2)
+        self.kind(end + 1) == Kind.RBrace || self.field_name_at(end + 1)
+            && (after == Kind.Colon || after == Kind.Comma || after == Kind.RBrace)
+    }
+
+    /// The types after `named`, which is a name or `module.Name`, and what follows them.
+    applied(@self, named: Expr) : Expr {
+        lo = named.lo
+        types = @self.type_args()
+        value = named
+        if self.is(Kind.LBrace) {
+            module: str? = none
+            name: str? = none
+            when named.kind {
+                ExprKind.Name { name: own } => { name = own }
+                ExprKind.Field { base, name: own } => {
+                    name = own
+                    module = variable(base)
+                }
+                else => {}
+            }
+            value = @self.made(lo, ExprKind.Struct(module, name, @self.fields()))
+        } else if @self.eat(Kind.LParen) {
+            args = @self.arguments()
+            value = @self.made(lo, ExprKind.Call(named, args.list, args.fill))
+        } else if !self.is(Kind.Comma) && !self.is(Kind.RParen) {
+            value = @self.member(named)
+        }
+        @self.made(lo, ExprKind.Applied(types, value))
+    }
+
+    type_in_brackets(@self) : TypeExpr {
+        @self.expect(Kind.LBracket)
+        inner = @self.type()
+        @self.expect(Kind.RBracket)
+        inner
+    }
+
+    type_suffix(@self, type: TypeExpr) : TypeExpr {
+        loop {
+            if @self.eat(Kind.Question) {
+                type = TypeExpr{kind: TypeKind.Optional(type), lo: type.lo, hi: self.done()}
+            } else if @self.eat(Kind.Bang) {
+                type = TypeExpr{kind: TypeKind.Fallible(type), lo: type.lo, hi: self.done()}
+            } else {
+                break
+            }
+        }
+        type
+    }
+
+    // --- statements ---
+
+    block(@self) : Block {
+        lo = self.lo()
+        @self.expect(Kind.LBrace)
+        @self.block_from(lo)
+    }
+
+    /// The statements up to a `}`; what opened the block stands at `lo`.
+    block_from(@self, lo: i64) : Block {
+        outer = self.head
+        self.head = false
+        stmts = []
+        loop {
+            stmt = @self.stmt()
+            if stmt == none { break }
+            @stmts.push(stmt)
+        }
+        @self.expect(Kind.RBrace)
+        self.head = outer
+        Block{stmts, lo, hi: self.done()}
+    }
+
+    exit_ahead(self) : bool {
+        kind = self.kind(0)
+        kind == Kind.Return || kind == Kind.Break || kind == Kind.Continue || kind == Kind.Fail
+            || kind == Kind.Panic
+    }
+
+    /// `return`, `break`, `continue`, `fail` or `panic`, up to the end of its value.
+    exit(@self) : Stmt {
+        lo = self.lo()
+        kind = @self.take().kind
+        what = StmtKind.Break
+        if kind == Kind.Continue { what = StmtKind.Continue }
+        if kind == Kind.Fail { what = StmtKind.Fail(@self.expr(0)) }
+        if kind == Kind.Panic {
+            message: Expr? = none
+            if self.exit_has_value() { message = @self.expr(0) }
+            what = StmtKind.Panic(message)
+        }
+        if kind == Kind.Return {
+            value: Expr? = none
+            if self.exit_has_value() { value = @self.expr(0) }
+            what = StmtKind.Return(value)
+        }
+        Stmt{kind: what, lo, hi: self.done()}
+    }
+
+    /// Whether a value follows `return` or `panic`, rather than the end of the statement or the
+    /// condition of a postfix `if`.
+    exit_has_value(self) : bool {
+        next = self.kind(0)
+        ends = next == Kind.RBrace || next == Kind.RParen || next == Kind.RBracket || next == Kind.Comma
+            || next == Kind.Colon || next == Kind.Else || next == Kind.End
+        !ends && !self.after_break() && (next != Kind.If || self.block_if_ahead())
+    }
+
+    /// What stands after `or` and after the `=>` of an arm: `find(id) or return none`.
+    value_or_exit(@self, min: i64) : Expr {
+        if !self.exit_ahead() { return @self.expr(min) }
+        stmt = @self.exit()
+        Expr{kind: ExprKind.Block(Block{stmts: [stmt], lo: stmt.lo, hi: stmt.hi}), lo: stmt.lo, hi: stmt.hi}
+    }
+
+    /// None at the end of the block.
+    stmt(@self) : Stmt? {
+        before = @self.preamble()
+        if len(before.inner) > 0 {
+            @self.wrong("inner doc comment (`//!` / `/*!`) documents the enclosing module or type")
+        }
+        kind = self.kind(0)
+        loops = kind == Kind.For || kind == Kind.Each || kind == Kind.Par
+        attributes = @self.placed(before.attributes, loops ? Place.Loop : Place.Other)
+        if kind == Kind.RBrace || kind == Kind.End {
+            @self.unattached(before.docs)
+            return none
+        }
+        lo = self.lo()
+        what = @self.stmt_kind(kind, attributes, before.docs)
+        stmt = Stmt{kind: what, lo, hi: self.done()}
+        binds = when what {
+            StmtKind.Bind { binding: _ } => true
+            else => false
+        }
+        if !binds { @self.unattached(before.docs) }
+        // `return x if cond`, `a = b if cond`. `if cond { … }` is a statement of its own.
+        if self.is(Kind.If) && !self.block_if_ahead() && takes_guard(what) {
+            @self.take()
+            cond = @self.expr(0)
+            stmt = Stmt{kind: StmtKind.Guarded(stmt, cond), lo, hi: self.done()}
+        }
+        stmt
+    }
+
+    stmt_kind(@self, kind: Kind, attributes: _, docs: str) : StmtKind {
+        if self.exit_ahead() { return @self.exit().kind }
+        if kind == Kind.For || kind == Kind.Each || kind == Kind.Par {
+            walk = @self.for_loop()
+            walk.attributes = attributes
+            return StmtKind.For(walk)
+        }
+        if kind == Kind.Ensure {
+            @self.take()
+            cond = @self.head_expr()
+            @self.expect(Kind.Else)
+            return StmtKind.Ensure(cond, @self.block())
+        }
+        if kind == Kind.Loop {
+            @self.take()
+            return StmtKind.Loop(@self.block())
+        }
+        if kind == Kind.While {
+            @self.take()
+            cond = @self.head_expr()
+            return StmtKind.While(cond, @self.block())
+        }
+        if kind == Kind.When { return @self.when_kind() }
+        if kind == Kind.Select { return @self.select_kind() }
+        if kind == Kind.Scope && self.kind(1) == Kind.LBrace {
+            @self.take()
+            return StmtKind.Scope(@self.block())
+        }
+        if kind == Kind.Hash { return @self.comptime_stmt(docs) }
+        if self.unpack_ahead() { return @self.unpack() }
+        if self.binding_ahead() { return StmtKind.Bind(@self.binding(false, docs)) }
+        first = @self.expr(0)
+        if !self.is(Kind.Comma) { return StmtKind.Value(first) }
+        places = [first]
+        while @self.eat(Kind.Comma) { @places.push(@self.expr(18)) }
+        @self.expect(Kind.Eq)
+        StmtKind.AssignAll(places.map(place(it)), @self.values())
+    }
+
+    comptime_stmt(@self, docs: str) : StmtKind {
+        lo = self.lo()
+        @self.take()
+        if self.is(Kind.Ident) && (self.kind(1) == Kind.Eq || self.kind(1) == Kind.Colon) {
+            binding = @self.binding(false, docs)
+            binding.comptime = true
+            return StmtKind.Bind(binding)
+        }
+        value = @self.after_hash(lo)
+        when value.kind {
+            ExprKind.ComptimeBlock { body } => StmtKind.ComptimeBlock(body)
+            ExprKind.ComptimeIf { cond, yes, no } => StmtKind.ComptimeIf(cond, yes, no)
+            ExprKind.ComptimeFor { name, items, body } => StmtKind.ComptimeFor(name, items, body)
+            else => StmtKind.Value(@self.continued(value, 0))
+        }
+    }
+
+    /// Does this `if` have a block? A guard ends with the line of its statement.
+    block_if_ahead(self) : bool {
+        if self.begins_line(0) { return true }
+        depth = 0
+        at = 1
+        loop {
+            kind = self.kind(at)
+            if depth == 0 {
+                if self.begins_line(at) && kind != Kind.AmpAmp && kind != Kind.PipePipe { return false }
+                if kind == Kind.LBrace { return true }
+                if kind.closes() || kind == Kind.Semicolon { return false }
+            }
+            if kind == Kind.End { return false }
+            if kind.opens() { depth += 1 }
+            if kind.closes() { depth -= 1 }
+            at += 1
+        }
+        false
+    }
+
+    /// `{a, b} =`?
+    unpack_ahead(self) : bool {
+        if !self.is(Kind.LBrace) || self.kind(1) != Kind.Ident { return false }
+        at = 1
+        while self.kind(at) != Kind.RBrace {
+            if self.kind(at) == Kind.LBrace || self.kind(at) == Kind.End { return false }
+            at += 1
+        }
+        self.kind(at + 1) == Kind.Eq
+    }
+
+    unpack(@self) : StmtKind {
+        names = @self.field_names()
+        @self.expect(Kind.Eq)
+        StmtKind.Unpack(names, @self.expr(0))
+    }
+
+    /// `{a, b: c}`: pairs of a field and a variable.
+    field_names(@self) : _ {
+        @self.expect(Kind.LBrace)
+        names = []
+        while !self.is(Kind.RBrace) && !self.is(Kind.End) {
+            field = @self.name()
+            variable = field
+            if @self.eat(Kind.Colon) { variable = @self.name() }
+            @names.push([field, variable])
+            @self.eat(Kind.Comma)
+        }
+        @self.expect(Kind.RBrace)
+        names
+    }
+
+    for_loop(@self) : For {
+        parallel = @self.take().kind == Kind.Par
+        if @self.eat(Kind.Parallel) { parallel = true }
+        changes = @self.eat(Kind.At)
+        names = []
+        if self.component_ahead() {
+            @names.push(@self.component(changes))
+            while @self.eat(Kind.Comma) {
+                change = @self.eat(Kind.At)
+                @names.push(@self.component(change))
+            }
+            changes = false
+            @self.expect(Kind.In)
+        } else if names_variable(self.kind(0)) && (self.kind(1) == Kind.In || self.kind(1) == Kind.Colon) {
+            name = @self.name()
+            of: str? = none
+            if @self.eat(Kind.Colon) { of = @self.name() }
+            @self.expect(Kind.In)
+            // `for @x in xs` and `for x in @xs` say the same.
+            if @self.eat(Kind.At) { changes = true }
+            names = [LoopName{changes, component: false, name, of}]
+        }
+        items = @self.head_expr()
+        For{changes, parallel, items, names, body: @self.block()}
+    }
+
+    /// `(pos: Pos)` before `,` or `in`.
+    component_ahead(self) : bool {
+        after = self.kind(5)
+        self.kind(0) == Kind.LParen && self.kind(1) == Kind.Ident && self.kind(2) == Kind.Colon
+            && self.kind(3) == Kind.Ident && self.kind(4) == Kind.RParen
+            && (after == Kind.Comma || after == Kind.In)
+    }
+
+    component(@self, changes: bool) : LoopName {
+        @self.expect(Kind.LParen)
+        name = @self.name()
+        of: str? = none
+        if @self.eat(Kind.Colon) { of = @self.name() }
+        @self.expect(Kind.RParen)
+        LoopName{changes, component: true, name, of}
+    }
+
+    select_kind(@self) : StmtKind {
+        @self.take()
+        if !self.is(Kind.LBrace) {
+            @self.wrong("expected `\{` after `select` (channel multiplex has no subject)")
+        }
+        StmtKind.When([], @self.arms())
+    }
+
+    when_kind(@self) : StmtKind {
+        @self.take()
+        subjects = []
+        if self.is(Kind.LParen) && self.tuple_ahead() {
+            @self.take()
+            subjects = @self.arguments().list
+        } else if !self.is(Kind.LBrace) {
+            subjects = [@self.head_expr()]
+        }
+        StmtKind.When(subjects, @self.arms())
+    }
+
+    arms(@self) : _ {
+        @self.expect(Kind.LBrace)
+        arms = []
+        while !self.is(Kind.RBrace) && !self.is(Kind.End) {
+            lo = self.lo()
+            pattern = @self.pattern()
+            @self.expect(Kind.FatArrow)
+            body = @self.value_or_exit(0)
+            @arms.push(Arm{pattern, body, lo, hi: self.done()})
+        }
+        @self.expect(Kind.RBrace)
+        arms
+    }
+
+    pattern(@self) : Pattern {
+        // `_ =>` takes every value, just as `_` does in `(_, x) =>`.
+        any = self.word(0) == "_" && self.kind(1) == Kind.FatArrow
+        if any || self.is(Kind.Else) {
+            @self.take()
+            return Pattern.Else
+        }
+        if @self.eat(Kind.After) { return Pattern.After(@self.expr(0)) }
+        if !self.tuple_arm_ahead() { return @self.simple_pattern(false) }
+        lo = self.lo()
+        @self.take()
+        patterns = []
+        while !self.is(Kind.RParen) && !self.is(Kind.End) {
+            @patterns.push(@self.simple_pattern(true))
+            if !@self.eat(Kind.Comma) { break }
+        }
+        @self.expect(Kind.RParen)
+        Pattern.Tuple(patterns, lo, self.done())
+    }
+
+    /// `among` others: in `(P, Q)`.
+    simple_pattern(@self, among: bool) : Pattern {
+        if !self.open_case_ahead(among) { return Pattern.Test(@self.expr(0)) }
+        lo = self.lo()
+        sum = @self.name()
+        types = @self.type_args()
+        @self.expect(Kind.Dot)
+        case = @self.name()
+        // `Holder.Item.Case { … }`, `module.Holder[i64].Item.Case { … }`
+        loop {
+            if len(types) == 0 && self.is(Kind.LBracket) { types = @self.type_args() }
+            if !@self.eat(Kind.Dot) { break }
+            sum = "{sum}.{case}"
+            case = @self.name()
+        }
+        names = @self.field_names()
+        Pattern.Open(sum, types, case, names, lo, self.done())
+    }
+
+    /// Where the bracket at `at` is closed, or -1.
+    closed_at(self, at: i64) : i64 {
+        depth = 0
+        loop {
+            kind = self.kind(at)
+            if kind == Kind.End { return -1 }
+            if kind.opens() { depth += 1 }
+            if kind.closes() { depth -= 1 }
+            if depth == 0 { return at }
+            at += 1
+        }
+        -1
+    }
+
+    /// `(a, b)`: is there a comma between these brackets?
+    tuple_ahead(self) : bool {
+        depth = 0
+        at = 0
+        loop {
+            kind = self.kind(at)
+            if kind == Kind.End { return false }
+            if kind == Kind.Comma && depth == 1 { return true }
+            if kind.opens() { depth += 1 }
+            if kind.closes() { depth -= 1 }
+            if depth == 0 { return false }
+            at += 1
+        }
+        false
+    }
+
+    /// `(P, Q) =>`.
+    tuple_arm_ahead(self) : bool =>
+        self.is(Kind.LParen) && self.tuple_ahead() && self.kind(self.closed_at(0) + 1) == Kind.FatArrow
+
+    /// `Sum.Case { field, field: name } =>`, or with `,` or `)` after it.
+    open_case_ahead(self, among: bool) : bool {
+        if self.kind(0) != Kind.Ident { return false }
+        dot = 1
+        applied = false
+        loop {
+            next = self.kind(dot + 2)
+            if !applied && self.kind(dot) == Kind.LBracket {
+                dot = self.types_end(dot)
+                if dot < 0 { return false }
+                applied = true
+            } else if self.kind(dot) == Kind.Dot && self.kind(dot + 1) == Kind.Ident && (next == Kind.Dot || next == Kind.LBracket) {
+                dot += 2
+            } else {
+                break
+            }
+        }
+        if self.kind(dot) != Kind.Dot || self.kind(dot + 2) != Kind.LBrace { return false }
+        end = self.closed_at(dot + 2)
+        if end < 0 || !self.kind(dot + 1).is_name() || !is_capital(self.tokens[self.at + dot + 1].text) { return false }
+        after = self.kind(end + 1)
+        among ? after == Kind.Comma || after == Kind.RParen : after == Kind.FatArrow
+    }
+
+    // --- expressions ---
+
+    /// An expression from `lo` to the last token that was read.
+    made(@self, lo: i64, kind: ExprKind) : Expr => Expr{kind, lo, hi: self.done()}
+
+    /// An expression whose operators all hold at least as strongly as `min`.
+    expr(@self, min: i64) : Expr {
+        first = self.integers.in_value(@self.prefix())
+        @self.continued(first, min)
+    }
+
+    /// Before a block: `if c {`.
+    head_expr(@self) : Expr {
+        outer = self.head
+        self.head = true
+        value = @self.expr(0)
+        self.head = outer
+        value
+    }
+
+    /// What follows the value `left` and belongs to it.
+    continued(@self, left: Expr, min: i64) : Expr {
+        loop {
+            kind = self.kind(0)
+            lo = left.lo
+            if kind == Kind.LParen {
+                // A new line begins a new statement or arm.
+                if self.after_break() || self.tuple_arm_ahead() { break }
+                @self.take()
+                args = @self.arguments()
+                left = self.integers.in_value(@self.made(lo, ExprKind.Call(left, args.list, args.fill)))
+                continue
+            }
+            if kind == Kind.Dot {
+                next = self.kind(1)
+                if next == Kind.LBrace {
+                    if self.after_break() { break }
+                    left = self.integers.in_value(@self.member(left))
+                } else if next == Kind.LParen {
+                    @self.take()
+                    @self.take()
+                    name = @self.expr(0)
+                    @self.expect(Kind.RParen)
+                    left = @self.made(lo, ExprKind.ComptimeField(left, name))
+                } else {
+                    left = self.integers.in_value(@self.member(left))
+                }
+                continue
+            }
+            if kind == Kind.LBracket {
+                if self.after_break() { break }
+                @self.take()
+                at = @self.expr(0)
+                @self.expect(Kind.RBracket)
+                left = when at.kind {
+                    ExprKind.Range { from, to } => @self.made(lo, ExprKind.Slice(left, from, to))
+                    else => @self.made(lo, ExprKind.Index(left, at))
+                }
+                continue
+            }
+            if kind == Kind.DotDot {
+                if RANGE < min { break }
+                @self.take()
+                to = @self.expr(RANGE + 1)
+                left = Expr{kind: ExprKind.Range(left, to), lo, hi: to.hi}
+                continue
+            }
+            if kind == Kind.Question {
+                if CHOICE < min { break }
+                @self.take()
+                yes = @self.expr(0)
+                @self.expect(Kind.Colon)
+                no = @self.expr(CHOICE)
+                left = Expr{kind: ExprKind.Choice(left, yes, no), lo, hi: no.hi}
+                continue
+            }
+            if kind == Kind.Or {
+                if OR < min { break }
+                @self.take()
+                if @self.eat(Kind.Err) {
+                    left = @self.made(lo, ExprKind.OrErr(left, @self.block()))
+                } else {
+                    other = @self.value_or_exit(OR + 1)
+                    left = Expr{kind: ExprKind.Or(left, other), lo, hi: other.hi}
+                }
+                continue
+            }
+            if kind >= Kind.When || self.declaration_ahead() { break }
+            sign = self.tokens[self.at].text
+            strength = STRENGTH[sign]
+            if strength != none {
+                // `+` and `-` at the start of a line belong to a new statement.
+                if (kind == Kind.Plus || kind == Kind.Minus) && self.after_break() { break }
+                if strength < min { break }
+                @self.take()
+                right = @self.expr(strength + 1)
+                left = Expr{kind: ExprKind.Binary(sign, left, right), lo, hi: right.hi}
+                continue
+            }
+            if ASSIGNMENTS[sign] == none || ASSIGN < min { break }
+            @self.take()
+            value = @self.expr(1)
+            left = Expr{kind: ExprKind.Assign(sign, place(left), value), lo, hi: value.hi}
+        }
+        left
+    }
+
+    /// `+name(`, `+name =`, `+name:` or `-name:` at the start of a line.
+    declaration_ahead(self) : bool {
+        if !(self.at == 0 || self.begins_line(0)) || self.kind(1) != Kind.Ident { return false }
+        after = self.kind(2)
+        if self.is(Kind.Minus) { return after == Kind.Colon }
+        self.is(Kind.Plus) && (after == Kind.LParen || after == Kind.Eq || after == Kind.Colon)
+    }
+
+    /// Up to the `)`; the `(` has been read.
+    arguments(@self) : Arguments {
+        list = []
+        fill = false
+        while !self.is(Kind.RParen) && !self.is(Kind.End) {
+            if self.is(Kind.Dot) && (self.kind(1) == Kind.RParen || self.kind(1) == Kind.Comma) {
+                @self.take()
+                fill = true
+                @self.eat(Kind.Comma)
+                continue
+            }
+            @list.push(@self.expr(0))
+            if !@self.eat(Kind.Comma) { break }
+        }
+        @self.expect(Kind.RParen)
+        Arguments{list, fill}
+    }
+
+    /// `{…}` after `base.`, which names a type: `models.Stack.{…}`.
+    struct_of(@self, base: Expr) : Expr {
+        when base.kind {
+            ExprKind.Applied { types, value } => {
+                made = @self.struct_of(value)
+                return @self.made(base.lo, ExprKind.Applied(types, made))
+            }
+            else => {}
+        }
+        whole = type_path(base)
+        if whole == "" { @self.report(base.lo, base.hi, NO_TYPE) }
+        dot = find_last(whole, ".")
+        module = dot < 0 ? none : whole[0..dot]
+        name = whole == "" ? none : whole[(dot + 1)..len(whole)]
+        @self.made(base.lo, ExprKind.Struct(module, name, @self.fields()))
+    }
+
+    /// `.name` after `base`, and what it turns out to be.
+    member(@self, base: Expr) : Expr {
+        lo = base.lo
+        @self.take()
+        if self.is(Kind.LBrace) {
+            return @self.struct_of(base)
+        }
+        name = @self.name()
+        if variable(base) != "" && self.applied_ahead(name) {
+            return @self.applied(@self.made(lo, ExprKind.Field(base, name)))
+        }
+        if self.is(Kind.LBrace) && !(self.head && !is_capital(name)) && self.fields_ahead() {
+            module = type_path(base)
+            if module == "" { @self.report(base.lo, base.hi, NO_TYPE) }
+            return @self.made(lo, ExprKind.Struct(module == "" ? none : module, name, @self.fields()))
+        }
+        when base.kind {
+            ExprKind.Int { value: _ } => {
+                if UNITS[name] == true && !self.is(Kind.LParen) { return @self.made(lo, ExprKind.Duration(base, name)) }
+            }
+            ExprKind.Float { text: _ } => {
+                if UNITS[name] == true && !self.is(Kind.LParen) { return @self.made(lo, ExprKind.Duration(base, name)) }
+            }
+            ExprKind.Name { name: sum } => {
+                if is_capital(name) {
+                    args = []
+                    if @self.eat(Kind.LParen) { args = @self.arguments().list }
+                    return @self.made(lo, ExprKind.Case(sum, name, args))
+                }
+            }
+            else => {}
+        }
+        if @self.eat(Kind.LParen) {
+            return @self.made(lo, ExprKind.Method(base, name, @self.arguments().list))
+        }
+        @self.made(lo, ExprKind.Field(base, name))
+    }
+
+    prefix(@self) : Expr {
+        lo = self.lo()
+        kind = self.kind(0)
+        if self.names_value(kind) { return @self.named_value() }
+        if kind == Kind.If { return @self.if_expr() }
+        if kind == Kind.LBracket { return @self.array() }
+        if kind == Kind.LBrace { return @self.braces() }
+        if kind == Kind.Pipe || kind == Kind.PipePipe { return @self.lambda() }
+        if kind == Kind.When || kind == Kind.Select {
+            outer = self.head
+            self.head = false
+            what = kind == Kind.When ? @self.when_kind() : @self.select_kind()
+            self.head = outer
+            hi = self.done()
+            return Expr{kind: ExprKind.Block(Block{stmts: [Stmt{kind: what, lo, hi}], lo, hi}), lo, hi}
+        }
+        if kind == Kind.Chan && self.kind(1) == Kind.LBracket { return @self.channel() }
+        token = @self.take()
+        when kind {
+            Kind.Int => {
+                value = int_value(token.text)
+                if value == none {
+                    @self.report(token.lo, token.hi, "this number does not fit in 64 bits near `{token.text}`")
+                }
+                @self.made(lo, ExprKind.Int(value or 0))
+            }
+            Kind.Float => @self.made(lo, ExprKind.Float(token.text))
+            Kind.Str => @self.made(lo, self.text_literal(token))
+            Kind.True => @self.made(lo, ExprKind.Bool(true))
+            Kind.False => @self.made(lo, ExprKind.Bool(false))
+            Kind.None => @self.made(lo, ExprKind.Absent)
+            Kind.Chan => @self.made(lo, ExprKind.Name("chan"))
+            Kind.Embed => @self.made(lo, ExprKind.Embed(@self.text_value()))
+            Kind.Minus => @self.made(lo, ExprKind.Unary("-", @self.expr(UNARY)))
+            Kind.Bang => @self.made(lo, ExprKind.Unary("!", @self.expr(UNARY)))
+            Kind.Tilde => @self.made(lo, ExprKind.Unary("~", @self.expr(UNARY)))
+            Kind.At => {
+                marked(lo, @self.expr(UNARY))
+            }
+            Kind.Panic => {
+                message: Expr? = none
+                if self.exit_has_value() { message = @self.expr(ASSIGN) }
+                @self.made(lo, ExprKind.Panic(message))
+            }
+            Kind.Await => {
+                value = @self.expr(PREFIX_WORD)
+                Expr{kind: ExprKind.Await(value), lo, hi: value.hi}
+            }
+            Kind.Spawn => {
+                value = @self.spawned()
+                Expr{kind: ExprKind.Spawn(value), lo, hi: value.hi}
+            }
+            Kind.Shared => {
+                value = @self.expr(PREFIX_WORD)
+                Expr{kind: ExprKind.Shared(value), lo, hi: value.hi}
+            }
+            Kind.Hash => @self.after_hash(lo)
+            Kind.QuoteStart => {
+                block = @self.block_from(lo)
+                @self.made(lo, ExprKind.Quote(only_value(block)))
+            }
+            Kind.SpliceStart => {
+                value = @self.expr(0)
+                @self.expect(Kind.RBrace)
+                @self.made(lo, ExprKind.Splice(value))
+            }
+            Kind.LParen => {
+                value = @self.expr(0)
+                @self.expect(Kind.RParen)
+                value
+            }
+            Kind.Dot => {
+                if !self.is(Kind.LBrace) { return @self.no_value(token) }
+                @self.made(lo, ExprKind.Inferred(@self.fields()))
+            }
+            else => @self.no_value(token)
+        }
+    }
+
+    /// `token` was read where a value should be.
+    no_value(@self, token: Token) : Expr {
+        if token.kind != Kind.End { self.at -= 1 }
+        @self.wrong("expected expression")
+        @self.take()
+        Expr{kind: ExprKind.Absent, lo: token.lo, hi: token.hi}
+    }
+
+    /// Is it a name here?
+    names_value(self, kind: Kind) : bool {
+        if kind == Kind.Shared {
+            next = self.kind(1)
+            return next == Kind.Eq || next == Kind.Colon || next == Kind.Dot || next == Kind.Comma
+                || next == Kind.PlusEq || next == Kind.MinusEq || next == Kind.StarEq
+                || next == Kind.SlashEq || next.closes()
+        }
+        names_variable(kind)
+    }
+
+    named_value(@self) : Expr {
+        token = @self.take()
+        name = token.text
+        lo = token.lo
+        if token.kind == Kind.Shared { return @self.made(lo, ExprKind.Name(name)) }
+        if token.kind == Kind.Err { return @self.made(lo, ExprKind.Problem) }
+        if self.applied_ahead(name) { return @self.applied(@self.made(lo, ExprKind.Name(name))) }
+        if name == "it" { return @self.made(lo, ExprKind.It) }
+        if name == "index" { return @self.made(lo, ExprKind.Position) }
+        if self.is(Kind.LBrace) {
+            // The brace after `if a > b` opens the body, and so may the one after `0..n`.
+            if !(self.head && !is_capital(name)) && self.fields_ahead() {
+                return @self.made(lo, ExprKind.Struct(none, name, @self.fields()))
+            }
+            if !self.head && !self.after_break() {
+                token = self.tokens[self.at]
+                @self.report(token.lo, token.hi, "`{name} \{` is not a struct literal or a block")
+                @self.skip_group()
+                return Expr{kind: ExprKind.Name(name), lo, hi: lo + len(name)}
+            }
+        }
+        if self.is(Kind.Dot) && self.kind(1) == Kind.LBrace {
+            @self.take()
+            return @self.made(lo, ExprKind.Struct(none, name, @self.fields()))
+        }
+        @self.made(lo, ExprKind.Name(name))
+    }
+
+    skip_group(@self) {
+        depth = 0
+        while !self.is(Kind.End) {
+            kind = @self.take().kind
+            if kind.opens() { depth += 1 }
+            if kind.closes() { depth -= 1 }
+            if depth <= 0 { return }
+        }
+    }
+
+    if_expr(@self) : Expr {
+        lo = self.lo()
+        @self.take()
+        cond = @self.head_expr()
+        yes = @self.block()
+        no: Block? = none
+        if @self.eat(Kind.Else) {
+            if self.is(Kind.If) {
+                nested = @self.if_expr()
+                stmt = Stmt{kind: StmtKind.Value(nested), lo: nested.lo, hi: nested.hi}
+                no = Block{stmts: [stmt], lo: nested.lo, hi: nested.hi}
+            } else {
+                no = @self.block()
+            }
+        }
+        @self.made(lo, ExprKind.If(cond, yes, no))
+    }
+
+    array(@self) : Expr {
+        lo = self.lo()
+        @self.take()
+        items = []
+        while !self.is(Kind.RBracket) {
+            @items.push(@self.expr(0))
+            if len(items) == 1 && @self.eat(Kind.Semicolon) {
+                count = @self.expr(0)
+                @self.expect(Kind.RBracket)
+                return @self.made(lo, ExprKind.Repeat(items[0], count))
+            }
+            if !@self.eat(Kind.Comma) { break }
+        }
+        @self.expect(Kind.RBracket)
+        @self.made(lo, ExprKind.Array(items))
+    }
+
+    channel(@self) : Expr {
+        lo = self.lo()
+        @self.take()
+        item = @self.type_in_brackets()
+        capacity = Expr{kind: ExprKind.Int(64), lo: self.done() - 1, hi: self.done()}
+        if @self.eat(Kind.LParen) {
+            capacity = @self.expr(0)
+            @self.expect(Kind.RParen)
+        }
+        @self.made(lo, ExprKind.Chan(item, capacity))
+    }
+
+    spawned(@self) : Expr {
+        if !self.is(Kind.LBrace) { return @self.expr(PREFIX_WORD) }
+        block = @self.block()
+        Expr{kind: ExprKind.Block(block), lo: block.lo, hi: block.hi}
+    }
+
+    /// `|x: i64| => x * 2`, `|@acc, x| { … }`, `|| => 0`.
+    lambda(@self) : Expr {
+        lo = self.lo()
+        params = []
+        if !@self.eat(Kind.PipePipe) {
+            @self.take()
+            while !self.is(Kind.Pipe) && !self.is(Kind.End) {
+                @params.push(@self.param(none))
+                if !@self.eat(Kind.Comma) { break }
+            }
+            @self.expect(Kind.Pipe)
+        }
+        result = @self.type_after_colon()
+        @self.made(lo, ExprKind.Lambda(params, result, @self.body()))
+    }
+
+    /// `name:` with any word, or a plain name.
+    field_name_at(self, ahead: i64) : bool {
+        kind = self.kind(ahead)
+        after = self.kind(ahead + 1)
+        kind == Kind.Ident || kind.is_name() && after == Kind.Colon
+            || self.names_value(kind) && (after == Kind.Comma || after == Kind.RBrace)
+    }
+
+    /// Does the `{` here open the fields of a struct? In `for 0..n { a, b = b, a }` it does not.
+    fields_ahead(self) : bool {
+        if self.typed_binding_at(1) { return false }
+        first = self.kind(1)
+        if first == Kind.RBrace || first == Kind.Minus { return true }
+        // A name with something else behind it begins a statement.
+        if self.kind(2) != Kind.Comma && first != Kind.Ident { return self.field_name_at(1) }
+        at = 1
+        while names_variable(self.kind(at)) && self.kind(at + 1) == Kind.Comma { at += 2 }
+        after = self.kind(at + 1)
+        names_variable(self.kind(at)) && (after == Kind.Colon || after == Kind.RBrace)
+    }
+
+    /// `port: u16 = 8080`: only a block can begin like this.
+    typed_binding_at(self, at: i64) : bool {
+        if !self.kind(at).names_binding() || self.kind(at + 1) != Kind.Colon { return false }
+        first = at + 2
+        end = self.type_end(first)
+        if end >= 0 { return self.kind(end) == Kind.Eq }
+        at = first
+        depth = 0
+        loop {
+            kind = self.kind(at)
+            if kind == Kind.Eq { return depth == 0 && at > first }
+            in_type = kind == Kind.Ident || kind == Kind.Dot || kind == Kind.Question || kind == Kind.Bang
+                || kind == Kind.Chan || kind == Kind.Code || kind == Kind.Type || kind == Kind.LBracket
+                || depth > 0 && (kind == Kind.RBracket || kind == Kind.Comma)
+            if !in_type { return false }
+            if kind == Kind.LBracket { depth += 1 }
+            if kind == Kind.RBracket { depth -= 1 }
+            at += 1
+        }
+        false
+    }
+
+    /// `{name: value, other}`.
+    fields(@self) : _ {
+        @self.expect(Kind.LBrace)
+        fields = []
+        while self.field_name_at(0) {
+            lo = self.lo()
+            name = @self.name()
+            hi = self.done()
+            value = Expr{kind: ExprKind.Name(name), lo, hi}
+            if @self.eat(Kind.Colon) {
+                value = @self.expr(0)
+                hi = self.done()
+            }
+            @fields.push(FieldValue{name, value, lo, hi})
+            @self.eat(Kind.Comma)
+        }
+        @self.expect(Kind.RBrace)
+        fields
+    }
+
+    /// The `{` here opens a block, unless what follows it reads as an entry of a map or a record:
+    /// `name:`, `"key":`, `[key]:`, or names alone.
+    block_ahead(self) : bool {
+        if self.typed_binding_at(1) { return true }
+        first = self.kind(1)
+        after = self.kind(2)
+        if first == Kind.Str { return after != Kind.Colon }
+        if first == Kind.RBrace || first == Kind.End { return false }
+        if first == Kind.LBracket { return !self.key_in_brackets_at(1) }
+        if first != Kind.Ident { return !self.field_name_at(1) }
+        if after == Kind.Comma { return self.places_at(1) }
+        // `{ a[0] = 1 }`, against an entry `[key]: value` on the line after `a`.
+        if after == Kind.LBracket { return !self.key_in_brackets_at(2) }
+        !(after == Kind.Colon || after == Kind.RBrace || after == Kind.Str || self.field_name_at(2))
+    }
+
+    /// `[…]:` at token `at` from here.
+    key_in_brackets_at(self, at: i64) : bool {
+        depth = 0
+        loop {
+            kind = self.kind(at)
+            if kind == Kind.End { return false }
+            if kind == Kind.LBracket { depth += 1 }
+            if kind == Kind.RBracket {
+                depth -= 1
+                if depth == 0 { return self.kind(at + 1) == Kind.Colon }
+            }
+            at += 1
+        }
+        false
+    }
+
+    /// `a, b.c, d = …` at token `at` from here, against the record `{a, b}`.
+    places_at(self, at: i64) : bool {
+        while self.kind(at) == Kind.Ident && self.kind(at + 1) == Kind.Comma { at += 2 }
+        after = self.kind(at + 1)
+        self.kind(at) == Kind.Ident && (after == Kind.Eq || after == Kind.Dot || after == Kind.LBracket)
+    }
+
+    braces(@self) : Expr {
+        lo = self.lo()
+        if self.block_ahead() {
+            block = @self.block()
+            return Expr{kind: ExprKind.Block(block), lo, hi: block.hi}
+        }
+        @self.take()
+        entries = []
+        is_map = false
+        loop {
+            name: str? = none
+            key: Expr? = none
+            quoted = false
+            at = self.lo()
+            if self.is(Kind.Str) {
+                token = @self.take()
+                literal = @self.made(at, self.text_literal(token))
+                when literal.kind {
+                    ExprKind.Text { raw } => { name = unescaped(raw) }
+                    else => { key = literal }
+                }
+                quoted = true
+            } else if @self.eat(Kind.LBracket) {
+                key = @self.expr(0)
+                @self.expect(Kind.RBracket)
+            } else if self.field_name_at(0) {
+                name = @self.name()
+            } else {
+                break
+            }
+            is_map = is_map || quoted || name == none
+            hi = self.done()
+            value = Expr{kind: ExprKind.Name(name or ""), lo: at, hi}
+            if quoted || name == none || self.is(Kind.Colon) {
+                @self.expect(Kind.Colon)
+                value = @self.expr(0)
+            }
+            @entries.push(Entry{name, key, quoted, value, lo: at, hi: self.done()})
+            @self.eat(Kind.Comma)
+        }
+        @self.expect(Kind.RBrace)
+        if is_map { return @self.made(lo, ExprKind.Map(entries)) }
+        fields = []
+        for entry in entries {
+            @fields.push(FieldValue{name: entry.name or "", value: entry.value, lo: entry.lo, hi: entry.hi})
+        }
+        @self.made(lo, ExprKind.Record(fields))
+    }
+
+    /// The parts of a string: what is written between `{` and `}` is code if it reads as one. If
+    /// not, there may be code in the braces within it: `{"a": {n}}`.
+    text_literal(self, token: Token) : ExprKind {
+        raw = token.text
+        parts = []
+        kept = 0
+        // The next one is the last of the list.
+        waiting = holes(raw)
+        @waiting.reverse()
+        while len(waiting) > 0 {
+            range = @waiting.pop() or [0, 0]
+            code = self.hole_value(token, range[0], range[1])
+            if code == none {
+                within = holes(byte_slice(raw, range[0], range[1]))
+                @within.reverse()
+                for within { @waiting.push([it[0] + range[0], it[1] + range[0]]) }
+            } else {
+                if kept + 1 < range[0] {
+                    literal = byte_slice(raw, kept, range[0] - 1)
+                    @parts.push(Expr{kind: ExprKind.Text(literal), lo: token.lo, hi: token.hi})
+                }
+                @parts.push(code)
+                kept = range[1] + 1
+            }
+        }
+        if len(parts) == 0 { return ExprKind.Text(raw) }
+        if kept < len(raw) {
+            literal = byte_slice(raw, kept, len(raw))
+            @parts.push(Expr{kind: ExprKind.Text(literal), lo: token.lo, hi: token.hi})
+        }
+        ExprKind.Joined(parts)
+    }
+
+    hole_value(self, token: Token, lo: i64, hi: i64) : Expr? {
+        found = hole(token.text, lo, hi)
+        scanned = scan(found.code)
+        if len(scanned.problems) > 0 { return none }
+        tokens = []
+        // The text of a raw string is not in the file as it is in the token.
+        begin = token.lo + 1
+        written = byte_at(self.source, token.lo) == 34
+            && byte_slice(self.source, begin, begin + len(token.text)) == token.text
+        for inner in scanned.tokens {
+            moved = inner
+            moved.lo = written ? token.lo + 1 + found.origin(inner.lo) : token.lo
+            moved.hi = written ? token.lo + 1 + found.origin(inner.hi) : token.hi
+            @tokens.push(moved)
+        }
+        parser = Parser{source: self.source, tokens, problems: [], integers: self.integers}
+        value = @parser.expr(0)
+        if len(parser.problems) > 0 || !parser.is(Kind.End) { return none }
+        when value.kind {
+            ExprKind.Assign { op: _, place: _, value: _ } => none
+            else => value
+        }
+    }
+}
+
+/// Some keywords are names where they cannot begin anything else.
+names_variable(kind: Kind) : bool => kind == Kind.Ident || kind == Kind.State || kind == Kind.Test
+    || kind == Kind.Err || kind == Kind.Use || kind == Kind.After || kind == Kind.Type || kind == Kind.Code
+    || kind == Kind.Trait || kind == Kind.Scope || kind == Kind.Parallel
+
+/// Line of the byte `at`, counted from 1.
++line_at(source: str, at: i64) : i64 {
+    line = 1
+    from = byte_find(source, NL)
+    while from >= 0 && from < at {
+        line += 1
+        from = byte_find_from(source, NL, from + 1)
+    }
+    line
+}
+
+/// The place that an assignment writes: `@a.n = 1` is `a.n = 1`.
+place(target: Expr) : Expr {
+    when target.kind {
+        ExprKind.Unary { op, value } => op == "@" && is_part(value) ? value : target
+        // Both are variables too.
+        ExprKind.Position => Expr{kind: ExprKind.Name("index"), lo: target.lo, hi: target.hi}
+        ExprKind.Problem => Expr{kind: ExprKind.Name("err"), lo: target.lo, hi: target.hi}
+        else => target
+    }
+}
+
+is_part(value: Expr) : bool {
+    when value.kind {
+        ExprKind.Field { base: _, name: _ } => true
+        ExprKind.Index { base: _, at: _ } => true
+        else => false
+    }
+}
+
+/// `'{ x }` is about `x`, not about a block with it.
+only_value(block: Block) : Expr {
+    whole = Expr{kind: ExprKind.Block(block), lo: block.lo, hi: block.hi}
+    if len(block.stmts) != 1 { return whole }
+    when block.stmts[0].kind {
+        StmtKind.Value { value } => value
+        else => whole
+    }
+}
+
+/// `@` before a chain is about every call in it, as in `@xs.pop().name`.
+marked(lo: i64, expr: Expr) : Expr {
+    whole = when expr.kind {
+        ExprKind.Method { base, name, args } => {
+            if !has_call(base) { expr } else { Expr{kind: ExprKind.Method(marked(lo, base), name, args), lo: expr.lo, hi: expr.hi} }
+        }
+        ExprKind.Field { base, name } => {
+            if has_call(base) { return Expr{kind: ExprKind.Field(marked(lo, base), name), lo: expr.lo, hi: expr.hi} }
+            expr
+        }
+        ExprKind.Index { base, at } => {
+            if has_call(base) { return Expr{kind: ExprKind.Index(marked(lo, base), at), lo: expr.lo, hi: expr.hi} }
+            expr
+        }
+        ExprKind.Slice { base, from, to } => {
+            if has_call(base) { return Expr{kind: ExprKind.Slice(marked(lo, base), from, to), lo: expr.lo, hi: expr.hi} }
+            expr
+        }
+        else => expr
+    }
+    Expr{kind: ExprKind.Unary("@", whole), lo, hi: whole.hi}
+}
+
+/// Is there a method call in the chain that ends here?
+has_call(expr: Expr) : bool {
+    when expr.kind {
+        ExprKind.Method { base: _, name: _, args: _ } => true
+        ExprKind.Field { base, name: _ } => has_call(base)
+        ExprKind.Index { base, at: _ } => has_call(base)
+        ExprKind.Slice { base, from: _, to: _ } => has_call(base)
+        else => false
+    }
+}
+
+/// May `if cond` follow it on the same line?
+takes_guard(stmt: StmtKind) : bool {
+    when stmt {
+        StmtKind.Break => true
+        StmtKind.Continue => true
+        StmtKind.Return { value: _ } => true
+        StmtKind.Fail { message: _ } => true
+        StmtKind.Panic { message: _ } => true
+        StmtKind.AssignAll { places: _, values: _ } => true
+        StmtKind.Bind { binding: _ } => true
+        StmtKind.Value { value } => {
+            when value.kind {
+                ExprKind.Assign { op: _, place: _, value: _ } => true
+                else => false
+            }
+        }
+        else => false
+    }
+}
+
+first_value(source: str) : ExprKind {
+    module = parse("x = " + source).module
+    when module.items[0] {
+        Item.Bind { item } => item.value.kind
+        else => ExprKind.Absent
+    }
+}
+
+test "operators hold as strongly as they should" {
+    when first_value("1 + 2 * 3 == 7 && a") {
+        ExprKind.Binary { op: outer, left, right: _ } => {
+            assert_eq(outer, "&&")
+            when left.kind {
+                ExprKind.Binary { op, left: _, right: _ } => assert_eq(op, "==")
+                else => #assert(false)
+            }
+        }
+        else => #assert(false)
+    }
+}
+
+test "integers" {
+    assert_eq(int_value("1_000"), 1000)
+    assert_eq(int_value("-9223372036854775808"), -9223372036854775807 - 1)
+    assert_eq(int_value("9223372036854775808"), none)
+    assert_eq(int_value("0xFFFF_FFFF_FFFF_FFFF"), -1)
+    assert_eq(int_value("0x1_0000_0000_0000_0000"), none)
+    assert_eq(int_value("0b101"), 5)
+}
+
+test "code in strings knows where it stands" {
+    when first_value("\"a \{b} c\"") {
+        ExprKind.Joined { parts } => {
+            assert_eq(len(parts), 3)
+            assert_eq([parts[1].lo, parts[1].hi], [8, 9])
+        }
+        else => #assert(false)
+    }
+}
+
+test "a mistake does not hide what follows" {
+    result = parse("f() \{ x = = }\ng() => 3\nh() \{ y = ) }\ni() => 4\n")
+    assert_eq(len(result.problems), 2)
+    names = []
+    for item in result.module.items {
+        when item {
+            Item.Fn { item: f } => { @names.push(f.name) }
+            else => {}
+        }
+    }
+    assert_eq(names, ["f", "g", "h", "i"])
+}

@@ -1,0 +1,826 @@
+//! std.fmt.toml — TOML subset: sections, scalars, scalar arrays
+//!
+//! Import with:
+//!   use std.fmt.toml
+//!
+//!   doc = toml_parse(fs_read_str("super.toml") or "") or err { return }
+//!   host = doc.get_str("server.host") or "localhost"
+//!   port = doc.get_int("server.port") or 8080
+//!   tags = doc.get_raw("build.tags") or "[]"
+//!
+//! Keys are stored flattened as "section.key" with the raw value text, so lookup
+//! is a flat scan and nested tables cost nothing. Supported values: basic
+//! strings ("..." with escapes), literal strings ('...'), integers (decimal, `0x`, `0o`,
+//! `0b`, with `_` separators), floats, booleans and flat arrays of scalars.
+//! Inline tables, dates and arrays within arrays are kept as text, for `get_raw`. A quoted key is
+//! stored as it is written, with its quotes. Multiline strings and arrays, and arrays of tables
+//! (`[[name]]`), are not supported, and fail.
+//!
+//! What TOML does not allow fails as well, and the message names the line: a key or a section given
+//! twice, a value where a section is, and text after a value.
+
+use std.core.collections
+use std.core.str
+
+/// `TomlDoc` is a flat table of TOML keys and raw values.
++TomlDoc = {
+    /// Keys on `TomlDoc`. Defaults to `[]`.
+    keys: _ = []
+    /// Vals on `TomlDoc`. Defaults to `[]`.
+    vals: _ = []
+    // Where each key is, for a document that was filled by `put`.
+    -places: HashMap = HashMap.new()
+
+    /// Create a fresh `TomlDoc`.
+    new() : TomlDoc => TomlDoc{keys: [], vals: []}
+
+    /// Index of `key` in `keys`, or -1.
+    slot(self, key: str) : i64 {
+        if len(self.places) == len(self.keys) { return self.places.get(key) or -1 }
+        for self.keys { if it == key { return index } }
+        -1
+    }
+
+    /// Set the text of the value for `key`, in place of the one it had. Gives its index.
+    put(@self, key: str, raw: str) : i64 {
+        at = self.slot(key)
+        if at >= 0 {
+            self.vals[at] = raw
+            return at
+        }
+        at = len(self.keys)
+        if len(self.places) == at { _ = @self.places.put(key, at) }
+        @self.keys.push(key)
+        @self.vals.push(raw)
+        at
+    }
+
+    /// Get raw on this `TomlDoc` (`key`). Returns `str`, or `none`.
+    get_raw(self, key: str) : str? {
+        at = self.slot(key)
+        ensure at >= 0 else { return none }
+        vals = self.vals
+        vals[at]
+    }
+
+    /// How many keys there are.
+    count(self) : i64 => len(self.keys)
+
+    /// Get str on this `TomlDoc` (`key`). Returns `str`, or `none`.
+    get_str(self, key: str) : str? {
+        raw = self.get_raw(key) or none
+        ensure raw != none else { return none }
+        n = toml_len(raw)
+        ensure n >= 2 else { return none }
+        if raw[0] == "\"" && raw[n - 1] == "\"" { return toml_unquote(raw) }
+        if raw[0] == "'" && raw[n - 1] == "'" { return toml_unquote(raw) }
+        none
+    }
+
+    /// Get int on this `TomlDoc` (`key`). Returns `i64`, or `none`.
+    get_int(self, key: str) : i64? {
+        raw = self.get_raw(key) or none
+        ensure raw != none else { return none }
+        toml_parse_int(raw)
+    }
+
+    /// Get bool on this `TomlDoc` (`key`). Returns `bool`, or `none`.
+    get_bool(self, key: str) : bool? {
+        raw = self.get_raw(key) or none
+        ensure raw != none else { return none }
+        if raw == "true" { return true }
+        if raw == "false" { return false }
+        none
+    }
+
+    /// Get float on this `TomlDoc` (`key`). Returns `f64`, or `none`.
+    get_float(self, key: str) : f64? {
+        raw = self.get_raw(key) or none
+        ensure raw != none else { return none }
+        toml_parse_float(raw)
+    }
+}
+
+/// Toml len (`s`). Returns `i64`.
++toml_len(s: str) : i64 => host.sys_str_len(s)
+
+/// Toml is space (`c`).
++toml_is_space(c: str) : bool => c == " " || c == "\t" || c == "\r"
+
+/// `s` without spaces, tabs and returns at both ends.
++toml_trim(s: str) : str {
+    lo = -1
+    hi = 0
+    for s {
+        if !toml_is_space(it) {
+            if lo < 0 { lo = index }
+            hi = index + 1
+        }
+    }
+    ensure lo >= 0 else { return "" }
+    s[lo..hi]
+}
+
+/// Drop a trailing `# comment` that is not inside a string.
++toml_strip_comment(line: str) : str {
+    quote = ""
+    skip = false
+    for line {
+        if skip {
+            skip = false
+        } else if quote != "" {
+            if it == "\\" && quote == "\"" { skip = true }
+            if it == quote { quote = "" }
+        } else {
+            if it == "#" { return line[0..index] }
+            if it == "\"" || it == "'" { quote = it }
+        }
+    }
+    line
+}
+
+/// Index of `ch` in `s`, or -1.
++toml_find(s: str, ch: str) : i64 {
+    for s { if it == ch { return index } }
+    -1
+}
+
+// --- parsing -----------------------------------------------------------------------------
+
+/// How deep arrays and inline tables can be nested.
++TOML_MAX_DEPTH = 100
+
+// What a path stands for in a document that is being read.
+TOML_IMPLIED = 1 // a table, because a section below it was named
+TOML_SECTION = 2 // a table that has its `[section]`
+TOML_DOTTED = 3 // a table, because of a key such as `a.b = 1`
+TOML_VALUE = 4
+
+/// One line of a document, read from left to right.
+TomlLine = {
+    chars: _ = []
+    at: i64 = 0
+
+    peek(self) : str => self.at < len(self.chars) ? self.chars[self.at] : ""
+
+    /// What was read since `start`.
+    since(self, start: i64) : str {
+        out = ""
+        for start..self.at { out += self.chars[it] }
+        out
+    }
+
+    skip_space(@self) {
+        while self.at < len(self.chars) && toml_is_space(self.chars[self.at]) { self.at += 1 }
+    }
+
+    /// Fails when anything but a comment is left.
+    finish(@self) : bool! {
+        @self.skip_space()
+        c = self.peek()
+        ensure c == "" || c == "#" else {
+            fail "nothing can follow the value, only a comment"
+        }
+        true
+    }
+
+    /// The parts of a key such as `a.b."c d"`, as they are written.
+    path(@self) : _! {
+        parts = []
+        while true {
+            @self.skip_space()
+            start = self.at
+            c = self.peek()
+            if c == "\"" || c == "'" {
+                @self.string() or err { fail err }
+            } else {
+                while toml_is_key_char(self.peek()) { self.at += 1 }
+                ensure self.at > start else { fail "expected a name" }
+            }
+            @parts.push(self.since(start))
+            @self.skip_space()
+            if self.peek() != "." { return parts }
+            self.at += 1
+        }
+        parts
+    }
+
+    /// Go to the end of the string that starts here.
+    string(@self) : bool! {
+        quote = self.peek()
+        self.at += 1
+        if self.peek() == quote && self.at + 1 < len(self.chars) && self.chars[self.at + 1] == quote {
+            fail "multiline strings are not supported"
+        }
+        while self.peek() != quote {
+            c = self.peek()
+            ensure c != "" else { fail "a string without its closing quote" }
+            code = host.sys_ord(c)
+            ensure (code >= 32 && code != 127) || code == 9 else { fail "a control character in a string" }
+            self.at += 1
+            if c == "\\" && quote == "\"" {
+                e = self.peek()
+                self.at += 1
+                digits = e == "u" ? 4 : (e == "U" ? 8 : 0)
+                ensure digits > 0 || (e != "" && contains("btnfr\"\\", e)) else { fail "an unknown escape in a string" }
+                for 0..digits {
+                    ensure toml_radix(self.peek(), 16) != none else { fail "an unknown escape in a string" }
+                    self.at += 1
+                }
+            }
+        }
+        self.at += 1
+        true
+    }
+
+    /// Go to the end of the value that starts here.
+    value(@self, depth: i64) : bool! {
+        ensure depth < TOML_MAX_DEPTH else { fail "arrays are nested too deep" }
+        c = self.peek()
+        if c == "\"" || c == "'" { return @self.string() }
+        if c == "[" || c == "\{" { return @self.collection(c == "[" ? "]" : "}", depth) }
+        start = self.at
+        @self.word()
+        // A date and a time can stand apart.
+        if self.at - start == 10 && self.peek() == " " && toml_is_date(self.since(start)) {
+            self.at += 1
+            if toml_digit(self.peek()) >= 0 { @self.word() } else { self.at -= 1 }
+        }
+        word = self.since(start)
+        ensure word != "" else { fail "missing value" }
+        if word == "true" || word == "false" || toml_is_date(word) { return true }
+        if toml_parse_int(word) != none || toml_parse_float(word) != none { return true }
+        fail "`{word}` is no value; a text needs quotes"
+    }
+
+    word(@self) {
+        while self.peek() != "" && !toml_is_space(self.peek()) && !contains(",]}#", self.peek()) { self.at += 1 }
+    }
+
+    /// An array, or an inline table when `close` is a brace.
+    collection(@self, close: str, depth: i64) : bool! {
+        self.at += 1
+        some = false
+        while true {
+            @self.skip_space()
+            // A comma can stand after the last element of an array.
+            if self.peek() == close && (close == "]" || !some) { break }
+            if close == "}" {
+                _ = @self.path() or err { fail err }
+                ensure self.peek() == "=" else { fail "expected `=` in an inline table" }
+                self.at += 1
+                @self.skip_space()
+            }
+            if self.peek() == "" || self.peek() == "#" { fail "`{close}` is missing; arrays and inline tables have to end on their line" }
+            @self.value(depth + 1) or err { fail err }
+            some = true
+            @self.skip_space()
+            if self.peek() == close { break }
+            if self.peek() == "" || self.peek() == "#" { fail "`{close}` is missing; arrays and inline tables have to end on their line" }
+            ensure self.peek() == "," else { fail "expected `,` or `{close}`" }
+            self.at += 1
+        }
+        self.at += 1
+        true
+    }
+}
+
+/// Characters of a name without quotes. Letters of every script are taken.
+toml_is_key_char(c: str) : bool => c != "" && (is_ascii_alnum(c) || c == "-" || c == "_" || host.sys_ord(c) >= 128)
+
+/// A date, a time, or both, by their form.
+toml_is_date(s: str) : bool {
+    shape = ""
+    for s { shape += toml_digit(it) >= 0 ? "0" : it }
+    if starts_with(shape, "0000-00-00") {
+        n = char_count(shape)
+        if n == 10 { return true }
+        ensure contains("Tt ", shape[10]) else { return false }
+        shape = shape[11..n]
+        n = char_count(shape)
+        if n > 0 && contains("Zz", shape[n - 1]) {
+            shape = shape[0..(n - 1)]
+        } else if n > 6 && (ends_with(shape, "+00:00") || ends_with(shape, "-00:00")) {
+            shape = shape[0..(n - 6)]
+        }
+    }
+    if shape == "00:00:00" { return true }
+    ensure starts_with(shape, "00:00:00.") && char_count(shape) > 9 else { return false }
+    for shape[9..char_count(shape)] { if it != "0" { return false } }
+    true
+}
+
+/// A name of a path that is the same for `a`, `"a"` and `'a'`.
+toml_same_name(part: str) : str => toml_quote(toml_unquote(part))
+
+/// Read a document, or fail and name the line that is wrong.
++toml_parse(text: str) : TomlDoc! {
+    doc = TomlDoc.new()
+    known = HashMap.new()
+    section = ""
+    inside = ""
+    for split(text, "\n") {
+        line = TomlLine{chars: toml_chars(it)}
+        number = index + 1
+        @line.skip_space()
+        if line.peek() == "" || line.peek() == "#" { continue }
+        if line.peek() == "[" {
+            line.at += 1
+            ensure line.peek() != "[" else {
+                fail "toml: arrays of tables are not supported, on line {number}"
+            }
+            parts = @line.path() or err { fail "toml: section without a name on line {number}: {err}" }
+            ensure line.peek() == "]" else {
+                fail "toml: unterminated section header on line {number}"
+            }
+            line.at += 1
+            @line.finish() or err { fail "toml: line {number}: {err}" }
+            section = join(parts, ".")
+            path = ""
+            for parts {
+                path = path + "." + toml_same_name(it)
+                kind = known.get(path) or 0
+                last = index == len(parts) - 1
+                ensure kind != TOML_VALUE && (!last || kind <= TOML_IMPLIED) else {
+                    fail "toml: `{section}` on line {number} was given before"
+                }
+                if last || kind == 0 { _ = @known.put(path, last ? TOML_SECTION : TOML_IMPLIED) }
+            }
+            inside = path
+            continue
+        }
+        parts = @line.path() or err { fail "toml: expected key = value on line {number}: {err}" }
+        ensure line.peek() == "=" else {
+            fail "toml: expected key = value on line {number}"
+        }
+        line.at += 1
+        @line.skip_space()
+        ensure line.peek() != "" && line.peek() != "#" else {
+            fail "toml: missing value on line {number}"
+        }
+        start = line.at
+        @line.value(0) or err { fail "toml: line {number}: {err}" }
+        raw = line.since(start)
+        @line.finish() or err { fail "toml: line {number}: {err}" }
+        key = join(parts, ".")
+        path = inside
+        for parts {
+            path = path + "." + toml_same_name(it)
+            kind = known.get(path) or 0
+            last = index == len(parts) - 1
+            ensure last ? kind == 0 : (kind != TOML_VALUE && kind != TOML_SECTION) else {
+                fail "toml: `{key}` on line {number} was given before"
+            }
+            _ = @known.put(path, last ? TOML_VALUE : TOML_DOTTED)
+        }
+        @doc.put(section == "" ? key : section + "." + key, raw)
+    }
+    doc
+}
+
+toml_chars(s: str) : _ {
+    out = []
+    for s { @out.push(it) }
+    out
+}
+
+// --- typed getters -------------------------------------------------------------------------
+
+/// The text of a quoted string: `'...'` as it is, `"..."` with its escapes decoded. Anything else
+/// is returned unchanged.
++toml_unquote(raw: str) : str {
+    n = toml_len(raw)
+    ensure n >= 2 && raw[0] == raw[n - 1] else { return raw }
+    if raw[0] == "'" { return raw[1..(n - 1)] }
+    ensure raw[0] == "\"" else { return raw }
+    out = ""
+    chars = toml_chars(raw)
+    i = 1
+    while i < n - 1 {
+        c = chars[i]
+        i += 1
+        if c == "\\" && i < n - 1 {
+            c = chars[i]
+            i += 1
+            // `\uXXXX` and `\UXXXXXXXX` name a character by its code.
+            digits = 0
+            if c == "u" { digits = 4 }
+            if c == "U" { digits = 8 }
+            if digits > 0 && i + digits < n {
+                name = ""
+                for i..(i + digits) { name += chars[it] }
+                c = host.sys_chr(toml_radix(name, 16) or -1)
+                // No character has this code.
+                if c == "" { c = host.sys_chr(65533) }
+                i += digits
+            }
+            if digits == 0 { c = toml_unescape(c) }
+        }
+        out += c
+    }
+    out
+}
+
+toml_unescape(c: str) : str {
+    if c == "n" { return "\n" }
+    if c == "t" { return "\t" }
+    if c == "r" { return "\r" }
+    if c == "b" { return host.sys_chr(8) }
+    if c == "f" { return host.sys_chr(12) }
+    c
+}
+
+/// Toml digit (`c`). Returns `i64`.
++toml_digit(c: str) : i64 {
+    digits = "0123456789"
+    pos = -1
+    for 0..10 {
+        if digits[it] == c { pos = it }
+    }
+    pos
+}
+
+/// The digits of `raw` as a number in `base` (2..=16), or none when a character is no such digit
+/// or the number does not fit.
+toml_radix(raw: str, base: i64) : i64? {
+    ensure raw != "" else { return none }
+    acc = 0
+    for 0..toml_len(raw) {
+        d = host.sys_str_find("0123456789abcdef", raw[it])
+        if d < 0 { d = host.sys_str_find("0123456789ABCDEF", raw[it]) }
+        ensure d >= 0 && d < base && acc <= (9223372036854775807 - d) / base else { return none }
+        acc = acc * base + d
+    }
+    acc
+}
+
+/// `raw` without its `_` separators, or none when one does not stand between two digits.
+toml_digits(raw: str) : str? {
+    out = ""
+    n = toml_len(raw)
+    for 0..n {
+        if raw[it] != "_" { out = "{out}{raw[it]}" } else {
+            ensure it > 0 && it < n - 1 else { return none }
+            if toml_radix(raw[it - 1], 16) == none || toml_radix(raw[it + 1], 16) == none { return none }
+        }
+    }
+    out
+}
+
+/// The integer written in `raw`: decimal with an optional sign, `0x`, `0o` or `0b`. None when it
+/// is something else or does not fit in 64 bits.
++toml_parse_int(raw: str) : i64? {
+    text = toml_digits(raw) or none
+    ensure text != none && text != "" else { return none }
+    n = toml_len(text)
+    if text[0] == "0" && n > 2 {
+        if text[1] == "x" { return toml_radix(text[2..n], 16) }
+        if text[1] == "o" { return toml_radix(text[2..n], 8) }
+        if text[1] == "b" { return toml_radix(text[2..n], 2) }
+    }
+    if text == "-9223372036854775808" { return -9223372036854775807 - 1 }
+    from = 0
+    if text[0] == "-" || text[0] == "+" { from = 1 }
+    ensure !toml_leading_zero(text[from..n]) else { return none }
+    size = toml_radix(text[from..n], 10) or none
+    ensure size != none else { return none }
+    if text[0] == "-" { return -size }
+    size
+}
+
+/// The float written in `raw`, or none: digits with an optional sign, fraction and exponent, or
+/// `inf` and `nan` with an optional sign. An integer is read as a float too.
++toml_parse_float(raw: str) : f64? {
+    text = toml_digits(raw) or none
+    ensure text != none && text != "" else { return none }
+    n = toml_len(text)
+    from = 0
+    if text[0] == "-" || text[0] == "+" { from = 1 }
+    body = text[from..n]
+    x = 0.0
+    if body == "inf" { x = 1.0 / 0.0 } else {
+        if body == "nan" { x = 0.0 / 0.0 } else {
+            i = toml_digits_end(body, 0)
+            ensure i > 0 && !toml_leading_zero(body) else { return none }
+            if body[i] == "." {
+                end = toml_digits_end(body, i + 1)
+                ensure end > i + 1 else { return none }
+                i = end
+            }
+            if body[i] == "e" || body[i] == "E" {
+                i += 1
+                if body[i] == "+" || body[i] == "-" { i += 1 }
+                end = toml_digits_end(body, i)
+                ensure end > i else { return none }
+                i = end
+            }
+            ensure i == toml_len(body) else { return none }
+            x = host.sys_parse_float(body)
+        }
+    }
+    if text[0] == "-" { x = -x }
+    x
+}
+
+/// `012`: TOML does not allow it, as some take it for a number in base 8.
+toml_leading_zero(s: str) : bool => toml_len(s) > 1 && s[0] == "0" && toml_digit(s[1]) >= 0
+
+/// Index behind the decimal digits that start at `from`.
+toml_digits_end(s: str, from: i64) : i64 {
+    i = from
+    while toml_digit(s[i]) >= 0 { i += 1 }
+    i
+}
+
+/// The raw elements of an array, in order. Empty when `raw` is no array.
++toml_array_items(raw: str) : _ {
+    items = []
+    n = toml_len(raw)
+    ensure n >= 2 && raw[0] == "[" && raw[n - 1] == "]" else { return items }
+    quote = ""
+    skip = false
+    // Commas within an inner array or table do not separate.
+    depth = 0
+    piece = ""
+    for raw {
+        if index == 0 { continue }
+        if skip {
+            skip = false
+        } else if quote != "" {
+            // Only basic strings have escapes.
+            if it == "\\" && quote == "\"" { skip = true }
+            if it == quote { quote = "" }
+        } else {
+            if it == "\"" || it == "'" { quote = it }
+            if depth == 0 && (it == "," || index == n - 1) {
+                piece = toml_trim(piece)
+                if piece != "" { @items.push(piece) }
+                piece = ""
+                continue
+            }
+            if it == "[" || it == "\{" { depth += 1 }
+            if it == "]" || it == "}" { depth -= 1 }
+        }
+        piece += it
+    }
+    items
+}
+
+/// Raw element `i` of a flat array, or none.
++toml_array_at(raw: str, i: i64) : str? {
+    items = toml_array_items(raw)
+    ensure i >= 0 && i < host.sys_arr_len(items) else { return none }
+    items[i]
+}
+
+/// How many elements a flat array has.
++toml_array_len(raw: str) : i64 => host.sys_arr_len(toml_array_items(raw))
+
+/// `s` as a basic string: quoted, with quotes, backslashes and control characters escaped.
++toml_quote(s: str) : str {
+    out = ""
+    for s {
+        c = it
+        code = host.sys_ord(c)
+        if c == "\"" || c == "\\" { out = "{out}\\{c}" } else {
+            if code >= 32 && code != 127 { out = "{out}{c}" } else { out = "{out}{toml_escape(code)}" }
+        }
+    }
+    "\"{out}\""
+}
+
+toml_escape(code: i64) : str {
+    if code == 10 { return "\\n" }
+    if code == 9 { return "\\t" }
+    if code == 13 { return "\\r" }
+    hex = "0123456789ABCDEF"
+    "\\u00{hex[code / 16]}{hex[code % 16]}"
+}
+
+/// Toml section (`name`). Returns `str`.
++toml_section(name: str) : str => "[{name}]"
+/// Toml kv (`key`, `raw`). Returns `str`.
++toml_kv(key: str, raw: str) : str => "{key} = {raw}"
+
+/// The document as text: keys without a section first, then every section once.
++toml_encode(doc: TomlDoc) : str {
+    names = [""]
+    places = HashMap.new()
+    _ = @places.put("", 0)
+    // For each key the number of its section, and for each section how many keys it has.
+    owners = []
+    sizes = [0]
+    dots = []
+    for doc.keys {
+        dot = toml_last_dot(it)
+        name = it[0..(dot < 0 ? 0 : dot)]
+        at = places.get(name) or -1
+        if at < 0 {
+            at = len(names)
+            _ = @places.put(name, at)
+            @names.push(name)
+            @sizes.push(0)
+        }
+        @owners.push(at)
+        @dots.push(dot)
+        sizes[at] += 1
+    }
+    // Numbers of the keys, section by section.
+    order = arr_new(len(doc.keys), 0)
+    next = [0]
+    for sizes { @next.push(next[index] + it) }
+    for owners {
+        order[next[it]] = index
+        next[it] += 1
+    }
+    out = ""
+    open = 0
+    for order {
+        if owners[it] != open {
+            open = owners[it]
+            if out != "" { out += "\n" }
+            out += "[{names[open]}]\n"
+        }
+        key = doc.keys[it]
+        out += "{key[(dots[it] + 1)..toml_len(key)]} = {doc.vals[it]}\n"
+    }
+    out
+}
+
+/// Index of the last dot of a flattened key that is not inside quotes, or -1.
+toml_last_dot(key: str) : i64 {
+    dot = -1
+    quote = ""
+    skip = false
+    for key {
+        if skip {
+            skip = false
+        } else if quote != "" {
+            if it == "\\" && quote == "\"" { skip = true }
+            if it == quote { quote = "" }
+        } else {
+            if it == "\"" || it == "'" { quote = it }
+            if it == "." { dot = index }
+        }
+    }
+    dot
+}
+
+/// Test that parse sections, scalars and comments.
+test "parse sections, scalars and comments" {
+    src = "title = \"super\"\n# a comment\n[server]\nhost = \"0.0.0.0\"  # inline\nport = 8_080\ntls = true\n\n[server.limits]\nrate = 2.5\n"
+    doc = toml_parse(src) or TomlDoc.new()
+    assert_eq(doc.count(), 5)
+    assert_eq(doc.get_str("title") or "?", "super")
+    assert_eq(doc.get_str("server.host") or "?", "0.0.0.0")
+    assert_eq(doc.get_int("server.port") or 0, 8080)
+    #assert(doc.get_bool("server.tls") or false)
+    assert_eq(doc.get_float("server.limits.rate") or 0.0, 2.5)
+}
+
+/// Test the number forms of TOML, and that what is not a number is none.
+test "number forms" {
+    assert_eq(toml_parse_int("0xDEAD_beef"), 3735928559)
+    assert_eq(toml_parse_int("0o755"), 493)
+    assert_eq(toml_parse_int("-0b1"), none)
+    assert_eq(toml_parse_int("9223372036854775808"), none)
+    assert_eq(toml_parse_int("-9223372036854775808"), -9223372036854775807 - 1)
+    assert_eq(toml_parse_int("1__0"), none)
+    assert_eq(toml_parse_float("6.626e-34"), 6.626e-34)
+    assert_eq(toml_parse_float("0.1"), 0.1)
+    assert_eq(toml_parse_float("-inf"), -1.0 / 0.0)
+    assert_eq(toml_parse_float("1."), none)
+    assert_eq(toml_parse_float("1.5.2"), none)
+}
+
+/// Test that every escape is decoded, and that quoting undoes it.
+test "all string escapes" {
+    assert_eq(toml_unquote("\"\\u00e9\\U0001F980\\r\\t\\\\n\""), "é🦀\r\t\\n")
+    assert_eq(toml_unquote("\"\\uD800\\uzzzz\""), "{host.sys_chr(65533)}{host.sys_chr(65533)}")
+    assert_eq(toml_quote("a\r{host.sys_chr(1)}"), "\"a\\r\\u0001\"")
+}
+
+/// Test that a comma inside a literal string does not end the element.
+test "literal strings in arrays" {
+    assert_eq(toml_array_items("['a,b', \"c\\\",d\", 'e\\']"), ["'a,b'", "\"c\\\",d\"", "'e\\'"])
+}
+
+/// Test that keys put after a section still land in theirs.
+test "encode groups sections" {
+    doc = TomlDoc.new()
+    @doc.put("a.x", "1")
+    @doc.put("top", "2")
+    @doc.put("b.y", "3")
+    @doc.put("a.z", "4")
+    assert_eq(toml_encode(doc), "top = 2\n\n[a]\nx = 1\nz = 4\n\n[b]\ny = 3\n")
+}
+
+/// Test that missing keys and wrong types are none.
+test "missing keys and wrong types are none" {
+    doc = toml_parse("a = 1\nb = \"x\"\nc = true\n") or TomlDoc.new()
+    assert_eq(doc.get_int("zzz") or -1, -1)
+    assert_eq(doc.get_int("b") or -1, -1)
+    assert_eq(doc.get_str("a") or "none", "none")
+    #assert(!(doc.get_bool("a") or false))
+    assert_eq(doc.get_float("b") or 0.0, 0.0)
+}
+
+/// Test that string escapes and literal strings.
+test "string escapes and literal strings" {
+    doc = toml_parse("a = \"say \\\"hi\\\"\\n\"\nb = 'C:\\path'\nc = \"has # hash\"\n") or TomlDoc.new()
+    assert_eq(doc.get_str("a") or "?", "say \"hi\"\n")
+    assert_eq(doc.get_str("b") or "?", "C:\\path")
+    assert_eq(doc.get_str("c") or "?", "has # hash")
+}
+
+/// Test that negative numbers.
+test "negative numbers" {
+    doc = toml_parse("i = -42\nf = -0.5\n") or TomlDoc.new()
+    assert_eq(doc.get_int("i") or 0, -42)
+    assert_eq(doc.get_float("f") or 0.0, 0.0 - 0.5)
+}
+
+/// Test that nothing is given twice.
+test "a key or section given twice fails" {
+    for ["a = 1\na = 2", "a = 1\n\"a\" = 2", "[t]\nx = 1\n[t]\ny = 2", "a = 1\n[a]", "[a]\nb = 1\n[a.b]", "a.b = 1\na = 2", "a = 1\na.b = 2", "[a]\nb.c = 1\n[a.b]", "[a.b]\n[a]\nb.c = 1", "[[p]]\nn = 1\n[[p]]\nn = 2"] {
+        #assert_err(toml_parse(it))
+    }
+    doc = toml_parse("[a.b]\nx = 1\n[a]\ny = 2\nc.d = 3\nc.e = 4\n") or TomlDoc.new()
+    assert_eq(doc.keys, ["a.b.x", "a.y", "a.c.d", "a.c.e"])
+    // `put` replaces.
+    @doc.put("a.y", "5")
+    assert_eq(doc.get_int("a.y"), 5)
+}
+
+/// Test that a line holds one whole value.
+test "damaged values fail" {
+    for ["a = \"x\" junk \"y\"", "a = [1, 2", "a = 1 2", "a = [1 2]", "a = [1,,2]", "a = word", "a = \"x", "a = 'x", "a = \"\\q\"", "a = \"\"\"x\"\"\"", "a = 012", "a = 2026-1-1", "a b = 1", "a. = 1", "[a] b = 1", "[a] ]", "a = \{b = 1", "a = \{b = 1,}", "a = 1 = 2"] {
+        #assert_err(toml_parse(it))
+    }
+    why = ""
+    _ = toml_parse("a = 1\n\nb = 1 2") or err {
+        why = err
+        TomlDoc.new()
+    }
+    assert_eq(why, "toml: line 3: nothing can follow the value, only a comment")
+}
+
+/// Test that values without a type of their own are kept as text.
+test "dates, inline tables and inner arrays are kept as text" {
+    doc = toml_parse("d = 1979-05-27 07:32:00Z # x\nt = 07:32:00.5\np = \{ x = 1, \"y z\" = [2, 3] }\nm = [[1, 2], ['a,]', 3],]\n\"a.b=c\" . d = 1") or err { panic err }
+    assert_eq(doc.get_raw("d") or "?", "1979-05-27 07:32:00Z")
+    assert_eq(doc.get_raw("t") or "?", "07:32:00.5")
+    assert_eq(doc.get_raw("p") or "?", "\{ x = 1, \"y z\" = [2, 3] }")
+    assert_eq(toml_array_items(doc.get_raw("m") or "?"), ["[1, 2]", "['a,]', 3]"])
+    assert_eq(doc.get_int("\"a.b=c\".d") or 0, 1)
+    assert_eq((toml_parse(toml_encode(doc)) or TomlDoc.new()).count(), 5)
+}
+
+/// Test that a document of many keys takes no time per key for each other key.
+test "many keys" {
+    doc = TomlDoc.new()
+    for i in 0..20000 { @doc.put("s{i % 100}.key{i}", "{i}") }
+    back = toml_parse(toml_encode(doc)) or TomlDoc.new()
+    #assert(back.count() == 20000 && back.get_int("s7.key19907") == 19907 && back.slot("s7.key8") == -1)
+}
+
+/// Test that arrays of scalars.
+test "arrays of scalars" {
+    doc = toml_parse("tags = [\"a\", \"b, c\", 3]\nempty = []\n") or TomlDoc.new()
+    raw = doc.get_raw("tags") or "[]"
+    assert_eq(toml_array_len(raw), 3)
+    assert_eq(toml_array_at(raw, 0) or "?", "\"a\"")
+    assert_eq(toml_unquote(toml_array_at(raw, 1) or "?"), "b, c")
+    assert_eq(toml_array_at(raw, 2) or "?", "3")
+    assert_eq(toml_array_at(raw, 3) or "none", "none")
+    assert_eq(toml_array_len(doc.get_raw("empty") or "[]"), 0)
+}
+
+/// Test that malformed documents fail.
+test "malformed documents fail" {
+    assert_eq((toml_parse("[server\nport = 1") or TomlDoc.new()).count(), 0)
+    assert_eq((toml_parse("no equals here") or TomlDoc.new()).count(), 0)
+    assert_eq((toml_parse("k =") or TomlDoc.new()).count(), 0)
+    assert_eq((toml_parse("[]\nk = 1") or TomlDoc.new()).count(), 0)
+}
+
+/// Test that encode helpers.
+test "encode helpers" {
+    assert_eq(toml_quote("a\"b"), "\"a\\\"b\"")
+    assert_eq(toml_section("server"), "[server]")
+    assert_eq(toml_kv("port", "8080"), "port = 8080")
+}
+
+/// Test that encode / parse round trip.
+test "encode / parse round trip" {
+    doc = TomlDoc.new()
+    @doc.put("name", toml_quote("super"))
+    @doc.put("server.host", toml_quote("localhost"))
+    @doc.put("server.port", "9000")
+    text = toml_encode(doc)
+    assert_eq(text, "name = \"super\"\n\n[server]\nhost = \"localhost\"\nport = 9000\n")
+    back = toml_parse(text) or TomlDoc.new()
+    assert_eq(back.get_str("server.host") or "?", "localhost")
+    assert_eq(back.get_int("server.port") or 0, 9000)
+    assert_eq(back.get_str("name") or "?", "super")
+}

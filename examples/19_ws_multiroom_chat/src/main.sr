@@ -1,0 +1,324 @@
+// Chat in many rooms over one WebSocket: binary messages, numbered so that nobody misses any
+//
+// Run:   super run examples/19_ws_multiroom_chat/src/main.sr
+// Serve: super run examples/19_ws_multiroom_chat/src/main.sr -- --serve 127.0.0.1:8080
+//        A client connects to ws://127.0.0.1:8080/chat and sends messages as `Message` has them.
+// Test:  super test examples/19_ws_multiroom_chat/
+
+use std.core.bytes
+use std.net.http
+use std.net.ws
+use std.sys.cli
+use std.sys.signal
+
+/// Messages a room remembers for those who come back, and messages that may wait for one client.
++Recent, +Backlog = 50, 200
+
+/// On the wire a kind is its position in this list.
++Kind = {
+    /// With the last number the client has seen. The answer has the last number of the room, and
+    /// what lies between follows.
+    Join
+    Leave
+    /// To everyone in the room, its author too.
+    Say
+    /// The answer to saying something in a room one has not joined.
+    Refused
+}
+
+/// On the wire: 1 byte kind, 4 bytes number, 1 byte length of the room, room, text. A WebSocket
+/// keeps messages apart, so no length of the whole is needed.
++Message = {
+    kind: i64
+    room: str
+    /// Counts what was said in the room, from 1.
+    number: i64 = 0
+    text: str = ""
+
+    bytes(self) : _ {
+        out, room = ByteBuf.new(), str_to_bytes(self.room)
+        @out.put_u8(self.kind)
+        @out.put_u32_be(self.number)
+        @out.put_u8(len(room))
+        @out.put_bytes(room)
+        @out.put_str(self.text)
+        out.data
+    }
+}
+
++read_message(data: _) : Message! {
+    from = reader(data)
+    kind = @from.read_u8() or err { fail err }
+    number = @from.read_u32_be() or err { fail err }
+    size = @from.read_u8() or err { fail err }
+    room = @from.read_n(size) or err { fail err }
+    text = @from.read_n(from.remaining()) or err { fail err }
+    Message{kind, room: bytes_to_str(room), number, text: bytes_to_str(text)}
+}
+
+Client = {
+    id: i64
+    out: chan[Message]
+    /// How many messages wait in `out`.
+    waiting: _
+
+    /// Queue `message`, unless the client is too far behind. It will see the gap in the numbers
+    /// and can join again with the last one it has, so nobody has to wait for it.
+    tell(self, message: Message) {
+        waiting = self.waiting
+        if waiting.load() < Backlog {
+            @waiting += 1
+            self.out.send(message)
+        }
+    }
+}
+
+Room = {
+    number: i64 = 0
+    recent: _ = []
+    members: _ = {}
+
+    take(@self, from: Client, message: Message) {
+        id = "{from.id}"
+        when message.kind {
+            Kind.Join => {
+                self.members[id] = from
+                from.tell(Message{kind: Kind.Join, room: message.room, number: self.number})
+                for self.recent { if it.number > message.number { from.tell(it) } }
+            }
+            Kind.Leave => {
+                @self.members.remove(id)
+                from.tell(message)
+            }
+            else => {
+                if message.kind != Kind.Say || !self.members.has(id) {
+                    from.tell(Message{kind: Kind.Refused, room: message.room})
+                    return
+                }
+                self.number += 1
+                said = Message{kind: Kind.Say, room: message.room, number: self.number, text: message.text}
+                if len(self.recent) == Recent { @self.recent.remove(0) }
+                @self.recent.push(said)
+                for self.members.values() { it.tell(said) }
+            }
+        }
+    }
+}
+
+Event = {
+    Got(client: Client, message: Message)
+    Gone(client: Client)
+}
+
+/// The only task that touches the rooms.
+hub(events: chan[Event]) {
+    rooms = {}
+    for event in events {
+        when event {
+            Event.Got { client, message } => {
+                room = rooms[message.room] or Room{}
+                @room.take(client, message)
+                rooms[message.room] = room
+            }
+            Event.Gone { client } => {
+                for name in rooms.keys() {
+                    room = rooms[name]
+                    @room.members.remove("{client.id}")
+                    rooms[name] = room
+                }
+                client.out.close()
+            }
+        }
+    }
+}
+
+/// One connection. The reader runs here, the writer in a task beside it.
+chat(conn: _, req: Request, id: i64, events: chan[Event]) {
+    ws = WsConn.accept(conn, req) or err { return }
+    client = Client{id, out: chan[Message](Backlog), waiting: shared 0}
+    writer = spawn deliver(@ws, client)
+    loop {
+        got = @ws.recv() or err { break }
+        message = read_message(got.data) or err {
+            @ws.close(1007, "not a message")
+            break
+        }
+        events.send(Event.Got(client, message))
+    }
+    events.send(Event.Gone(client))
+    await writer
+    @ws.close(1000, "bye")
+}
+
+deliver(@ws: WsConn, client: Client) {
+    waiting = client.waiting
+    for message in client.out {
+        @waiting -= 1
+        @ws.send_binary(message.bytes()) or err { break }
+    }
+}
+
++chat_app(events: chan[Event]) : App {
+    app, next = App.new(), shared 0
+    @app.get("/chat", |req| {
+        id = @next += 1
+        takeover(|conn| { chat(conn, req, id, events) })
+    })
+    app
+}
+
+/// A server on a free local port while `visit` runs, given the address.
+with_server(visit: _) {
+    events = chan[Event](256)
+    srv = Server.listen("127.0.0.1:0") or err { panic err }
+    stop = Notify.graceful() or err { panic err }
+    rooms = spawn hub(events)
+    app = chat_app(events)
+    server = spawn { Server.serve(@srv, @app, stop) }
+    visit("ws://127.0.0.1:{srv.port()}/chat")
+    stop.inject(SIGTERM) or err { panic err }
+    await server or err { panic err }
+    @stop.close()
+    events.close()
+    await rooms
+}
+
+connect(url: str) : WsConn {
+    ws = WsConn.connect(url) or err { panic err }
+    ws.set_timeout(5000)
+    ws
+}
+
+send(@ws: WsConn, kind: Kind, room: str, number: i64, text: str) {
+    @ws.send_binary(Message{kind, room, number, text}.bytes()) or err { panic err }
+}
+
+join(@ws: WsConn, room: str, seen: i64) { send(@ws, Kind.Join, room, seen, "") }
+
+say(@ws: WsConn, room: str, text: str) { send(@ws, Kind.Say, room, 0, text) }
+
+/// The next message for people, or why there is none.
+heard(@ws: WsConn) : str {
+    got = @ws.recv() or err { return "closed {ws.close_code}" }
+    message = read_message(got.data) or err { return err }
+    name = ["joined", "left", "said", "refused"][message.kind]
+    "{message.room} {message.number} {name} {message.text}".trim()
+}
+
+/// Follow two rooms over one connection, lose it, and catch up over the next.
+demo(url: str) {
+    omar, amina = connect(url), connect(url)
+    for ["garden", "kitchen"] {
+        join(@amina, it, 0)
+        join(@omar, it, 0)
+        print("amina: {heard(@amina)}")
+    }
+    say(@omar, "garden", "the figs are ripe")
+    say(@omar, "kitchen", "jam, anyone?")
+    for 0..2 { print("amina: {heard(@amina)}") }
+    @amina.close(1000, "bye")
+    say(@omar, "garden", "the birds found them")
+    say(@omar, "garden", "too late")
+    // Omar has heard all of it once the last number is back.
+    for 0..6 { heard(@omar) }
+    amina = connect(url)
+    join(@amina, "garden", 1)
+    for 0..3 { print("amina: {heard(@amina)}") }
+    @amina.close(1000, "bye")
+    @omar.close(1000, "bye")
+}
+
++main() {
+    args = cli_args().skip(1)
+    if len(args) == 2 && args[0] == "--serve" {
+        events = chan[Event](256)
+        _rooms = spawn hub(events)
+        app = chat_app(events)
+        @app.serve(args[1]) or err { print(err) }
+    } else {
+        with_server(|url| { demo(url) })
+    }
+}
+
+test "a message has this layout" {
+    message = Message{kind: Kind.Say, room: "ab", number: 258, text: "ü"}
+    data = message.bytes()
+    assert_eq(data, [2, 0, 0, 1, 2, 2, 97, 98, 195, 188])
+    assert_eq(read_message(data) or err { panic err }, message)
+    for 0..8 { #assert_err(read_message(data[0..it])) }
+}
+
+test "one connection follows several rooms, and each room counts for itself" {
+    with_server(|url| {
+        rooms = ["a", "b", "c"]
+        speaker, readers = connect(url), []
+        for rooms {
+            join(@speaker, it, 0)
+            heard(@speaker)
+        }
+        // Reader r follows all rooms but r.
+        for r in 0..3 {
+            reader = connect(url)
+            for rooms.keep(it != rooms[r]) {
+                join(@reader, it, 0)
+                assert_eq(heard(@reader), "{it} 0 joined")
+            }
+            @readers.push(reader)
+        }
+        for 0..60 { say(@speaker, rooms[it % 3], "{it}") }
+        for r in 0..3 {
+            reader = readers[r]
+            for i in (0..60).keep(it % 3 != r) {
+                assert_eq(heard(@reader), "{rooms[i % 3]} {i / 3 + 1} said {i}")
+            }
+            @reader.close(1000, "bye")
+        }
+        @speaker.close(1000, "bye")
+    })
+}
+
+test "leaving, and talking without having joined" {
+    with_server(|url| {
+        ws, other = connect(url), connect(url)
+        say(@ws, "a", "hello?")
+        assert_eq(heard(@ws), "a 0 refused")
+        join(@ws, "a", 0)
+        join(@other, "a", 0)
+        assert_eq([heard(@ws), heard(@other)], ["a 0 joined", "a 0 joined"])
+        send(@ws, Kind.Leave, "a", 0, "")
+        assert_eq(heard(@ws), "a 0 left")
+        say(@other, "a", "alone")
+        assert_eq(heard(@other), "a 1 said alone")
+        say(@ws, "a", "me too")
+        assert_eq(heard(@ws), "a 0 refused")
+        @ws.send_text("no message") or -1
+        assert_eq(heard(@ws), "closed 1007")
+        @other.close(1000, "bye")
+    })
+}
+
+/// The number of the next message in the client's queue.
+next_number(client: Client) : i64 {
+    message = client.out.recv() or { return 0 }
+    message.number
+}
+
+test "who comes back gets what they missed, and who is behind sees a gap" {
+    room = Room{}
+    author = Client{id: 1, out: chan[Message](1000), waiting: shared -1000}
+    late = Client{id: 2, out: chan[Message](1000), waiting: shared 0}
+    @room.take(author, Message{kind: Kind.Join, room: "a"})
+    for 1..81 { @room.take(author, Message{kind: Kind.Say, room: "a", text: "{it}"}) }
+    @room.take(late, Message{kind: Kind.Join, room: "a", number: 70})
+    assert_eq((0..11).map(next_number(late)), [80, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80])
+    // Longer away than the room remembers: 31 to 80 are left.
+    @room.take(late, Message{kind: Kind.Join, room: "a"})
+    late.out.recv()
+    assert_eq((0..50).map(next_number(late)), (31..81).map(it))
+    // 62 wait by the count, so there is room for 138 more.
+    for 0..150 { @room.take(author, Message{kind: Kind.Say, room: "a"}) }
+    late.out.close()
+    got = []
+    for late.out { @got.push(it.number) }
+    assert_eq([len(got), got.last() or 0, room.number], [138, 218, 230])
+}

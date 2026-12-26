@@ -1,0 +1,191 @@
+//! Compiling the programs of one algorithm, and the commands that run them.
+
+use command
+use protocol
+use std.core.str
+use std.sys.env
+use std.sys.fs
+use std.sys.path
+use std.sys.proc
+use toolchains
+
+/// What came of compiling the program of one target.
++Built = {
+    target: str
+    ok: bool = false
+    /// What the compiler said, or why there is no program.
+    detail: str = ""
+    program: str = ""
+    seconds: f64 = 0.0
+}
+
+/// The programs of one algorithm.
++Build = {
+    /// The directory of the algorithm, with the sources.
+    dir: str
+    /// Where the compiled programs go.
+    work: str
+    tools: [Toolchain]
+    built: [Built] = []
+
+    /// The result of compiling for `target`, or none when that is no step for it.
+    result(self, target: str) : Built? => self.built.find(it.target == target)
+
+    /// Compile for every target that needs it.
+    compile_all(@self) {
+        _ = fs_mkdir_all(self.work) or false
+        self.built = [self.c(), self.super_aot(), self.super_jit(), self.kotlin(), self.rust(), self.zig()]
+    }
+
+    -tool(self, key: str) : str {
+        path = toolchain(self.tools, key).path or ""
+        path
+    }
+
+    /// `none` when `tool` and the source are there, else the failure to report.
+    -problem(self, target: str, source: str, tool: str, need: str) : Built? {
+        if !fs_exists(path_join(self.dir, source)) { return .{target, detail: "{source} missing"} }
+        if tool == "" { return .{target, detail: "{need} not installed"} }
+        none
+    }
+
+    -c(self) : Built {
+        cc = self.tool("cc")
+        problem = self.problem("c", "algo.c", cc, "cc")
+        if problem != none { return problem }
+        source, out = path_join(self.dir, "algo.c"), path_join(self.work, "algo_c")
+        said = ""
+        for openmp in [["-fopenmp"], []] {
+            argv = [cc, "-O3", "-march=native"] + openmp + ["-o", out, source, "-lm"]
+            run = run_command(.{argv, timeout_s: 120})
+            if run.code == 0 && fs_exists(out) { return .{target: "c", ok: true, detail: argv.join(" "), program: out, seconds: run.seconds} }
+            said = tail(run.err, 2000)
+        }
+        .{target: "c", detail: said}
+    }
+
+    -super_aot(self) : Built {
+        tool = self.tool("super")
+        problem = self.problem("super_aot", "algo.sr", tool, "super")
+        if problem != none { return problem }
+        out = path_join(self.work, "algo_aot")
+        argv = [tool, "build", "--c", "--release", "--out", out, path_join(self.dir, "algo.sr")]
+        run = run_command(.{argv, timeout_s: 300})
+        others = named(self.work, "algo_aot") + [path_join(self.dir, "algo")]
+        finished("super_aot", run, out, others)
+    }
+
+    /// Run the program once with `--jit`, so that its native code is in the cache. The time is not a
+    /// compile time: Super JIT counts as an interpreter, and the timed runs measure warm code.
+    -super_jit(self) : Built {
+        tool = self.tool("super")
+        problem = self.problem("super_jit", "algo.sr", tool, "super")
+        if problem != none { return problem }
+        run = run_command(.{argv: [tool, "run", "--jit", path_join(self.dir, "algo.sr")], timeout_s: JIT_TIMEOUT_S})
+        if run.code == 0 && parse_checksum(run.out) != none { return .{target: "super_jit", ok: true, detail: "jit-cache-warm dt={run.seconds.fixed(3)}s"} }
+        .{target: "super_jit", detail: failure(run)}
+    }
+
+    -kotlin(self) : Built {
+        tool = toolchain(self.tools, "java").available ? self.tool("kotlin") : ""
+        problem = self.problem("kotlin", "Algo.kt", tool, "kotlin/java")
+        if problem != none { return problem }
+        out = path_join(self.work, "algo.jar")
+        run = run_command(.{argv: [tool, path_join(self.dir, "Algo.kt"), "-include-runtime", "-d", out], timeout_s: 180})
+        finished("kotlin", run, out, [])
+    }
+
+    -rust(self) : Built {
+        tool = self.tool("rust")
+        problem = self.problem("rust", "algo.rs", tool, "rustc")
+        if problem != none { return problem }
+        out = path_join(self.work, "algo_rs")
+        argv = [tool, "-C", "opt-level=3", "-C", "target-cpu=native", "-C", "lto=fat", path_join(self.dir, "algo.rs"), "-o", out]
+        finished("rust", run_command(.{argv, timeout_s: 180}), out, [])
+    }
+
+    -zig(self) : Built {
+        tool = self.tool("zig")
+        problem = self.problem("zig", "algo.zig", tool, "zig")
+        if problem != none { return problem }
+        out = path_join(self.work, "algo_zig")
+        argv = [tool, "build-exe", "-OReleaseFast", "-mcpu=native", path_join(self.dir, "algo.zig"), "-femit-bin={out}"]
+        run = run_command(.{argv, cwd: self.work, timeout_s: 180})
+        others = named(self.work, "algo_zig") + [path_join(self.work, "algo")]
+        finished("zig", run, out, others.keep(!it.ends_with(".o")))
+    }
+
+    /// The command that runs the program of `target`, or none when there is nothing to run.
+    command(self, target: str) : Command? {
+        argv: [str] = when target {
+            "super_jit" => [self.tool("super"), "run", "--jit", path_join(self.dir, "algo.sr")]
+            "bun" => [self.tool("bun"), "run", path_join(self.dir, "algo.js")]
+            "kotlin" => [self.tool("java"), "-jar", self.program("kotlin")]
+            "lua" => [self.tool("lua"), path_join(self.dir, "algo.lua")]
+            "python" => [self.tool("python"), path_join(self.dir, "algo.py")]
+            "julia" => [self.tool("julia"), "-O3", "--check-bounds=no", "--startup-file=no", "--history-file=no", "-t", "auto", path_join(self.dir, "algo.jl")]
+            else => [self.program(target)]
+        }
+        if argv.contains("") { return none }
+        // Julia warms up inside its process and reports the time without its start.
+        env: {str: str} = {}
+        if target == "julia" {
+            env["JULIA_NUM_THREADS"] = "auto"
+            env["JULIA_BENCH_WARM"] = env_get_or("SUPER_BENCH_JULIA_WARM", "2")
+        }
+        .{argv, env, timeout_s: target == "super_jit" ? JIT_TIMEOUT_S : TIMEOUT_S, measured: true}
+    }
+
+    -program(self, target: str) : str {
+        built = self.result(target) or .{target}
+        built.program
+    }
+
+    /// Run the program of `target` once. When Super's native code fails, its bytecode is run.
+    run(self, target: str) : Run {
+        command = self.command(target) or return .{code: 127}
+        first = run_command(command)
+        if target != "super_jit" || (first.code == 0 && parse_checksum(first.out) != none) { return first }
+        command.argv = command.argv.keep(it != "--jit")
+        run_command(command)
+    }
+}
+
+/// The result of a compiler that should have written `out`. Some choose another name; `others` are
+/// the ones to look at then.
+finished(target: str, run: Run, out: str, others: [str]) : Built {
+    program = run.code == 0 && fs_exists(out) ? out : (others.find(proc_can_run(it)) or "")
+    if program == "" { return .{target, detail: failure(run)} }
+    .{target, ok: true, detail: run.out + run.err, program, seconds: run.seconds}
+}
+
+/// The end of what a failed command said.
+failure(run: Run) : str => tail(run.err == "" ? run.out : run.err, 2000)
+
+/// The files in `dir` whose names begin with `start`.
+named(dir: str, start: str) : [str] => fs_list_dir(dir).keep(it.starts_with(start)).map(path_join(dir, it))
+
+// --- tests ---------------------------------------------------------------------------------------------
+
+test "commands" {
+    tools = [Toolchain{key: "julia", name: "julia", path: "/j", available: true}, Toolchain{key: "java", name: "java", path: "/java", available: true}]
+    build = Build{dir: "/a", work: "/w", tools, built: [Built{target: "c", ok: true, program: "/w/algo_c"}]}
+    c = build.command("c") or .{argv: []}
+    assert_eq(c, Command{argv: ["/w/algo_c"], timeout_s: 900, measured: true})
+    julia = build.command("julia") or .{argv: []}
+    assert_eq(julia.argv.last() or "", "/a/algo.jl")
+    assert_eq(julia.env["JULIA_NUM_THREADS"] or "", "auto")
+    // Without a toolchain or a compiled program there is nothing to run.
+    for ["rust", "kotlin", "python", "super_jit"] { assert_eq(build.command(it), none) }
+}
+
+test "missing sources and tools" {
+    build = Build{dir: "/nonexistent", work: "/nonexistent", tools: []}
+    assert_eq(build.zig(), Built{target: "zig", detail: "algo.zig missing"})
+    here = "{fs_temp_dir()}/super-bench-{proc_pid()}"
+    _ = fs_mkdir_all(here) or panic "no directory for the test"
+    _ = fs_write_str("{here}/algo.c", "") or panic "no file for the test"
+    build.dir = here
+    assert_eq(build.c(), Built{target: "c", detail: "cc not installed"})
+    #assert(fs_remove_all(here) or false)
+}

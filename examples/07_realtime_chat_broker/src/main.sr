@@ -1,0 +1,295 @@
+// Chat server: rooms over WebSocket, one task that owns all rooms, heartbeats, presence
+//
+// Run:   super run examples/07_realtime_chat_broker/src/main.sr
+// Serve: super run examples/07_realtime_chat_broker/src/main.sr -- --serve 127.0.0.1:8080
+//        A client connects to ws://127.0.0.1:8080/rooms/lobby/chat?user=amina and sends lines.
+// Test:  super test examples/07_realtime_chat_broker/
+
+use std.fmt.json
+use std.net.http
+use std.net.ws
+use std.sys.cli
+use std.sys.signal
+use std.sys.time
+
+/// Messages that may wait for one client. Whoever falls behind further is dropped, so that a
+/// stuck client never holds up the room.
++Backlog = 100
+
+Member = {
+    room: str
+    user: str
+    out: chan[str]
+    waiting: _
+}
+
+/// What the connections ask of the hub.
+Event = {
+    /// Answered with false when the name is taken.
+    Join(who: Member, answer: chan[bool])
+    Say(who: Member, text: str)
+    Part(who: Member)
+    List(room: str, answer: chan[_])
+}
+
+/// One message to a client, sent as JSON.
+Note = {
+    kind: str
+    user: str
+    text: str = ""
+}
+
+/// The only task that touches the rooms: room name, then user name, to member.
+hub(events: chan[Event]) {
+    rooms = {}
+    for event in events {
+        when event {
+            Event.Join { who, answer } => {
+                room = rooms[who.room] or {}
+                free = !room.has(who.user)
+                if free {
+                    room[who.user] = who
+                    rooms[who.room] = told(room, Note{kind: "join", user: who.user})
+                }
+                answer.send(free)
+            }
+            Event.Say { who, text } => {
+                rooms[who.room] = told(rooms[who.room] or {}, Note{kind: "chat", user: who.user, text})
+            }
+            Event.Part { who } => {
+                room = rooms[who.room] or {}
+                // Somebody else may have the name by now, if this one fell behind.
+                if room.has(who.user) && room[who.user].out == who.out {
+                    @room.remove(who.user)
+                    rooms[who.room] = told(room, Note{kind: "part", user: who.user})
+                }
+                who.out.close()
+            }
+            Event.List { room, answer } => { answer.send((rooms[room] or {}).keys()) }
+        }
+    }
+}
+
+/// Queue `note` for everyone in the room, and return the room without those who fell behind.
+told(room: _, note: Note) : _ {
+    text = json_encode(note)
+    for who in room.values() {
+        waiting = who.waiting
+        if waiting.load() < Backlog {
+            @waiting += 1
+            who.out.send(text)
+        } else {
+            @room.remove(who.user)
+            who.out.close()
+        }
+    }
+    room
+}
+
+/// One client from handshake to goodbye. The reader runs here, the writer in a task beside it.
+chat(conn: _, req: Request, events: chan[Event], beat_ms: i64) {
+    ws = WsConn.accept(conn, req) or err { return }
+    who = Member{
+        room: req.param("room"), user: query_value(req.path, "user") or ""
+        out: chan[str](Backlog), waiting: shared 0
+    }
+    if who.user == "" {
+        @ws.close(1008, "say who you are: ?user=name")
+        return
+    }
+    answer = chan[bool](1)
+    events.send(Event.Join(who, answer))
+    if !(answer.recv() or false) {
+        @ws.close(1008, "that name is taken")
+        return
+    }
+    writer = spawn deliver(@ws, who, beat_ms)
+    // Answers to pings count as signs of life. Without any, `recv` gives up.
+    ws.set_timeout(beat_ms * 3)
+    loop {
+        msg = @ws.recv() or err { break }
+        events.send(Event.Say(who, msg.text))
+    }
+    events.send(Event.Part(who))
+    await writer
+}
+
+/// Send what waits for the client, and a ping every `beat_ms`, until the hub closes the queue.
+deliver(@ws: WsConn, who: Member, beat_ms: i64) {
+    due, waiting = monotonic_ms() + beat_ms, who.waiting
+    loop {
+        select {
+            next = who.out.recv() => {
+                text = next or { break }
+                @waiting -= 1
+                @ws.send_text(text) or err { break }
+            }
+            after due - monotonic_ms() => {
+                @ws.ping() or err { break }
+                due += beat_ms
+            }
+        }
+    }
+    @ws.close(1001, "bye")
+}
+
+/// The chat as an app: `GET /rooms/:room` lists who is there, `/rooms/:room/chat` joins.
++chat_app(events: chan[Event], beat_ms: i64) : App {
+    app = App.new()
+    @app.get("/rooms/:room", |req| {
+        answer = chan[_](1)
+        events.send(Event.List(req.param("room"), answer))
+        ok(answer.recv())
+    })
+    @app.get("/rooms/:room/chat", |req| { takeover(|conn| { chat(conn, req, events, beat_ms) }) })
+    app
+}
+
+/// A server on a free local port while `visit` runs, given the address.
+with_server(beat_ms: i64, visit: _) {
+    events = chan[Event](256)
+    srv = Server.listen("127.0.0.1:0") or err { panic err }
+    stop = Notify.graceful() or err { panic err }
+    rooms = spawn hub(events)
+    app = chat_app(events, beat_ms)
+    server = spawn { Server.serve(@srv, @app, stop) }
+    visit("127.0.0.1:{srv.port()}")
+    stop.inject(SIGTERM) or err { panic err }
+    await server or err { panic err }
+    @stop.close()
+    events.close()
+    await rooms
+}
+
+join(addr: str, room: str, user: str) : WsConn {
+    ws = WsConn.connect("ws://{addr}/rooms/{room}/chat?user={user}") or err { panic err }
+    ws.set_timeout(5000)
+    ws
+}
+
+/// The next note for this client, as "kind user text", or why there is none.
+heard(@ws: WsConn) : str {
+    msg = @ws.recv() or err { return "closed {ws.close_code}" }
+    note = json_decode(Note, msg.text) or err { return err }
+    "{note.kind} {note.user} {note.text}".trim()
+}
+
+/// Two people talk over real connections; print what each of them reads.
+demo(addr: str) {
+    amina = join(addr, "lobby", "amina")
+    print("amina: {heard(@amina)}")
+    omar = join(addr, "lobby", "omar")
+    @amina.send_text("welcome, omar") or err { panic err }
+    for 0..2 { print("amina: {heard(@amina)}") }
+    for 0..2 { print("omar:  {heard(@omar)}") }
+    @omar.close(1000, "bye")
+    print("amina: {heard(@amina)}")
+    @amina.close(1000, "bye")
+}
+
++main() {
+    args = cli_args().skip(1)
+    if len(args) == 2 && args[0] == "--serve" {
+        events = chan[Event](256)
+        _rooms = spawn hub(events)
+        app = chat_app(events, 10000)
+        @app.serve(args[1]) or err { panic err }
+    } else {
+        with_server(10000, |addr| { demo(addr) })
+    }
+}
+
+test "everyone in a room reads everything, in one order, and nobody else does" {
+    with_server(10000, |addr| {
+        amina = join(addr, "a", "amina")
+        assert_eq(heard(@amina), "join amina")
+        omar = join(addr, "a", "omar")
+        lina = join(addr, "b", "lina")
+        assert_eq([heard(@amina), heard(@omar), heard(@lina)], ["join omar", "join omar", "join lina"])
+        for 0..20 {
+            @amina.send_text("a{it}") or err { panic err }
+            @omar.send_text("o{it}") or err { panic err }
+        }
+        seen = (0..40).map(heard(@amina))
+        assert_eq((0..40).map(heard(@omar)), seen)
+        // Each sender's lines arrive complete and in the order they were sent.
+        assert_eq(seen.keep(it.starts_with("chat amina")), (0..20).map("chat amina a{it}"))
+        assert_eq(seen.keep(it.starts_with("chat omar")), (0..20).map("chat omar o{it}"))
+        @lina.send_text("hello?") or err { panic err }
+        assert_eq(heard(@lina), "chat lina hello?")
+        for [amina, omar, lina] { @it.close(1000, "") }
+    })
+}
+
+test "presence follows joining and leaving" {
+    with_server(10000, |addr| {
+        amina = join(addr, "a", "amina")
+        assert_eq(heard(@amina), "join amina")
+        omar = join(addr, "a", "omar")
+        assert_eq(heard(@amina), "join omar")
+        assert_eq(there(addr, "a"), ["amina", "omar"])
+        @omar.close(1000, "bye")
+        assert_eq(heard(@amina), "part omar")
+        assert_eq([there(addr, "a"), there(addr, "empty")], [["amina"], []])
+        @amina.close(1000, "bye")
+    })
+}
+
+test "a name is used once per room, and one is needed" {
+    with_server(10000, |addr| {
+        first = join(addr, "a", "amina")
+        assert_eq(heard(@first), "join amina")
+        second, nobody = join(addr, "a", "amina"), join(addr, "a", "")
+        assert_eq([heard(@second), heard(@nobody)], ["closed 1008", "closed 1008"])
+        assert_eq(there(addr, "a"), ["amina"])
+        @first.close(1000, "")
+    })
+}
+
+test "who does not answer pings is gone, who does stays" {
+    with_server(200, |addr| {
+        amina = join(addr, "a", "amina")
+        assert_eq(heard(@amina), "join amina")
+        // `dead` never reads, so its pings stay unanswered. Reading is what answers them.
+        dead = join(addr, "a", "dead")
+        assert_eq([heard(@amina), heard(@amina)], ["join dead", "part dead"])
+        assert_eq(there(addr, "a"), ["amina"])
+        @amina.close(1000, "")
+        @dead.abort()
+    })
+}
+
+test "who does not read falls out of the room without holding it up" {
+    room = {}
+    out = chan[str](Backlog)
+    room["slow"] = Member{room: "a", user: "slow", out, waiting: shared 0}
+    for 0..Backlog { room = told(room, Note{kind: "chat", user: "x", text: "{it}"}) }
+    assert_eq(room.keys(), ["slow"])
+    assert_eq(told(room, Note{kind: "chat", user: "x"}).keys(), [])
+}
+
+test "the late goodbye of a dropped client leaves the next one with that name alone" {
+    events = chan[Event](8)
+    rooms = spawn hub(events)
+    slow = Member{room: "a", user: "amina", out: chan[str](Backlog), waiting: shared 0}
+    next = Member{room: "a", user: "amina", out: chan[str](Backlog), waiting: shared 0}
+    joined, names = chan[bool](1), chan[_](1)
+    events.send(Event.Join(slow, joined))
+    #assert(joined.recv() or false)
+    for 0..Backlog { events.send(Event.Say(slow, "{it}")) }
+    events.send(Event.Join(next, joined))
+    #assert(joined.recv() or false)
+    events.send(Event.Part(slow))
+    events.send(Event.List("a", names))
+    assert_eq(names.recv() or [], ["amina"])
+    events.close()
+    await rooms
+}
+
+/// Who is in the room, asked over plain HTTP.
+there(addr: str, room: str) : _ {
+    client = Client.new()
+    res = @client.get("http://{addr}/rooms/{room}") or err { panic err }
+    @client.close_idle()
+    json_parse(res.body) or err { panic err }
+}

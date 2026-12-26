@@ -1,0 +1,920 @@
+//! std.fmt.cbor — CBOR (RFC 8949): binary values that describe themselves
+//!
+//! Import with:
+//!   use std.fmt.cbor
+//!
+//!   order = Cbor.Map([KeyValue.of("id", Cbor.Int(7)), KeyValue.of("tags", Cbor.Array([Cbor.Text("new")]))])
+//!   data = order.encode() or err { … }
+//!   back = Cbor.decode(data) or err { … }
+//!   print("{back}")                                  // {"id": 7, "tags": ["new"]}
+//!   id = (back.get("id") or Cbor.Null).as_int() or 0
+//!
+//! Bytes are `i64` values in 0..255 stored in an array, as in `std.core.bytes`. `encode` writes the
+//! shortest form of every number, length and float, and `encode_sorted` the deterministic encoding
+//! of section 4.2.1, in which equal values have equal bytes. `decode` reads every well-formed item,
+//! also those of indefinite length, and refuses anything else with the byte offset: data that is
+//! cut off or goes on, reserved bytes, text that is not UTF-8, and a map that repeats a key.
+//!
+//! What an item loses by being read: which of the possible lengths it used, and the bits of a NaN.
+//! Tags are kept and not interpreted.
+
+use std.core.unicode.{utf8_valid}
+
+/// Deepest nesting of arrays, maps and tags that `decode` and `encode` accept.
++CBOR_MAX_DEPTH = 128
+/// Most bytes that `decode` accepts: 64 MiB.
++CBOR_MAX_SIZE = 67108864
+
+MANTISSA = 0x000F_FFFF_FFFF_FFFF
+HIDDEN = 0x0010_0000_0000_0000
+
+// --- floats and their bits ----------------------------------------------------------------
+
+/// 2^n for n from -1074 to 1023; every step is exact.
+power_of_two(n: i64) : f64 {
+    out = 1.0
+    base = n < 0 ? 0.5 : 2.0
+    left = n < 0 ? -n : n
+    while left > 0 {
+        if (left & 1) == 1 { out = out * base }
+        left = left >> 1
+        if left > 0 { base = base * base }
+    }
+    out
+}
+
+/// The float whose bits are `bits`, in the binary format with these widths of exponent and
+/// mantissa: 5 and 10, 8 and 23, or 11 and 52.
+float_from(bits: i64, exponent_bits: i64, mantissa_bits: i64) : f64 {
+    top = (1 << exponent_bits) - 1
+    bias = top >> 1
+    mantissa = bits & ((1 << mantissa_bits) - 1)
+    exponent = (bits >> mantissa_bits) & top
+    negative = ((bits >> (exponent_bits + mantissa_bits)) & 1) == 1
+    if exponent == top {
+        if mantissa != 0 { return 0.0 / 0.0 }
+        return negative ? -1.0 / 0.0 : 1.0 / 0.0
+    }
+    whole: f64 = exponent == 0 ? mantissa : mantissa | (1 << mantissa_bits)
+    size = whole * power_of_two((exponent == 0 ? 1 : exponent) - bias - mantissa_bits)
+    negative ? -size : size
+}
+
+/// The 64 bits of `x`. Every NaN has the same ones.
+bits_of(x: f64) : i64 {
+    if x != x { return 0x7FF8_0000_0000_0000 }
+    negative = x < 0.0 || (x == 0.0 && 1.0 / x < 0.0)
+    sign = negative ? 1 << 63 : 0
+    size = negative ? -x : x
+    if size == 0.0 { return sign }
+    if size > 1.7976931348623157e308 { return sign | (0x7FF << 52) }
+    if size < 2.2250738585072014e-308 {
+        // In two steps, because 2^1074 is no float.
+        half = power_of_two(537)
+        return sign | (size * half * half).to_int()
+    }
+    // Bring it between 1 and 2.
+    exponent = 0
+    step = 512
+    while step > 0 {
+        if size >= 2.0 {
+            less = size * power_of_two(-step)
+            if less >= 1.0 {
+                size = less
+                exponent += step
+            }
+        } else {
+            more = size * power_of_two(step)
+            if more < 2.0 {
+                size = more
+                exponent -= step
+            }
+        }
+        step = step >> 1
+    }
+    sign | ((exponent + 1023) << 52) | ((size * 4503599627370496.0).to_int() & MANTISSA)
+}
+
+/// The bits of a number, given with 64, in a narrower format, or -1 when it cannot be written there
+/// exactly.
+narrowed(bits: i64, exponent_bits: i64, mantissa_bits: i64) : i64 {
+    sign = (bits >>> 63) << (exponent_bits + mantissa_bits)
+    exponent = (bits >>> 52) & 0x7FF
+    mantissa = bits & MANTISSA
+    top = (1 << exponent_bits) - 1
+    bias = top >> 1
+    if exponent == 0x7FF {
+        // A NaN keeps the bit that marks it as a quiet one.
+        return sign | (top << mantissa_bits) | (mantissa >> (52 - mantissa_bits))
+    }
+    if exponent == 0 { return mantissa == 0 ? sign : -1 }
+    power = exponent - 1023
+    if power > bias { return -1 }
+    drop = 52 - mantissa_bits
+    if power >= 1 - bias {
+        if (mantissa & ((1 << drop) - 1)) != 0 { return -1 }
+        return sign | ((power + bias) << mantissa_bits) | (mantissa >> drop)
+    }
+    drop += 1 - bias - power
+    whole = mantissa | HIDDEN
+    if drop > 52 || (whole & ((1 << drop) - 1)) != 0 { return -1 }
+    sign | (whole >> drop)
+}
+
+// --- writing ------------------------------------------------------------------------------
+
+/// Adds the lowest `n` bytes of `value`, the highest of them first.
+put_number(@out: [i64], value: i64, n: i64) {
+    for 0..n { @out.push((value >>> (8 * (n - 1 - it))) & 255) }
+}
+
+/// Adds the first byte of an item and its argument, read without a sign, in the shortest form.
+put_head(@out: [i64], major: i64, value: i64) {
+    top = major << 5
+    if value >= 0 && value < 24 {
+        @out.push(top | value)
+        return
+    }
+    if value >= 0 && value < 256 {
+        @out.push(top | 24)
+        put_number(@out, value, 1)
+        return
+    }
+    if value >= 0 && value < 65536 {
+        @out.push(top | 25)
+        put_number(@out, value, 2)
+        return
+    }
+    if value >= 0 && value <= 0xFFFF_FFFF {
+        @out.push(top | 26)
+        put_number(@out, value, 4)
+        return
+    }
+    @out.push(top | 27)
+    put_number(@out, value, 8)
+}
+
+put_float(@out: [i64], x: f64) {
+    bits = bits_of(x)
+    half = narrowed(bits, 5, 10)
+    if half >= 0 {
+        @out.push(0xF9)
+        put_number(@out, half, 2)
+        return
+    }
+    single = narrowed(bits, 8, 23)
+    if single >= 0 {
+        @out.push(0xFA)
+        put_number(@out, single, 4)
+        return
+    }
+    @out.push(0xFB)
+    put_number(@out, bits, 8)
+}
+
+/// An entry of a map that is to be sorted, both parts encoded.
+Encoded = {
+    key: [i64]
+    value: [i64]
+}
+
+// --- values -------------------------------------------------------------------------------
+
+/// An entry of a CBOR map.
++KeyValue: Display = {
+    /// The key, usually a text or a number.
+    key: Cbor
+    /// What stands under the key.
+    value: Cbor
+
+    /// An entry whose key is the text `name`.
+    of(name: str, value: Cbor) : KeyValue => KeyValue.{key: Cbor.Text(name), value}
+
+    /// The entry in diagnostic notation.
+    display(self) : str => "{self.key}: {self.value}"
+}
+
+/// `Cbor` is one item with everything in it.
++Cbor: Display = {
+    /// A whole number that fits an `i64`.
+    Int(value: i64)
+    /// A whole number beyond `i64`: `bits` read without a sign, or -1 minus that.
+    Wide(negative: bool, bits: i64)
+    /// Bytes, each from 0 to 255.
+    Bytes(data: [i64])
+    /// Text.
+    Text(text: str)
+    /// Items in order.
+    Array(items: [Cbor])
+    /// Entries in the order in which they are written.
+    Map(entries: [KeyValue])
+    /// An item with a number that says what it means; the number is read without a sign.
+    Tag(number: i64, item: Cbor)
+    /// A float. It is written with 16, 32 or 64 bits, the least that hold it exactly.
+    Float(value: f64)
+    /// True or false.
+    Bool(value: bool)
+    /// `null`.
+    Null
+    /// `undefined`.
+    Undefined
+    /// A simple value without a name: 0 to 19, or 32 to 255.
+    Simple(code: i64)
+
+    /// Reads exactly one item, with the limits of `DecodeOptions.{}`.
+    decode(data: [i64]) : Cbor! => Cbor.decode_with(data, DecodeOptions.{})
+
+    /// Reads exactly one item. Fails with a byte offset on malformed data, on bytes that follow the
+    /// item, and on what `options` forbids.
+    decode_with(data: [i64], options: DecodeOptions) : Cbor! {
+        r = CborReader.over(data, options) or err { fail err }
+        item = @r.item(0) or err { fail err }
+        ensure r.at == r.end else { fail "cbor: the data goes on behind the item at byte {r.at}" }
+        item
+    }
+
+    /// Reads items that follow each other up to the end, as in a CBOR sequence (RFC 8742).
+    decode_all(data: [i64], options: DecodeOptions) : [Cbor]! {
+        r = CborReader.over(data, options) or err { fail err }
+        items: [Cbor] = []
+        while r.at < r.end { @items.push(@r.item(0) or err { fail err }) }
+        items
+    }
+
+    /// The bytes of the item, with map entries in their order. Fails when it holds a number that is
+    /// not a byte or no simple value, and when it is nested deeper than `CBOR_MAX_DEPTH`.
+    encode(self) : [i64]! {
+        out: [i64] = []
+        _ = self.write(@out, false, 0) or err { fail err }
+        out
+    }
+
+    /// The deterministic encoding: like `encode`, with the entries of every map in the order of the
+    /// bytes of their keys. Fails also when a map repeats a key.
+    encode_sorted(self) : [i64]! {
+        out: [i64] = []
+        _ = self.write(@out, true, 0) or err { fail err }
+        out
+    }
+
+    /// Is it an array, a map or a tag, which counts for the depth even when it is empty?
+    -holds_items(self) : bool {
+        when self {
+            Cbor.Array {} => true
+            Cbor.Map {} => true
+            Cbor.Tag {} => true
+            else => false
+        }
+    }
+
+    -write(self, @out: [i64], sorted: bool, depth: i64) : bool! {
+        ensure depth < CBOR_MAX_DEPTH || !self.holds_items() else { fail "cbor: nested deeper than {CBOR_MAX_DEPTH}" }
+        when self {
+            Cbor.Int { value } => { if value < 0 { put_head(@out, 1, ~value) } else { put_head(@out, 0, value) } }
+            Cbor.Wide { negative, bits } => put_head(@out, negative ? 1 : 0, bits)
+            Cbor.Bytes { data } => {
+                put_head(@out, 2, len(data))
+                for data {
+                    ensure it >= 0 && it < 256 else { fail "cbor: {it} is not a byte" }
+                    @out.push(it)
+                }
+            }
+            Cbor.Text { text } => {
+                put_head(@out, 3, len(text))
+                out += host.sys_str_to_bytes(text)
+            }
+            Cbor.Array { items } => {
+                put_head(@out, 4, len(items))
+                for items { _ = it.write(@out, sorted, depth + 1) or err { fail err } }
+            }
+            Cbor.Map { entries } => {
+                put_head(@out, 5, len(entries))
+                if sorted { return write_sorted(entries, @out, depth) }
+                for entries {
+                    _ = it.key.write(@out, false, depth + 1) or err { fail err }
+                    _ = it.value.write(@out, false, depth + 1) or err { fail err }
+                }
+            }
+            Cbor.Tag { number, item } => {
+                put_head(@out, 6, number)
+                return item.write(@out, sorted, depth + 1)
+            }
+            Cbor.Float { value } => put_float(@out, value)
+            Cbor.Bool { value } => @out.push(value ? 0xF5 : 0xF4)
+            Cbor.Null => @out.push(0xF6)
+            Cbor.Undefined => @out.push(0xF7)
+            Cbor.Simple { code } => {
+                ensure (code >= 0 && code < 20) || (code >= 32 && code < 256) else {
+                    fail "cbor: {code} is no simple value"
+                }
+                put_head(@out, 7, code)
+            }
+        }
+        true
+    }
+
+    /// The item in the diagnostic notation of the RFC: `{"a": [1, -2.5]}`, `h'0102'`, `1(1700000000)`.
+    display(self) : str {
+        when self {
+            Cbor.Int { value } => "{value}"
+            Cbor.Wide { negative, bits } => wide_text(negative, bits)
+            Cbor.Bytes { data } => bytes_text(data)
+            Cbor.Text { text } => quoted(text)
+            Cbor.Array { items } => "[" + items.map("{it}").join(", ") + "]"
+            Cbor.Map { entries } => "\{" + entries.map("{it}").join(", ") + "\}"
+            Cbor.Tag { number, item } => "{wide_text(false, number)}({item})"
+            Cbor.Float { value } => float_text(value)
+            Cbor.Bool { value } => value ? "true" : "false"
+            Cbor.Null => "null"
+            Cbor.Undefined => "undefined"
+            Cbor.Simple { code } => "simple({code})"
+        }
+    }
+
+    /// The number, or `none` when this is not an `Int`.
+    as_int(self) : i64? {
+        when self {
+            Cbor.Int { value } => value
+            else => none
+        }
+    }
+
+    /// The number of a `Float` or `Int`, or `none`.
+    as_float(self) : f64? {
+        when self {
+            Cbor.Float { value } => value
+            Cbor.Int { value } => host.sys_to_float(value)
+            else => none
+        }
+    }
+
+    /// The text, or `none` when this is not a `Text`.
+    as_text(self) : str? {
+        when self {
+            Cbor.Text { text } => text
+            else => none
+        }
+    }
+
+    /// The bytes, or `none` when this is not a `Bytes`.
+    as_bytes(self) : [i64]? {
+        when self {
+            Cbor.Bytes { data } => data
+            else => none
+        }
+    }
+
+    /// The truth value, or `none` when this is not a `Bool`.
+    as_bool(self) : bool? {
+        when self {
+            Cbor.Bool { value } => value
+            else => none
+        }
+    }
+
+    /// The items of an `Array`; none for anything else.
+    elements(self) : [Cbor] {
+        when self {
+            Cbor.Array { items } => items
+            else => []
+        }
+    }
+
+    /// What stands under the text `name` in a `Map`, or `none`. The entries are searched in order.
+    get(self, name: str) : Cbor? {
+        when self {
+            Cbor.Map { entries } => {
+                for entries {
+                    if it.key.as_text() == name { return it.value }
+                }
+                none
+            }
+            else => none
+        }
+    }
+}
+
+write_sorted(entries: [KeyValue], @out: [i64], depth: i64) : bool! {
+    parts: [Encoded] = []
+    for entries {
+        key: [i64] = []
+        _ = it.key.write(@key, true, depth + 1) or err { fail err }
+        value: [i64] = []
+        _ = it.value.write(@value, true, depth + 1) or err { fail err }
+        @parts.push(Encoded.{key, value})
+    }
+    @parts.sort_by(|a, b| { a.key < b.key })
+    for parts {
+        ensure index == 0 || parts[index - 1].key != it.key else { fail "cbor: a map repeats a key" }
+        out += it.key
+        out += it.value
+    }
+    true
+}
+
+// --- diagnostic notation ------------------------------------------------------------------
+
+/// `bits` without a sign in decimal, or -1 minus it.
+wide_text(negative: bool, bits: i64) : str {
+    if bits >= 0 { return negative ? "{~bits}" : "{bits}" }
+    // Halve before dividing, since a division sees the sign.
+    tens = (bits >>> 1) / 5
+    last = bits - tens * 10
+    // One is added to the digits, because `bits + 1` may not fit.
+    if negative { return last == 9 ? "-{tens + 1}0" : "-{tens}{last + 1}" }
+    "{tens}{last}"
+}
+
+bytes_text(data: [i64]) : str {
+    digits = "0123456789abcdef"
+    out = "h'"
+    for data { out += digits[(it >> 4) & 15] + digits[it & 15] }
+    out + "'"
+}
+
+quoted(text: str) : str {
+    digits = "0123456789abcdef"
+    out = "\""
+    for text {
+        code = host.sys_ord(it)
+        if it == "\"" || it == "\\" {
+            out += "\\" + it
+        } else {
+            if code >= 32 && code != 127 {
+                out += it
+            } else {
+                out += code == 10 ? "\\n" : "\\u00" + digits[code >> 4] + digits[code & 15]
+            }
+        }
+    }
+    out + "\""
+}
+
+float_text(x: f64) : str {
+    if x != x { return "NaN" }
+    if x - x != 0.0 { return x > 0.0 ? "Infinity" : "-Infinity" }
+    if x == 0.0 { return 1.0 / x < 0.0 ? "-0.0" : "0.0" }
+    text = "{x}"
+    host.sys_str_find(text, ".", 0) < 0 && host.sys_str_find(text, "e", 0) < 0 ? text + ".0" : text
+}
+
+// --- reading ------------------------------------------------------------------------------
+
+/// What `Cbor.decode_with` accepts.
++DecodeOptions = {
+    /// Deepest nesting of arrays, maps and tags. Defaults to `CBOR_MAX_DEPTH`.
+    max_depth: i64 = CBOR_MAX_DEPTH
+    /// Most bytes of data. Defaults to `CBOR_MAX_SIZE`.
+    max_size: i64 = CBOR_MAX_SIZE
+    /// Accept only the deterministic encoding, the one that `encode_sorted` writes. Defaults to `false`.
+    sorted: bool = false
+}
+
+/// The first byte of an item, with its argument.
+Head = {
+    major: i64
+    /// The lower five bits of the byte: 31 for an indefinite length.
+    info: i64
+    /// The argument, to be read without a sign.
+    value: i64
+    begin: i64
+}
+
+CborReader = {
+    data: [i64]
+    at: i64 = 0
+    end: i64
+    options: DecodeOptions
+
+    over(data: [i64], options: DecodeOptions) : CborReader! {
+        ensure len(data) <= options.max_size else {
+            fail "cbor: {len(data)} bytes are more than the {options.max_size} that are allowed"
+        }
+        for data {
+            if it < 0 || it > 255 { fail "cbor: {it} at byte {index} is not a byte" }
+        }
+        CborReader.{data, end: len(data), options}
+    }
+
+    head(@self) : Head! {
+        begin = self.at
+        ensure begin < self.end else { fail "cbor: the data ends too early at byte {begin}" }
+        first = self.data[begin]
+        info = first & 31
+        self.at += 1
+        if info < 24 || info == 31 { return Head.{major: first >> 5, info, value: info, begin} }
+        ensure info < 28 else { fail "cbor: reserved byte {first} at byte {begin}" }
+        n = 1 << (info - 24)
+        ensure self.end - self.at >= n else { fail "cbor: the data ends too early at byte {self.end}" }
+        value = 0
+        for 0..n { value = (value << 8) | self.data[self.at + it] }
+        self.at += n
+        // The least that needs this form; floats have a rule of their own.
+        least = info == 24 ? 24 : (info == 25 ? 256 : (info == 26 ? 65536 : 0x1_0000_0000))
+        if self.options.sorted && first >> 5 != 7 && value >= 0 && value < least {
+            fail "cbor: the number at byte {begin} is not in its shortest form"
+        }
+        Head.{major: first >> 5, info, value, begin}
+    }
+
+    item(@self, depth: i64) : Cbor! {
+        h = @self.head() or err { fail err }
+        ensure h.info != 31 || (h.major >= 2 && h.major <= 5) else {
+            fail h.major == 7 ? "cbor: a break without anything to end at byte {h.begin}" : "cbor: malformed length at byte {h.begin}"
+        }
+        ensure h.info != 31 || !self.options.sorted else { fail "cbor: indefinite length at byte {h.begin}" }
+        ensure depth < self.options.max_depth || h.major < 4 || h.major > 6 else {
+            fail "cbor: nested deeper than {self.options.max_depth} at byte {h.begin}"
+        }
+        when h.major {
+            0 => h.value < 0 ? Cbor.Wide(false, h.value) : Cbor.Int(h.value)
+            1 => h.value < 0 ? Cbor.Wide(true, h.value) : Cbor.Int(~h.value)
+            2 => Cbor.Bytes(@self.string(h) or err { fail err })
+            3 => Cbor.Text(host.sys_bytes_to_str(@self.string(h) or err { fail err }))
+            4 => @self.array(h, depth)
+            5 => @self.map(h, depth)
+            6 => Cbor.Tag(h.value, @self.item(depth + 1) or err { fail err })
+            else => self.simple(h)
+        }
+    }
+
+    /// The bytes of a string of either kind; one of indefinite length is made of others.
+    string(@self, h: Head) : [i64]! {
+        if h.info != 31 { return @self.chunk(h) }
+        out: [i64] = []
+        while !(@self.ended() or err { fail err }) {
+            part = @self.head() or err { fail err }
+            ensure part.major == h.major && part.info != 31 else {
+                fail "cbor: the string at byte {h.begin} holds something else at byte {part.begin}"
+            }
+            out += @self.chunk(part) or err { fail err }
+        }
+        out
+    }
+
+    chunk(@self, h: Head) : [i64]! {
+        ensure h.value >= 0 && h.value <= self.end - self.at else {
+            fail "cbor: the data ends inside the string at byte {h.begin}"
+        }
+        from = self.at
+        self.at += h.value
+        part = self.data[from..self.at]
+        ensure h.major == 2 || utf8_valid(part) else { fail "cbor: the text at byte {h.begin} is not UTF-8" }
+        part
+    }
+
+    /// Is this the break that ends an item of indefinite length? Then it is passed.
+    ended(@self) : bool! {
+        ensure self.at < self.end else { fail "cbor: the data ends too early at byte {self.at}" }
+        if self.data[self.at] != 0xFF { return false }
+        self.at += 1
+        true
+    }
+
+    /// Is another element to come, after `done` of them?
+    more(@self, h: Head, done: i64) : bool! {
+        if h.info != 31 { return done < h.value }
+        !(@self.ended() or err { fail err })
+    }
+
+    /// Can the elements still be there, if each takes `least` bytes? A length beyond the data is
+    /// found to be wrong before anything is stored for it.
+    fits(self, h: Head, least: i64) : bool => h.info == 31 || (h.value >= 0 && h.value <= (self.end - self.at) / least)
+
+    array(@self, h: Head, depth: i64) : Cbor! {
+        ensure self.fits(h, 1) else { fail "cbor: the data ends inside the array at byte {h.begin}" }
+        items: [Cbor] = []
+        while @self.more(h, len(items)) or err { fail err } {
+            @items.push(@self.item(depth + 1) or err { fail err })
+        }
+        Cbor.Array(items)
+    }
+
+    map(@self, h: Head, depth: i64) : Cbor! {
+        ensure self.fits(h, 2) else { fail "cbor: the data ends inside the map at byte {h.begin}" }
+        entries: [KeyValue] = []
+        seen: {str: bool} = {}
+        last: [i64] = []
+        while @self.more(h, len(entries)) or err { fail err } {
+            begin = self.at
+            key = @self.item(depth + 1) or err { fail err }
+            if self.options.sorted {
+                written = self.data[begin..self.at]
+                ensure len(entries) == 0 || last < written else { fail "cbor: the key at byte {begin} is not in order" }
+                last = written
+            } else {
+                name = key_name(key) or err { fail err }
+                ensure !seen.has(name) else { fail "cbor: the key at byte {begin} is there already" }
+                seen[name] = true
+            }
+            value = @self.item(depth + 1) or err { fail err }
+            @entries.push(KeyValue.{key, value})
+        }
+        Cbor.Map(entries)
+    }
+
+    simple(self, h: Head) : Cbor! {
+        when h.info {
+            20 => Cbor.Bool(false)
+            21 => Cbor.Bool(true)
+            22 => Cbor.Null
+            23 => Cbor.Undefined
+            24 => {
+                ensure h.value >= 32 else { fail "cbor: simple value {h.value} in two bytes at byte {h.begin}" }
+                Cbor.Simple(h.value)
+            }
+            25 => self.float(h, 5, 10)
+            26 => self.float(h, 8, 23)
+            27 => self.float(h, 11, 52)
+            else => Cbor.Simple(h.value)
+        }
+    }
+
+    float(self, h: Head, exponent_bits: i64, mantissa_bits: i64) : Cbor! {
+        x = float_from(h.value, exponent_bits, mantissa_bits)
+        if self.options.sorted {
+            short: [i64] = []
+            put_float(@short, x)
+            ensure short == self.data[h.begin..self.at] else {
+                fail "cbor: the float at byte {h.begin} is not in its shortest form"
+            }
+        }
+        Cbor.Float(x)
+    }
+}
+
+/// A text that is the same for equal keys only.
+key_name(key: Cbor) : str! {
+    when key {
+        Cbor.Text { text } => "\"" + text
+        Cbor.Int { value } => "{value}"
+        else => {
+            data = key.encode_sorted() or err { fail err }
+            "{data}"
+        }
+    }
+}
+
+// --- tests --------------------------------------------------------------------------------
+
+from_hex(text: str) : [i64] {
+    digits = "0123456789abcdef"
+    out: [i64] = []
+    high = -1
+    for text {
+        digit = host.sys_str_find(digits, it, 0)
+        if high < 0 {
+            high = digit
+        } else {
+            @out.push(high * 16 + digit)
+            high = -1
+        }
+    }
+    out
+}
+
+to_hex(data: [i64]) : str {
+    digits = "0123456789abcdef"
+    out = ""
+    for data { out += digits[it >> 4] + digits[it & 15] }
+    out
+}
+
+/// The item in `hex` in diagnostic notation, or the message of the failure.
+read_hex(hex: str) : str {
+    item = Cbor.decode(from_hex(hex)) or err { return "{err}" }
+    "{item}"
+}
+
+/// The same with only the deterministic encoding accepted.
+read_sorted(hex: str) : str {
+    item = Cbor.decode_with(from_hex(hex), DecodeOptions.{sorted: true}) or err { return "{err}" }
+    "{item}"
+}
+
+/// `item` encoded, or the message of the failure.
+written(item: Cbor) : str {
+    data = item.encode() or err { return "{err}" }
+    to_hex(data)
+}
+
+/// Reads `hex`, compares it with `text`, and writes the same bytes again.
+check_vector(hex: str, text: str) {
+    item = Cbor.decode(from_hex(hex)) or err { return assert_eq("{err}", text) }
+    assert_eq("{item}", text)
+    assert_eq(written(item), hex)
+    assert_eq(read_sorted(hex), text)
+}
+
+/// Test the numbers of appendix A of the RFC.
+test "appendix A, numbers" {
+    check_vector("00", "0")
+    check_vector("01", "1")
+    check_vector("0a", "10")
+    check_vector("17", "23")
+    check_vector("1818", "24")
+    check_vector("1819", "25")
+    check_vector("1864", "100")
+    check_vector("1903e8", "1000")
+    check_vector("1a000f4240", "1000000")
+    check_vector("1b000000e8d4a51000", "1000000000000")
+    check_vector("1bffffffffffffffff", "18446744073709551615")
+    check_vector("c249010000000000000000", "2(h'010000000000000000')")
+    check_vector("3bffffffffffffffff", "-18446744073709551616")
+    check_vector("c349010000000000000000", "3(h'010000000000000000')")
+    check_vector("20", "-1")
+    check_vector("29", "-10")
+    check_vector("3863", "-100")
+    check_vector("3903e7", "-1000")
+}
+
+/// Test the floats of appendix A, those that are not in their shortest form apart.
+test "appendix A, floats" {
+    check_vector("f90000", "0.0")
+    check_vector("f98000", "-0.0")
+    check_vector("f93c00", "1.0")
+    check_vector("fb3ff199999999999a", "1.1")
+    check_vector("f93e00", "1.5")
+    check_vector("f97bff", "65504.0")
+    check_vector("fa47c35000", "100000.0")
+    check_vector("f90400", "0.00006103515625")
+    check_vector("f9c400", "-4.0")
+    check_vector("fbc010666666666666", "-4.1")
+    check_vector("f97c00", "Infinity")
+    check_vector("f97e00", "NaN")
+    check_vector("f9fc00", "-Infinity")
+    for hex in ["fa7f7fffff", "fb7e37e43c8800759c", "f90001"] {
+        item = Cbor.decode(from_hex(hex)) or Cbor.Null
+        want = index == 0 ? 3.4028234663852886e38 : (index == 1 ? 1.0e300 : 5.960464477539063e-8)
+        assert_eq(item.as_float() or 0.0, want)
+        assert_eq(written(item), hex)
+    }
+    for ["fa7f800000", "fb7ff0000000000000"] { assert_eq(read_hex(it), "Infinity") }
+    for ["fa7fc00000", "fb7ff8000000000000"] { assert_eq(read_hex(it), "NaN") }
+    for ["faff800000", "fbfff0000000000000"] { assert_eq(read_hex(it), "-Infinity") }
+}
+
+/// Test the simple values, tags and strings of appendix A.
+test "appendix A, other items" {
+    check_vector("f4", "false")
+    check_vector("f5", "true")
+    check_vector("f6", "null")
+    check_vector("f7", "undefined")
+    check_vector("f0", "simple(16)")
+    check_vector("f8ff", "simple(255)")
+    check_vector("c074323031332d30332d32315432303a30343a30305a", "0(\"2013-03-21T20:04:00Z\")")
+    check_vector("c11a514b67b0", "1(1363896240)")
+    check_vector("c1fb41d452d9ec200000", "1(1363896240.5)")
+    check_vector("d74401020304", "23(h'01020304')")
+    check_vector("d818456449455446", "24(h'6449455446')")
+    check_vector("d82076687474703a2f2f7777772e6578616d706c652e636f6d", "32(\"http://www.example.com\")")
+    check_vector("40", "h''")
+    check_vector("4401020304", "h'01020304'")
+    check_vector("60", "\"\"")
+    check_vector("6161", "\"a\"")
+    check_vector("6449455446", "\"IETF\"")
+    check_vector("62225c", "\"\\\"\\\\\"")
+    check_vector("62c3bc", "\"\u{fc}\"")
+    check_vector("63e6b0b4", "\"\u{6c34}\"")
+    check_vector("64f0908591", "\"\u{10151}\"")
+}
+
+/// Test the arrays and maps of appendix A.
+test "appendix A, arrays and maps" {
+    check_vector("80", "[]")
+    check_vector("83010203", "[1, 2, 3]")
+    check_vector("8301820203820405", "[1, [2, 3], [4, 5]]")
+    numbers = "[" + (1..26).map("{it}").join(", ") + "]"
+    check_vector("98190102030405060708090a0b0c0d0e0f101112131415161718181819", numbers)
+    check_vector("a0", "\{\}")
+    check_vector("a201020304", "\{1: 2, 3: 4\}")
+    check_vector("a26161016162820203", "\{\"a\": 1, \"b\": [2, 3]\}")
+    check_vector("826161a161626163", "[\"a\", \{\"b\": \"c\"\}]")
+    check_vector("a56161614161626142616361436164614461656145", "\{\"a\": \"A\", \"b\": \"B\", \"c\": \"C\", \"d\": \"D\", \"e\": \"E\"\}")
+}
+
+/// Test the items of indefinite length of appendix A, which are written with a length.
+test "appendix A, indefinite lengths" {
+    assert_eq(read_hex("5f42010243030405ff"), "h'0102030405'")
+    assert_eq(read_hex("7f657374726561646d696e67ff"), "\"streaming\"")
+    assert_eq(read_hex("9fff"), "[]")
+    for ["9f018202039f0405ffff", "9f01820203820405ff", "83018202039f0405ff", "83019f0203ff820405"] {
+        assert_eq(read_hex(it), "[1, [2, 3], [4, 5]]")
+        item = Cbor.decode(from_hex(it)) or Cbor.Null
+        assert_eq(written(item), "8301820203820405")
+    }
+    numbers = "[" + (1..26).map("{it}").join(", ") + "]"
+    assert_eq(read_hex("9f0102030405060708090a0b0c0d0e0f101112131415161718181819ff"), numbers)
+    assert_eq(read_hex("bf61610161629f0203ffff"), "\{\"a\": 1, \"b\": [2, 3]\}")
+    assert_eq(read_hex("826161bf61626163ff"), "[\"a\", \{\"b\": \"c\"\}]")
+    assert_eq(read_hex("bf6346756ef563416d7421ff"), "\{\"Fun\": true, \"Amt\": -2\}")
+}
+
+/// Test that malformed data is refused with its place.
+test "malformed data" {
+    assert_eq(read_hex(""), "cbor: the data ends too early at byte 0")
+    assert_eq(read_hex("18"), "cbor: the data ends too early at byte 1")
+    assert_eq(read_hex("1b00"), "cbor: the data ends too early at byte 2")
+    assert_eq(read_hex("0000"), "cbor: the data goes on behind the item at byte 1")
+    for ["1c", "1d", "1e", "3c", "5d", "7e", "9c", "bd", "dc", "fc", "fd", "fe"] {
+        #assert(host.sys_str_match_at(read_hex("81" + it), "cbor: reserved byte ", 0))
+    }
+    for ["1f", "3f", "df"] { assert_eq(read_hex("81" + it), "cbor: malformed length at byte 1") }
+    assert_eq(read_hex("ff"), "cbor: a break without anything to end at byte 0")
+    assert_eq(read_hex("82ff"), "cbor: the data ends inside the array at byte 0")
+    assert_eq(read_hex("81ff"), "cbor: a break without anything to end at byte 1")
+    assert_eq(read_hex("bf00ff"), "cbor: a break without anything to end at byte 2")
+    assert_eq(read_hex("6261"), "cbor: the data ends inside the string at byte 0")
+    assert_eq(read_hex("5bffffffffffffffff"), "cbor: the data ends inside the string at byte 0")
+    assert_eq(read_hex("9b7fffffffffffffff"), "cbor: the data ends inside the array at byte 0")
+    assert_eq(read_hex("bbffffffffffffffff"), "cbor: the data ends inside the map at byte 0")
+    assert_eq(read_hex("a100"), "cbor: the data ends inside the map at byte 0")
+    assert_eq(read_hex("9f00"), "cbor: the data ends too early at byte 2")
+    assert_eq(read_hex("c1"), "cbor: the data ends too early at byte 1")
+    assert_eq(read_hex("5f00ff"), "cbor: the string at byte 0 holds something else at byte 1")
+    assert_eq(read_hex("5f6161ff"), "cbor: the string at byte 0 holds something else at byte 1")
+    assert_eq(read_hex("5f5f4100ffff"), "cbor: the string at byte 0 holds something else at byte 1")
+    assert_eq(read_hex("61ff"), "cbor: the text at byte 0 is not UTF-8")
+    // A character may not be split between the parts of a text.
+    assert_eq(read_hex("7f61c361bcff"), "cbor: the text at byte 1 is not UTF-8")
+    assert_eq(read_hex("f814"), "cbor: simple value 20 in two bytes at byte 0")
+    assert_eq(read_hex("a2010a010b"), "cbor: the key at byte 3 is there already")
+    assert_eq(read_hex("a281000a81000b"), "cbor: the key at byte 4 is there already")
+    // Text, number and float with the same digits are different keys.
+    assert_eq(read_hex("a30100613100f93c0000"), "\{1: 0, \"1\": 0, 1.0: 0\}")
+    #assert_err(Cbor.decode([256]))
+    #assert_err(Cbor.decode([-1]))
+}
+
+/// A number inside `n` arrays.
+nested(n: i64) : [i64] => [0x81; n] + [0]
+
+/// Test the limits of depth and size.
+test "limits" {
+    #assert(!host.sys_str_match_at(read_hex(to_hex(nested(CBOR_MAX_DEPTH))), "cbor: ", 0))
+    #assert_err(Cbor.decode(nested(CBOR_MAX_DEPTH + 1)))
+    #assert_err(Cbor.decode([0xC1; 100000]))
+    #assert_err(Cbor.decode([0x9F; 100000]))
+    small = DecodeOptions.{max_depth: 1, max_size: 4}
+    assert_eq("{Cbor.decode_with([0x82, 1, 2], small) or Cbor.Null}", "[1, 2]")
+    #assert_err(Cbor.decode_with([0x81, 0x81, 0], small))
+    #assert_err(Cbor.decode_with([0x84, 1, 2, 3, 4], small))
+    #assert_err(Cbor.decode_with([0x80], DecodeOptions.{max_depth: 0}))
+    deep = Cbor.Int(1)
+    for 0..CBOR_MAX_DEPTH { deep = Cbor.Tag(1, deep) }
+    #assert(len(deep.encode() or []) == CBOR_MAX_DEPTH + 1)
+    #assert_err(Cbor.Tag(1, deep).encode())
+    #assert_err(Cbor.Array([deep]).encode_sorted())
+    // An empty array counts, too: what `encode` accepts, `decode` reads.
+    for inner in [Cbor.Array([]), Cbor.Map([])] {
+        deep = inner
+        for 1..CBOR_MAX_DEPTH { deep = Cbor.Array([deep]) }
+        back = Cbor.decode(deep.encode() or []) or Cbor.Null
+        #assert(back == deep)
+        #assert_err(Cbor.Tag(1, deep).encode())
+    }
+}
+
+/// Test the deterministic encoding, with the order of keys of section 4.2.1.
+test "deterministic encoding" {
+    keys = [Cbor.Text("aa"), Cbor.Bool(false), Cbor.Array([Cbor.Int(-1)]), Cbor.Int(100), Cbor.Text("z"), Cbor.Int(-1), Cbor.Int(10), Cbor.Array([Cbor.Int(100)])]
+    map = Cbor.Map(keys.map(KeyValue.{key: it, value: Cbor.Null}))
+    data = map.encode_sorted() or []
+    assert_eq(read_sorted(to_hex(data)), "\{10: null, 100: null, -1: null, \"z\": null, \"aa\": null, [100]: null, [-1]: null, false: null\}")
+    #assert_err(Cbor.decode_with(map.encode() or [], DecodeOptions.{sorted: true}))
+    inner = Cbor.Map([KeyValue.of("b", Cbor.Null), KeyValue.of("a", Cbor.Null)])
+    assert_eq(to_hex(Cbor.Tag(5, Cbor.Array([inner])).encode_sorted() or []), "c581a26161f66162f6")
+    #assert_err(Cbor.Map([KeyValue.of("a", Cbor.Null), KeyValue.of("a", Cbor.Int(1))]).encode_sorted())
+    // Longer forms than needed, indefinite lengths and keys that are not in order.
+    for ["1800", "190018", "1a00000100", "1b0000000000000001", "3800", "5800", "7f6161ff", "9fff", "bfff", "fa3f800000", "fb3ff8000000000000", "f97e01", "a201000000", "a2616200616100"] {
+        #assert_err(Cbor.decode_with(from_hex(it), DecodeOptions.{sorted: true}))
+        #assert(!host.sys_str_match_at(read_hex(it), "cbor: ", 0))
+    }
+}
+
+/// Test the accessors, sequences, and what cannot be written.
+test "values" {
+    order = Cbor.Map([KeyValue.of("id", Cbor.Int(7)), KeyValue.of("tags", Cbor.Array([Cbor.Text("new")]))])
+    assert_eq("{order}", "\{\"id\": 7, \"tags\": [\"new\"]\}")
+    assert_eq((order.get("id") or Cbor.Null).as_int() or 0, 7)
+    assert_eq(len((order.get("tags") or Cbor.Null).elements()), 1)
+    #assert(order.get("none") == none && Cbor.Int(1).get("id") == none)
+    assert_eq(Cbor.Text("a").as_text() or "", "a")
+    assert_eq(Cbor.Bytes([1]).as_bytes() or [], [1])
+    #assert(Cbor.Bool(true).as_bool() or false)
+    #assert(Cbor.Null.as_int() == none && Cbor.Null.as_text() == none && Cbor.Null.as_bytes() == none)
+    #assert(Cbor.Null.as_bool() == none && Cbor.Null.as_float() == none)
+    assert_eq(Cbor.Int(3).as_float() or 0.0, 3.0)
+    all = Cbor.decode_all([1, 0x61, 0x61, 0xF6], DecodeOptions.{}) or []
+    assert_eq("{all}", "[1, \"a\", null]")
+    assert_eq(len(Cbor.decode_all([], DecodeOptions.{}) or [Cbor.Null]), 0)
+    #assert_err(Cbor.decode_all([1, 0x61], DecodeOptions.{}))
+    assert_eq(written(Cbor.Bytes([1, 256])), "cbor: 256 is not a byte")
+    assert_eq(written(Cbor.Simple(24)), "cbor: 24 is no simple value")
+    assert_eq(written(Cbor.Simple(20)), "cbor: 20 is no simple value")
+    assert_eq(written(Cbor.Simple(-1)), "cbor: -1 is no simple value")
+    assert_eq("{Cbor.Wide(false, -9223372036854775807 - 1)} {Cbor.Wide(true, -9223372036854775807 - 1)}", "9223372036854775808 -9223372036854775809")
+    assert_eq("{Cbor.Wide(true, -7)}", "-18446744073709551610")
+    control = Cbor.Text("line\n\u{1}\u{7f}")
+    assert_eq("{control}", "\"line\\n\\u0001\\u007f\"")
+}

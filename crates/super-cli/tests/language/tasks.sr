@@ -1,0 +1,205 @@
+// Tasks, scopes, channels and shared cells.
+
+produce(out: chan[i64], n: i64) {
+    for 0..n { out.send(it) }
+    out.close()
+}
+
+noop() : i64 => 1
+
+fib(n: i64) : i64 {
+    if n < 2 { return n }
+    left = spawn fib(n - 1)
+    right = fib(n - 2)
+    (await left) + right
+}
+
+test "a task may start tasks and wait for them" {
+    assert_eq(fib(12), 144)
+}
+
+test "calling a function inside a scope does not end the scope" {
+    ch = chan[i64](1)
+    total = 0
+    scope {
+        spawn { produce(ch, 50) }
+        assert_eq(noop(), 1)
+        for v in ch { total += v }
+    }
+    assert_eq(total, 1225)
+}
+
+test "many more tasks than cores can wait at once" {
+    ch = chan[i64](1)
+    waiting = []
+    for 0..200 { waiting = host.sys_arr_push(waiting, spawn { ch.recv() or -1 }) }
+    for 0..200 { ch.send(it) }
+    total = 0
+    for waiting { total += await it }
+    assert_eq(total, 19900)
+}
+
+test "a scope waits for its tasks, also when a loop leaves it early" {
+    done = shared 0
+    for 0..3 {
+        scope {
+            spawn { @done += 1 }
+            if it == 1 { break }
+        }
+    }
+    assert_eq(done.load(), 2)
+}
+
+test "shared cells add numbers of any kind" {
+    x = shared 1.5
+    @x += 2
+    assert_eq(x.load(), 3.5)
+}
+
+test "sending on a closed channel reports it" {
+    ch = chan[i64](2)
+    assert_eq(ch.send(1), true)
+    ch.close()
+    assert_eq(ch.send(2), false)
+    assert_eq(ch.recv() or 0, 1)
+    assert_eq(ch.recv() or -1, -1)
+}
+
+test "select takes a ready channel, a timer or else" {
+    a = chan[i64](1)
+    b = chan[i64](1)
+    got = ""
+    select {
+        v = a.recv() => { got = "a {v}" }
+        else => { got = "nothing" }
+    }
+    assert_eq(got, "nothing")
+    select {
+        v = a.recv() => { got = "a {v}" }
+        after 5.ms => { got = "late" }
+    }
+    assert_eq(got, "late")
+    b.send(7)
+    select {
+        v = a.recv() => { got = "a {v}" }
+        v = b.recv() => { got = "b {v}" }
+        after 5.s => { got = "late" }
+    }
+    assert_eq(got, "b 7")
+}
+
+test "a select arm without a name binds the message to it" {
+    a = chan[str](1)
+    a.send("hello")
+    got = ""
+    select {
+        a.recv() => { got = "{it}!" }
+        after 5.s => { got = "late" }
+    }
+    assert_eq(got, "hello!")
+}
+
++Mailbox = {
+    sent: i64 = 0
+    -label: str = "box"
+
+    send(self, text: str) : str => "{self.label}: {text}"
+    load(self) : str => "loaded"
+    get(self) : i64 => 1
+    get(self, plus: i64) : i64 => 1 + plus
+}
+
+pass_on(box: _) : _ => box.send("hi")
+
+test "a type's own send and load win over the channel operations" {
+    box = Mailbox{label: "mine"}
+    assert_eq(box.send("a"), "mine: a")
+    assert_eq(box.load(), "loaded")
+    assert_eq(pass_on(box), "mine: hi")
+    ch = chan[str](1)
+    assert_eq(pass_on(ch), true)
+    assert_eq(ch.recv() or "", "hi")
+}
+
+test "methods may be overloaded by the number of arguments" {
+    box = Mailbox{}
+    assert_eq(box.get(), 1)
+    assert_eq(box.get(10), 11)
+}
+
+/// What comes within `ms` milliseconds.
+within(ch: chan[str], ms: i64) : str {
+    select {
+        text = ch.recv() => text or "closed"
+        after ms => "late"
+    }
+}
+
+test "a computed timeout, and a closed channel, in select" {
+    ch = chan[str](1)
+    assert_eq(within(ch, 2 + 3), "late")
+    assert_eq(within(ch, 0 - 5), "late")
+    ch.send("a")
+    ch.close()
+    assert_eq(within(ch, 60000), "a")
+    assert_eq(within(ch, 60000), "closed")
+}
+
+test "shared cells made side by side, or taken from a list, are reached" {
+    a, b = shared 0, shared 10
+    cells = [a, b]
+    scope {
+        for 0..4 { spawn { @a += 1 } }
+        for cell in cells { spawn { @cell += 100 } }
+    }
+    assert_eq([a.load(), b.load()], [104, 110])
+    scope {
+        for 0..4 { spawn { @a -= 1 } }
+    }
+    assert_eq(@a -= 50, 50)
+    // The result is an ordinary number.
+    assert_eq(half(@a += 10), 30)
+}
+
+half(n: i64) : i64 => n / 2
+
+test "a closed channel gives none" {
+    jobs = chan[i64](3)
+    jobs.send(4)
+    jobs.send(5)
+    jobs.close()
+    assert_eq(jobs.recv() or -1, 4)
+    total = 0
+    for 0..2 {
+        select {
+            n = jobs.recv() => { if n != none { total += n } }
+        }
+    }
+    assert_eq(total, 5)
+    #assert(jobs.recv() == none)
+}
+
+Inbox = { name: str, ch: chan[str] }
+
+test "a channel equals itself and no other" {
+    a, b = chan[str](1), chan[str](1)
+    same, other = a, Inbox{name: "x", ch: b}
+    #assert(a == same)
+    #assert(a != b)
+    #assert(Inbox{name: "x", ch: a} == Inbox{name: "x", ch: same})
+    #assert(Inbox{name: "x", ch: a} != other)
+}
+
+test "sending and receiving without waiting" {
+    ch = chan[i64](2)
+    assert_eq(ch.try_recv(), none)
+    #assert(ch.try_send(1))
+    #assert(ch.try_send(2))
+    #assert(!ch.try_send(3))
+    first: i64 = ch.try_recv() or -1
+    assert_eq(first, 1)
+    #assert(ch.try_send(4))
+    ch.close()
+    #assert(!ch.try_send(5))
+    assert_eq([ch.try_recv(), ch.try_recv(), ch.try_recv()], [2, 4, none])
+}

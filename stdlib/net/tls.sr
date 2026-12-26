@@ -1,0 +1,300 @@
+//! std.net.tls — encrypted connections (TLS 1.2 and 1.3) for clients and servers
+//!
+//! Import with:
+//!   use std.net.tls
+//!
+//!   @s = TlsStream.connect("example.com:443") or err { return }
+//!   @s.write("GET / HTTP/1.0\r\nHost: example.com\r\n\r\n") or -1
+//!   data = @s.read(65536) or err { return }
+//!   @s.close()
+//!
+//! For HTTPS use `std.net.http`: its client takes `https://` URLs and `App.serve_tls` serves them.
+//! This module is for other protocols, and for STARTTLS (`TlsStream.upgrade`).
+//!
+//! The protocol and its cryptography come from the host (rustls), not from Super code. A client
+//! always verifies the server's certificate chain, its validity period and its name against the
+//! system's authorities; `TlsOptions.trust_ca` adds one, and there is no way to switch
+//! verification off. Native binaries have these host functions only when they are built with the
+//! runtime library (see `super build`); in others every call here fails with an error.
+
+use std.core.str
+use std.core.collections
+use std.io.socket
+use std.sys.fs
+use std.sys.proc
+
+/// What a client asks for. The defaults suit a public server.
++TlsOptions = {
+    /// Name the certificate must match; empty means the host part of the address.
+    server_name: str = ""
+    /// Application protocols to offer, comma separated, such as `"h2,http/1.1"`.
+    alpn: str = ""
+    /// PEM text of authorities to trust besides the system's.
+    ca_pem: str = ""
+    /// Time limit for connecting and for each step of the handshake. Defaults to `10000`.
+    timeout_ms: i64 = 10000
+
+    defaults() : TlsOptions => TlsOptions{}
+
+    /// Also trust the certificate authorities in the PEM file `path`, or fail.
+    trust_ca(@self, path: str) : bool! {
+        pem = tls_pem_file(path, "CERTIFICATE") or err { fail "{err}" }
+        self.ca_pem = pem
+        true
+    }
+}
+
+/// What a connection agreed on.
++TlsInfo = {
+    /// `TLSv1.3` or `TLSv1.2`.
+    version: str = ""
+    /// Name of the cipher suite.
+    cipher: str = ""
+    /// Chosen application protocol, or empty.
+    alpn: str = ""
+}
+
+/// One encrypted connection.
++TlsStream: Drop = {
+    /// Descriptor for the `std.io.socket` functions. Defaults to `-1`.
+    fd: i64 = -1
+    /// True after `close`. Defaults to `false`.
+    closed: bool = false
+
+    /// Connect to `addr` (`host:port`) and verify the server, or fail.
+    connect(addr: str) : TlsStream! => TlsStream.connect_with(addr, TlsOptions.defaults())
+
+    /// `connect` with explicit options.
+    connect_with(addr: str, o: TlsOptions) : TlsStream! {
+        fd = socket_tls_dial(addr, o.server_name, o.alpn, o.ca_pem, o.timeout_ms) or err { fail "{err}" }
+        TlsStream.{fd}
+    }
+
+    /// Start TLS on the connected plain socket `fd` (STARTTLS). `o.server_name` is required, and
+    /// `fd` must not be used any more, whether this succeeds or not.
+    upgrade(fd: i64, o: TlsOptions) : TlsStream! {
+        if o.server_name == "" { fail "tls: upgrade needs a server name" }
+        socket_set_timeout(fd, o.timeout_ms, o.timeout_ms) or false
+        out = socket_tls_upgrade(fd, o.server_name, o.alpn, o.ca_pem) or err { fail "{err}" }
+        socket_set_timeout(out, 0, 0) or false
+        TlsStream.{fd: out}
+    }
+
+    /// Up to `n` bytes. Empty once the peer has ended the connection properly; a connection that
+    /// just breaks off is an error, because data may be missing.
+    read(@self, n: i64) : _! {
+        if self.closed { fail "stream closed" }
+        socket_tcp_read(self.fd, n) or err { fail "{err}" }
+    }
+
+    /// Write all of `data`, or fail. Answers the number of bytes.
+    write(@self, data: _) : i64! {
+        if self.closed { fail "stream closed" }
+        socket_tcp_write(self.fd, data) or err { fail "{err}" }
+    }
+
+    /// Limit how long one read or write may take; 0 removes a limit.
+    set_timeout(self, read_ms: i64, write_ms: i64) : bool => socket_set_timeout(self.fd, read_ms, write_ms) or false
+
+    /// Protocol version, cipher suite and application protocol.
+    info(self) : TlsInfo! {
+        i = socket_tls_info(self.fd) or err { fail "{err}" }
+        TlsInfo.{version: i.version, cipher: i.cipher, alpn: i.alpn}
+    }
+
+    /// End the connection. False when it was closed already.
+    close(@self) : bool {
+        if self.closed { return false }
+        self.closed = true
+        socket_fd_close(self.fd)
+        true
+    }
+
+    /// A forgotten connection is closed when its last holder goes away.
+    drop(@self) { @self.close() }
+}
+
+/// Accepts encrypted connections one at a time. A web server should use `App.serve_tls`, where
+/// slow clients do not delay the others.
++TlsListener: Drop = {
+    /// Listening socket. Defaults to `-1`.
+    fd: i64 = -1
+    /// Certificate settings in the host. Defaults to `-1`.
+    settings: i64 = -1
+    /// Address the listener is bound to.
+    addr: str = ""
+    /// Application protocols to accept, comma separated, in order of preference.
+    alpn: str = ""
+    /// Time limit for one client's handshake. Defaults to `10000`.
+    handshake_timeout_ms: i64 = 10000
+    /// True after `close`. Defaults to `false`.
+    closed: bool = false
+
+    /// Listen on `addr` with the certificate chain and private key in these PEM files, or fail.
+    listen(addr: str, cert_path: str, key_path: str) : TlsListener! => TlsListener.listen_with(addr, cert_path, key_path, "", "")
+
+    /// `listen` with a protocol list, and with a PEM file of authorities that clients'
+    /// certificates must come from (empty = clients need none).
+    listen_with(addr: str, cert_path: str, key_path: str, alpn: str, client_ca_path: str) : TlsListener! {
+        settings = tls_settings(cert_path, key_path, alpn, client_ca_path) or err { fail "{err}" }
+        fd = socket_tcp_listen(addr) or err {
+            socket_tls_server_free(settings)
+            fail "{err}"
+        }
+        TlsListener.{fd, settings, addr: socket_local_addr(fd) or addr, alpn}
+    }
+
+    /// Wait for the next client and finish its handshake. Fails when the handshake does; the
+    /// listener stays usable.
+    accept(self) : TlsStream! {
+        if self.closed { fail "listener closed" }
+        fd = host.sys_tls_accept(self.fd, self.settings, self.handshake_timeout_ms) or err { fail "{err}" }
+        TlsStream.{fd}
+    }
+
+    /// Use a new certificate for connections accepted from now on. On failure the old one stays.
+    reload(@self, cert_path: str, key_path: str, client_ca_path: str) : bool! {
+        fresh = tls_settings(cert_path, key_path, self.alpn, client_ca_path) or err { fail "{err}" }
+        socket_tls_server_free(self.settings)
+        self.settings = fresh
+        true
+    }
+
+    /// Stop listening. False when it was closed already.
+    close(@self) : bool {
+        if self.closed { return false }
+        self.closed = true
+        socket_fd_close(self.fd)
+        socket_tls_server_free(self.settings)
+        true
+    }
+
+    /// A forgotten listener is closed when its last holder goes away.
+    drop(@self) { @self.close() }
+}
+
+/// True when a line of `pem` opens a block labelled `label`. A key's label may also name its
+/// kind; an encrypted key does not count, since nothing here could decrypt it.
+tls_has_block(pem: str, label: str) : bool {
+    for split(pem, "\n") {
+        line = trim(it)
+        if line == "-----BEGIN {label}-----" { return true }
+        if label == "PRIVATE KEY" && (line == "-----BEGIN RSA {label}-----" || line == "-----BEGIN EC {label}-----") { return true }
+    }
+    false
+}
+
+/// Text of the PEM file `path`, which must hold a block labelled `label`.
+tls_pem_file(path: str, label: str) : str! {
+    pem = fs_read_str(path) or err { fail "tls: {path}: {err}" }
+    if !tls_has_block(pem, label) { fail "tls: {path}: no {label} block in it" }
+    pem
+}
+
+/// Host settings for a server certificate, read from PEM files.
+tls_settings(cert_path: str, key_path: str, alpn: str, client_ca_path: str) : i64! {
+    cert = tls_pem_file(cert_path, "CERTIFICATE") or err { fail "{err}" }
+    key = tls_pem_file(key_path, "PRIVATE KEY") or err { fail "{err}" }
+    ca = ""
+    if client_ca_path != "" {
+        ca = tls_pem_file(client_ca_path, "CERTIFICATE") or err { fail "{err}" }
+    }
+    socket_tls_server(cert, key, alpn, ca) or err { fail "{err}" }
+}
+
+// --- tests -------------------------------------------------------------------------
+
+/// Temporary CA and `localhost` certificate from the `openssl` command, or `""` without it.
+t_tls_pki() : str {
+    dir = "{fs_temp_dir()}/super-tls-{host.sys_pid()}"
+    fs_mkdir_all(dir) or false
+    openssl = |rest| {
+        args = ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "2"]
+        for rest { args = arr_push(args, it) }
+        r = proc_run("openssl", args) or proc_result(1, "", "")
+        r.code == 0
+    }
+    if !openssl(["-subj", "/CN=test ca", "-keyout", "{dir}/ca.key", "-out", "{dir}/ca.pem"]) { return "" }
+    if !openssl(["-subj", "/CN=leaf", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1", "-addext", "basicConstraints=critical,CA:FALSE", "-CA", "{dir}/ca.pem", "-CAkey", "{dir}/ca.key", "-keyout", "{dir}/leaf.key", "-out", "{dir}/leaf.pem"]) { return "" }
+    dir
+}
+
+/// Echo server for one client: answers what it read.
+t_tls_echo(l: TlsListener) : str {
+    s = l.accept() or err { return "accept: {err}" }
+    got = @s.read(1024) or err { return "read: {err}" }
+    @s.write(got) or -1
+    text = socket_buf_text(got)
+    @s.close()
+    text
+}
+
+/// Test that both ends agree, and that the client refuses servers it cannot verify.
+test "handshake, data, close and refused certificates" {
+    if !host.sys_has("sys_tls_connect") { return }
+    dir = t_tls_pki()
+    if dir == "" { return }
+    l = TlsListener.listen_with("127.0.0.1:0", "{dir}/leaf.pem", "{dir}/leaf.key", "h2,echo/1", "") or err {
+        assert_eq("{err}", "")
+        return
+    }
+    o = TlsOptions.defaults()
+    o.server_name = "localhost"
+    o.alpn = "echo/1"
+    @o.trust_ca("{dir}/ca.pem") or false
+    task = spawn { t_tls_echo(l) }
+    s = TlsStream.connect_with(l.addr, o) or err {
+        assert_eq("{err}", "")
+        return
+    }
+    i = s.info() or TlsInfo{}
+    assert_eq(i.version, "TLSv1.3")
+    assert_eq(i.alpn, "echo/1")
+    assert_eq(@s.write("hello") or -1, 5)
+    assert_eq(socket_buf_text(@s.read(64) or ""), "hello")
+    // The proper end of the stream, not an error.
+    assert_eq(socket_buf_len(@s.read(64) or "error"), 0)
+    assert_eq(await task, "hello")
+    #assert(@s.close())
+    #assert(!@s.close())
+    assert_eq(@s.read(1) or "closed", "closed")
+
+    // Unknown authority.
+    task = spawn { t_tls_echo(l) }
+    o.ca_pem = ""
+    why = ""
+    _s = TlsStream.connect_with(l.addr, o) or err {
+        why = "{err}"
+        TlsStream{}
+    }
+    #assert(contains(why, "UnknownIssuer"))
+    #assert(contains(await task, "accept: "))
+
+    // Right authority, wrong name.
+    task = spawn { t_tls_echo(l) }
+    @o.trust_ca("{dir}/ca.pem") or false
+    o.server_name = "example.com"
+    why = ""
+    _s = TlsStream.connect_with(l.addr, o) or err {
+        why = "{err}"
+        TlsStream{}
+    }
+    #assert(contains(why, "not valid for name"))
+    #assert(contains(await task, "accept: "))
+    #assert(@l.close())
+    #assert(!@l.close())
+    fs_remove_all(dir) or false
+}
+
+/// Test that wrong files are named in the error.
+test "bad PEM files are reported by name" {
+    why = ""
+    _l = TlsListener.listen("127.0.0.1:0", "/no/such/cert.pem", "/no/such/key.pem") or err {
+        why = "{err}"
+        TlsListener{}
+    }
+    #assert(contains(why, "/no/such/cert.pem"))
+    o = TlsOptions.defaults()
+    #assert(!(@o.trust_ca("/no/such/ca.pem") or false))
+    assert_eq(o.ca_pem, "")
+}

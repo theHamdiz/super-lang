@@ -1,0 +1,425 @@
+//! std.datetime.cron -- one-shot, interval, and cron schedules with TZ
+//!
+//! Import: use std.datetime.cron
+//!
+//!   s = Scheduler.new()
+//!   @s.set_clock(unix_now())
+//!   first = @s.cron("report", "30 7 * * MON-FRI", zone, s.now()) or return
+//!   for @s.tick() { print(it) }                 // the jobs that are due
+//!
+//! A cron schedule has five fields: minute (0-59), hour (0-23), day of the month (1-31), month (1-12
+//! or JAN-DEC) and day of the week (0-7 or SUN-SAT, where 0 and 7 are Sunday). A field is `*`, a
+//! number, a range `a-b`, either of them with a step (`*/5`, `8-18/2`; `a/n` runs from `a` to the
+//! end), or a list of these with commas.
+//!
+//! When both the day of the month and the day of the week are restricted, a day that fits either of
+//! them counts. A field that begins with `*` does not restrict.
+//!
+//! When clocks go forward, a job whose time is skipped runs right after the change; when they go
+//! back, it runs only the first time. Jobs with a `*` in the minute or the hour follow the clock on
+//! the wall: they run in every hour that takes place.
+
+use std.datetime
+use std.core.str
+
+/// A job of a `Scheduler`.
++CronJob = {
+    id: str
+    /// "once", "interval" or "cron".
+    kind: str
+    /// When it runs next.
+    at: i64
+    /// Seconds between runs of an interval.
+    every: i64 = 0
+    /// Schedule and time zone of a cron job.
+    expr: str = ""
+    zone: Zone = Zone.{}
+    cancelled: bool = false
+}
+
++Scheduler = {
+    jobs: _ = []
+    persisted: str = ""
+    clock_unix: i64 = 0
+
+    new() : Scheduler => Scheduler.{jobs: [], persisted: "", clock_unix: 0}
+
+    set_clock(@self, unix: i64) { self.clock_unix = unix }
+    now(self) : i64 => self.clock_unix
+
+    once(@self, id: str, at_unix: i64) {
+        self.jobs = host.sys_arr_push(self.jobs, CronJob.{id, kind: "once", at: at_unix})
+    }
+
+    /// Run every `every_sec` seconds from `next_unix` on. Returns that time, or fails for a period below 1.
+    interval(@self, id: str, every_sec: i64, next_unix: i64) : i64! {
+        ensure every_sec > 0 else {
+            fail "cron: the period of {id} must be at least 1 second"
+        }
+        self.jobs = host.sys_arr_push(self.jobs, CronJob.{id, kind: "interval", at: next_unix, every: every_sec})
+        next_unix
+    }
+
+    /// Run by the schedule `expr` on the clock of `zone`, after `from_unix`. Returns the time of the first
+    /// run, or fails (and adds nothing) when the schedule is malformed or never comes true.
+    cron(@self, id: str, expr: str, zone: Zone, from_unix: i64) : i64! {
+        at = cron_next(expr, zone, from_unix) or err { fail err }
+        self.jobs = host.sys_arr_push(self.jobs, CronJob.{id, kind: "cron", at, expr, zone})
+        at
+    }
+
+    cancel(@self, id: str) {
+        for index in 0..host.sys_arr_len(self.jobs) {
+            j = self.jobs[index]
+            if j.id == id {
+                j.cancelled = true
+                self.jobs = host.sys_arr_set(self.jobs, index, j)
+            }
+        }
+    }
+
+    /// Ids of the jobs that are due by the clock. An interval counts once for every period that has
+    /// passed; a cron job counts once, however many runs were missed, and goes on after the clock.
+    tick(@self) : _ {
+        now = self.clock_unix
+        fired = []
+        for at in 0..host.sys_arr_len(self.jobs) {
+            j = self.jobs[at]
+            if j.cancelled || now < j.at { continue }
+            fired = host.sys_arr_push(fired, j.id)
+            when j.kind {
+                "interval" => {
+                    j.at += j.every
+                    while now >= j.at {
+                        fired = host.sys_arr_push(fired, j.id)
+                        j.at += j.every
+                    }
+                }
+                "cron" => {
+                    j.at = cron_next(j.expr, j.zone, now) or err {
+                        j.cancelled = true
+                        now
+                    }
+                }
+                else => { j.cancelled = true }
+            }
+            self.jobs = host.sys_arr_set(self.jobs, at, j)
+        }
+        @self.persist()
+        fired
+    }
+
+    persist(@self) {
+        out = ""
+        for self.jobs { if !it.cancelled { out = out + it.id + "={it.at}\n" } }
+        self.persisted = out
+    }
+}
+
+// --- schedules ----------------------------------------------------------------------------------
+
+/// A parsed schedule: the values of each field in ascending order.
++CronSpec = {
+    minutes: _ = []
+    hours: _ = []
+    days: _ = []
+    months: _ = []
+    weekdays: _ = []
+    /// Whether the day of the month and the day of the week restrict nothing.
+    any_day: bool = true
+    any_weekday: bool = true
+    /// Whether the minute or the hour is a `*`, so that the job follows every hour that takes place.
+    every_hour: bool = false
+
+    /// Whether the job runs on the day `epoch_day`, counted from 1970-01-01.
+    on_day(self, epoch_day: i64) : bool {
+        date = civil_from_days(epoch_day)
+        ensure cron_among(self.months, date.month) else { return false }
+        by_date = cron_among(self.days, date.day)
+        by_weekday = cron_among(self.weekdays, cron_weekday(epoch_day))
+        self.any_day || self.any_weekday ? by_date && by_weekday : by_date || by_weekday
+    }
+}
+
+CRON_MONTHS = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"]
+CRON_WEEKDAYS = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"]
+
+/// Days in which every possible schedule comes true at least once: the 29th of February on a given
+/// weekday can be 40 years away.
+CRON_SEARCH_DAYS = 14976
+
+/// Read the five fields of `expr`, or fail with the field that is wrong.
++cron_parse(expr: str) : CronSpec! {
+    parts = cron_split(expr)
+    ensure host.sys_arr_len(parts) == 5 else {
+        fail "cron: need 5 fields"
+    }
+    minutes = cron_values(parts[0], "minute", 0, 59, []) or err { fail err }
+    hours = cron_values(parts[1], "hour", 0, 23, []) or err { fail err }
+    days = cron_values(parts[2], "day of the month", 1, 31, []) or err { fail err }
+    months = cron_values(parts[3], "month", 1, 12, CRON_MONTHS) or err { fail err }
+    weekdays = cron_values(parts[4], "day of the week", 0, 7, CRON_WEEKDAYS) or err { fail err }
+    if cron_among(weekdays, 7) && !cron_among(weekdays, 0) { weekdays = [0] + weekdays }
+    CronSpec.{
+        minutes,
+        hours,
+        days,
+        months,
+        weekdays,
+        any_day: starts_with(parts[2], "*"),
+        any_weekday: starts_with(parts[4], "*"),
+        every_hour: starts_with(parts[0], "*") || starts_with(parts[1], "*")
+    }
+}
+
+/// First run of the schedule `expr` after `after_unix`, on the clock of `zone`. Fails when the
+/// schedule is malformed, or never comes true like the 30th of February.
++cron_next(expr: str, zone: Zone, after_unix: i64) : i64! {
+    spec = cron_parse(expr) or err { fail err }
+    from = cron_floor(after_unix, 60) * 60 + 60
+    steps = zone.transitions
+    n = host.sys_arr_len(steps)
+    // Between two clock changes the offset is fixed.
+    at = 0
+    while at + 1 < n && from >= steps[at + 1].unix_utc { at += 1 }
+    while true {
+        offset = n > 0 ? steps[at].offset_sec : 0
+        local = from + offset
+        if at > 0 {
+            changed = cron_floor(steps[at].unix_utc + 59, 60) * 60
+            before = changed + steps[at - 1].offset_sec
+            if from < changed {
+                local = changed + offset
+                // Times the clock has skipped.
+                if !spec.every_hour && before < local {
+                    skipped = cron_local(spec, before, local)
+                    if skipped < local { return changed }
+                }
+            }
+            // Times the clock shows again.
+            if !spec.every_hour && local < before { local = before }
+        }
+        last = at + 1 >= n
+        end = last ? local + CRON_SEARCH_DAYS * 86400 : steps[at + 1].unix_utc + offset
+        found = cron_local(spec, local, end)
+        if found < end { return found - offset }
+        if last { fail "cron: {expr} never comes true" }
+        at += 1
+    }
+    fail "cron: {expr} never comes true"
+}
+
+/// First time from `from` on, and before `end`, that fits `spec`, or `end`. All are seconds as if local
+/// time were UTC.
+cron_local(spec: CronSpec, from: i64, end: i64) : i64 {
+    day = cron_floor(from, 86400)
+    second = from - day * 86400
+    while day * 86400 < end {
+        if spec.on_day(day) {
+            for hour in spec.hours {
+                if hour * 3600 + 3599 < second { continue }
+                for minute in spec.minutes {
+                    at = hour * 3600 + minute * 60
+                    if at >= second {
+                        found = day * 86400 + at
+                        return found < end ? found : end
+                    }
+                }
+            }
+        }
+        second = 0
+        day += 1
+    }
+    end
+}
+
+/// `a / b` rounded down.
+cron_floor(a: i64, b: i64) : i64 => a >= 0 ? a / b : (a + 1) / b - 1
+
+/// Day of the week of `epoch_day`, 0 for Sunday.
+cron_weekday(epoch_day: i64) : i64 => ((epoch_day + 4) % 7 + 7) % 7
+
+cron_among(values: _, value: i64) : bool {
+    for values { if it == value { return true } }
+    false
+}
+
+/// The parts of `expr` between spaces.
++cron_split(expr: str) : _ {
+    out = []
+    for split(replace(expr, "\t", " "), " ") { if it != "" { out = host.sys_arr_push(out, it) } }
+    out
+}
+
+/// Accumulate one decimal digit into `v`, or `-1` when `cp` is not ASCII digit.
++cron_digit_acc(v: i64, cp: i64) : i64 {
+    if cp < 48 || cp > 57 { return -1 }
+    v * 10 + (cp - 48)
+}
+
+/// A number of at most four digits, or one of `names`, which count from `lo`; -1 for anything else.
+cron_number(s: str, lo: i64, names: _) : i64 {
+    for names { if it == to_upper(s) { return index + lo } }
+    if s == "" || char_count(s) > 4 { return -1 }
+    v = 0
+    for s {
+        v = cron_digit_acc(v, ord(it))
+        if v < 0 { return -1 }
+    }
+    v
+}
+
+/// The parts of a field as `[first, last, step]`, or fail.
+cron_ranges(field: str, what: str, lo: i64, hi: i64, names: _) : _! {
+    out = []
+    for split(field, ",") {
+        wrong = "cron: {what} cannot be '{it}'"
+        halves = split(it, "/")
+        ends = split(halves[0], "-")
+        ensure len(halves) <= 2 && len(ends) <= 2 else { fail wrong }
+        a = lo
+        b = hi
+        if halves[0] != "*" {
+            a = cron_number(ends[0], lo, names)
+            b = a
+            if len(ends) == 2 { b = cron_number(ends[1], lo, names) } else if len(halves) == 2 { b = hi }
+        }
+        by = 1
+        if len(halves) == 2 { by = cron_number(halves[1], 0, []) }
+        ensure a >= lo && b <= hi && a <= b && by >= 1 else { fail wrong }
+        out = host.sys_arr_push(out, [a, b, by])
+    }
+    out
+}
+
+cron_values(field: str, what: str, lo: i64, hi: i64, names: _) : _! {
+    ranges = cron_ranges(field, what, lo, hi, names) or err { fail err }
+    out = []
+    for lo..(hi + 1) { if cron_covers(ranges, it) { out = host.sys_arr_push(out, it) } }
+    out
+}
+
+cron_covers(ranges: _, value: i64) : bool {
+    for ranges { if value >= it[0] && value <= it[1] && (value - it[0]) % it[2] == 0 { return true } }
+    false
+}
+
+/// Whether `field` has `value` among its numbers. Steps after a `*` count from 0; a malformed field
+/// matches nothing.
++cron_match(field: str, value: i64) : bool {
+    if field == "*" { return true }
+    ranges = cron_ranges(field, "field", 0, 9999, []) or err { return false }
+    cron_covers(ranges, value)
+}
+
+test "one-shot fires once then cancels" {
+    s = Scheduler.new()
+    @s.set_clock(1000)
+    @s.once("a", 1005)
+    assert_eq(host.sys_arr_len(@s.tick()), 0)
+    @s.set_clock(1005)
+    f = @s.tick()
+    assert_eq(host.sys_arr_len(f), 1)
+    assert_eq(f[0], "a")
+    assert_eq(host.sys_arr_len(@s.tick()), 0)
+}
+
+test "interval catches up after downtime" {
+    s = Scheduler.new()
+    @s.set_clock(0)
+    @s.interval("i", 10, 0)
+    @s.set_clock(35)
+    f = @s.tick()
+    assert_eq(host.sys_arr_len(f), 4)
+}
+
+test "cancel prevents fire" {
+    s = Scheduler.new()
+    @s.set_clock(0)
+    @s.once("x", 5)
+    @s.cancel("x")
+    @s.set_clock(10)
+    assert_eq(host.sys_arr_len(@s.tick()), 0)
+}
+
+test "cron next honors UTC zone" {
+    z = Zone.of("UTC") or Zone.fixed("UTC", 0)
+    nxt = cron_next("0 12 * * *", z, 0) or 0
+    assert_eq(nxt, 43200)
+}
+
+test "persist hook records next times" {
+    s = Scheduler.new()
+    @s.set_clock(0)
+    @s.once("job", 50)
+    @s.tick()
+    #assert(host.sys_str_find(s.persisted, "job=50") >= 0)
+}
+
+cron_in(zone: str, expr: str, after: str) : str {
+    z = Zone.of(zone) or Zone.fixed("UTC", 0)
+    at = cron_next(expr, z, parse_iso8601(after) or 0) or err { return "{err}" }
+    format_iso8601_utc(at)
+}
+
+test "a job every minute runs every minute, and one by a zone stays in it" {
+    s = Scheduler.new()
+    @s.cron("m", "* * * * *", Zone.fixed("UTC", 0), 0) or 0
+    for 1..6 {
+        @s.set_clock(it * 60)
+        assert_eq(@s.tick(), ["m"])
+    }
+    ny = Zone.of("America/New_York") or Zone.fixed("UTC", 0)
+    s = Scheduler.new()
+    first = @s.cron("noon", "0 12 * * *", ny, 1704067200) or 0
+    assert_eq(first, 1704128400)
+    @s.set_clock(first)
+    assert_eq(@s.tick(), ["noon"])
+    assert_eq(s.jobs[0].at, first + 86400)
+    // Runs that were missed count once.
+    @s.set_clock(first + 10 * 86400 + 5)
+    assert_eq(@s.tick(), ["noon"])
+    assert_eq(s.jobs[0].at, first + 11 * 86400)
+}
+
+test "steps, lists, ranges and names" {
+    noon = "2024-01-01T12:00:00Z"
+    assert_eq(cron_in("UTC", "*/5 * * * *", noon), "2024-01-01T12:05:00Z")
+    assert_eq(cron_in("UTC", "7,50-55/2 * * * *", "2024-01-01T12:07:00Z"), "2024-01-01T12:50:00Z")
+    assert_eq(cron_in("UTC", "50-55/2 * * * *", "2024-01-01T12:54:00Z"), "2024-01-01T13:50:00Z")
+    assert_eq(cron_in("UTC", "10/25 * * * *", "2024-01-01T12:35:00Z"), "2024-01-01T13:10:00Z")
+    assert_eq(cron_in("UTC", "0 9-17/4 * * mon-fri", "2024-01-05T17:00:00Z"), "2024-01-08T09:00:00Z")
+    assert_eq(cron_in("UTC", "0 0 1 jan,JUL *", noon), "2024-07-01T00:00:00Z")
+    assert_eq(cron_in("UTC", "0 0 * * 7", noon), "2024-01-07T00:00:00Z")
+    assert_eq(cron_in("UTC", "0 0 29 2 *", "2096-03-01T00:00:00Z"), "2104-02-29T00:00:00Z")
+    assert_eq(cron_in("UTC", "30 23 31 12 *", "1969-01-01T00:00:00Z"), "1969-12-31T23:30:00Z")
+}
+
+test "a day of the month or a day of the week" {
+    // 2024-01-05 is a Friday, 2024-01-13 a Saturday.
+    assert_eq(cron_in("UTC", "0 0 13 * FRI", "2024-01-01T00:00:00Z"), "2024-01-05T00:00:00Z")
+    assert_eq(cron_in("UTC", "0 0 13 * FRI", "2024-01-12T00:00:00Z"), "2024-01-13T00:00:00Z")
+    assert_eq(cron_in("UTC", "0 0 * * FRI", "2024-01-05T00:00:00Z"), "2024-01-12T00:00:00Z")
+    assert_eq(cron_in("UTC", "0 0 13 * *", "2024-01-01T00:00:00Z"), "2024-01-13T00:00:00Z")
+}
+
+test "clock changes neither lose a job nor run it twice" {
+    // The clock goes from 02:00 to 03:00 on 2024-03-10, and from 02:00 back to 01:00 on 2024-11-03.
+    ny = "America/New_York"
+    assert_eq(cron_in(ny, "30 2 * * *", "2024-03-09T12:00:00Z"), "2024-03-10T07:00:00Z")
+    assert_eq(cron_in(ny, "30 2 * * *", "2024-03-10T07:00:00Z"), "2024-03-11T06:30:00Z")
+    assert_eq(cron_in(ny, "30 1 * * *", "2024-11-03T04:00:00Z"), "2024-11-03T05:30:00Z")
+    assert_eq(cron_in(ny, "30 1 * * *", "2024-11-03T05:30:00Z"), "2024-11-04T06:30:00Z")
+    assert_eq(cron_in(ny, "30 * * * *", "2024-11-03T05:30:00Z"), "2024-11-03T06:30:00Z")
+    assert_eq(cron_in(ny, "30 * * * *", "2024-03-10T06:30:00Z"), "2024-03-10T07:30:00Z")
+}
+
+test "malformed schedules are refused" {
+    s = Scheduler.new()
+    z = Zone.fixed("UTC", 0)
+    for ["", "* * * *", "60 * * * *", "* 24 * * *", "* * 0 * *", "* * * 13 *", "* * * * 8", "a * * * *", "5-1 * * * *", "*/0 * * * *", "1-2-3 * * * *", "1/2/3 * * * *", ", * * * *", "-1 * * * *", "0 0 30 2 *", "99999999999999999999 * * * *"] {
+        #assert_err(@s.cron("x", it, z, 0))
+    }
+    #assert_err(@s.interval("x", 0, 0))
+    assert_eq(len(s.jobs), 0)
+}

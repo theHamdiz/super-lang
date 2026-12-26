@@ -1,0 +1,291 @@
+//! Laws for `std.fmt.xlsx`: workbooks survive writing and reading, references and numbers convert
+//! both ways, and `xl_inflate` undoes a compressor written here from RFC 1951.
+
+/// A cell chosen by `code`.
+law_cell(code: i64, s: str) : XlCell {
+    kind = code & 7
+    if kind == 0 { return xl_empty() }
+    if kind == 1 { return xl_bool((code & 8) == 8) }
+    if kind == 2 { return xl_num(host.sys_to_float(code)) }
+    if kind == 3 { return xl_num(host.sys_to_float(code) / 3.0e30) }
+    if kind == 4 { return xl_text("{code}") }
+    if kind == 5 { return xl_text("<" + s + "> & \"") }
+    xl_text(s)
+}
+
+#law("a workbook reads back with every sheet, cell, kind and value")
+xlsx_round_trip(codes: _, s: str) {
+    ensure xl_clean(s) == s else { return }
+    wb = XlWorkbook.new()
+    #assert(@wb.add_sheet("One & 'two' <3>") == 0 && @wb.add_sheet("é") == 1 && @wb.add_sheet("ONE & 'TWO' <3>") == -1)
+    n = host.sys_arr_len(codes)
+    ensure n < 20 else { return }
+    row = []
+    for codes {
+        row = host.sys_arr_push(row, law_cell(it, s))
+        #assert(@wb.put(1, (it >> 3) & 7, (it >> 7) & 31, law_cell(it >> 12, s)))
+    }
+    #assert(@wb.push_row(0, row) && @wb.push_row(0, []) && @wb.push_row(0, row))
+    back = xlsx_read(wb.to_bytes() or []) or XlWorkbook.new()
+    #assert(back.sheet_names() == wb.sheet_names() && back.sheet_index("É") == wb.sheet_index("É"))
+    for 0..2 {
+        sheet = it
+        a = wb.sheet(sheet)
+        b = back.sheet(sheet)
+        #assert(a.count() == b.count() && b.height() <= a.height() && b.width() <= a.width())
+        wrong = 0
+        for r in 0..a.height() {
+            for c in 0..a.width() {
+                if a.get(r, c) != b.get(r, c) || a.get(r, c) != wb.cell(sheet, r, c) { wrong += 1 }
+            }
+        }
+        #assert(wrong == 0)
+    }
+}
+
+#law("a cell is only written inside the sheet, and only that cell changes")
+xlsx_put(row: i64, col: i64, code: i64) {
+    wb = XlWorkbook.new()
+    @wb.add_sheet("s")
+    @wb.push_row(0, [xl_num(1.0), xl_num(2.0)])
+    small = row < 200 && col < 200
+    ensure small || row >= XL_MAX_ROWS || col >= XL_MAX_COLS else { return }
+    inside = row >= 0 && col >= 0 && small
+    #assert(@wb.put(0, row, col, xl_text("{code}")) == inside)
+    #assert(!@wb.put(1, 0, 0, xl_empty()) && !@wb.push_row(-1, []))
+    if inside { #assert(wb.cell(0, row, col).text == "{code}") }
+    if row != 0 || col != 1 { #assert(wb.cell(0, 0, 1).num == 2.0) }
+    first = inside && row == 0 && col < 2
+    #assert(wb.sheet(0).count() == ((inside && !first) ? 3 : 2) && wb.cell(0, -1, 0).is_empty() && wb.cell(7, 0, 0).is_empty())
+}
+
+#law("references and column names convert both ways inside a sheet")
+xlsx_references(row: i64, col: i64) {
+    ensure col >= -1 && col <= XL_MAX_COLS + 700 else { return }
+    name = xl_col_name(col)
+    #assert(xl_col_index(name) == ((col >= 0 && col < XL_MAX_COLS) ? col : -1) && xl_col_index(to_lower(name)) == xl_col_index(name))
+    // Names count in order of length, then alphabet.
+    next = xl_col_name(col + 1)
+    longer = host.sys_str_len(next) - host.sys_str_len(name)
+    #assert(longer == 1 || (longer == 0 && name < next))
+    ensure row >= 0 && col >= 0 && row < 9000000000000000000 else { return }
+    inside = row < XL_MAX_ROWS && col < XL_MAX_COLS
+    want = inside ? [row, col] : [-1, -1]
+    #assert(xl_parse_ref(xl_ref(row, col)) == want && xl_parse_ref("$" + name + "$" + "{row + 1}") == want)
+    #assert(xl_parse_ref("{row + 1}" + name) == [-1, -1] && xl_parse_ref(name) == [-1, -1] && xl_parse_ref(name + "{row + 1} ") == [-1, -1])
+}
+
+#law("a number's text is that number, and a cell made from it is a number")
+xlsx_numbers(v: f64, n: i64) {
+    ensure v - v == 0.0 else { return }
+    #assert(xl_parse_num(xl_num_text(v)) == v && xl_auto(" " + xl_num_text(v)).num == v)
+    #assert(xl_parse_num("{n}") == host.sys_to_float(n) && xl_auto("{n}").kind == XL_NUM)
+    #assert(xl_num(v).show() == xl_num_text(v) && xl_auto("TRUE").flag && xl_auto(" false ").kind == XL_BOOL)
+}
+
+#law("text that is no number stays text")
+xlsx_not_numbers(s: str) {
+    accepted = 0
+    for ["", "-", ".", "e5", "1e", "1e+", "1.2.3", "1,5", "0x10", "1e5e5", "--1", "1 2", "nan", "inf", "1e400"] {
+        v = xl_parse_num(it) or err { "none" }
+        if v != "none" { accepted += 1 }
+    }
+    #assert(accepted == 0)
+    c = xl_auto("x" + s)
+    #assert(c.kind == XL_STR && c.text == "x" + s && c.show() == c.text)
+}
+
+#law("equal texts share one entry, and the table gives every text back")
+xlsx_shared_strings(codes: _, s: str) {
+    st = XlStrings.new()
+    for codes {
+        text = xl_clean("{it & 3}" + s)
+        id = @st.intern(text)
+        #assert(st.keys[id] == text)
+    }
+    #assert(st.total == host.sys_arr_len(codes) && host.sys_arr_len(st.keys) <= 4)
+    #assert(xl_read_strings(xl_strings_xml(st)) == st.keys)
+}
+
+#law("sheet names follow the rules for sheet names")
+xlsx_sheet_names(s: str) {
+    n = char_count(s)
+    fine = n >= 1 && n <= 31
+    for 0..n {
+        if ord(s[it]) < 32 || find("[]:*?/\\", s[it]) >= 0 || ord(s[it]) == 65535 || ord(s[it]) == 65534 { fine = false }
+    }
+    if n > 0 && (s[0] == "'" || s[n - 1] == "'") { fine = false }
+    wb = XlWorkbook.new()
+    #assert(xl_valid_sheet_name(s) == fine && @wb.add_sheet(s) == (fine ? 0 : -1))
+    #assert(xl_valid_sheet_name(repeat("é", 31)) && !xl_valid_sheet_name(repeat("é", 32)))
+}
+
+// --- a DEFLATE compressor ---
+
+LawBits = {
+    out: _ = []
+    held: i64 = 0
+    count: i64 = 0
+    /// The first code of nine bits.
+    nine: i64 = 400
+
+    /// Append the lowest `n` bits of `v`, lowest first.
+    put(@self, v: i64, n: i64) {
+        self.held = self.held | ((v & ((1 << n) - 1)) << self.count)
+        self.count += n
+        while self.count >= 8 { @self.byte() }
+    }
+
+    byte(@self) {
+        self.out = host.sys_arr_push(self.out, self.held & 255)
+        self.held = self.held >> 8
+        self.count = self.count > 8 ? self.count - 8 : 0
+    }
+
+    align(@self) {
+        if self.count > 0 { @self.byte() }
+    }
+
+    /// Append a Huffman code, highest bit first.
+    code(@self, v: i64, n: i64) {
+        for 0..n { @self.put(v >> (n - 1 - it), 1) }
+    }
+
+    /// Append the code of symbol `sym` of the fixed literal alphabet.
+    symbol(@self, sym: i64) {
+        if sym < 144 { @self.code(48 + sym, 8) }
+        if sym >= 144 && sym < 256 { @self.code(self.nine + sym - 144, 9) }
+        if sym >= 256 && sym < 280 { @self.code(sym - 256, 7) }
+        if sym >= 280 { @self.code(192 + sym - 280, 8) }
+    }
+
+    /// Append a copy of `size` bytes from `back` bytes ago.
+    copy(@self, size: i64, back: i64) {
+        i = law_last_base(XL_LEN_BASE, size)
+        @self.symbol(257 + i)
+        @self.put(size - XL_LEN_BASE[i], XL_LEN_EXTRA[i])
+        d = law_last_base(XL_DIST_BASE, back)
+        @self.code(d, 5)
+        @self.put(back - XL_DIST_BASE[d], XL_DIST_EXTRA[d])
+    }
+
+    /// The header of a dynamic block with the code lengths of the fixed alphabets.
+    header(@self) {
+        @self.put(286 - 257, 5)
+        @self.put(30 - 1, 5)
+        @self.put(19 - 4, 4)
+        // Eight symbols with codes of three bits each: 000 is 0, 001 is 5, 010 is 7 and so on.
+        for XL_CL_ORDER { @self.put(find(",0,5,7,8,9,16,17,18,", ",{it},") >= 0 ? 3 : 0, 3) }
+        @self.lengths(8, 144)
+        @self.lengths(9, 112)
+        @self.lengths(7, 24)
+        @self.lengths(8, 6)
+        @self.lengths(5, 30)
+    }
+
+    /// `n` times the code length `v`, repeated by symbol 16 where possible.
+    lengths(@self, v: i64, n: i64) {
+        // Codes of equal length are numbered in the order of the symbols.
+        index_of = v == 5 ? 1 : v - 5
+        @self.code(index_of, 3)
+        left = n - 1
+        while left > 0 {
+            run = left < 6 ? left : 6
+            if run >= 3 {
+                @self.code(5, 3)
+                @self.put(run - 3, 2)
+            } else {
+                run = 1
+                @self.code(index_of, 3)
+            }
+            left -= run
+        }
+    }
+}
+
+/// Index of the last entry of `bases` that is not above `v`.
+law_last_base(bases: _, v: i64) : i64 {
+    at = 0
+    for bases {
+        if it <= v { at = index }
+    }
+    at
+}
+
+#law("inflate gives back what stored, fixed and dynamic blocks were made from")
+xlsx_inflate(codes: _, extra: i64) {
+    w = LawBits.{}
+    want = []
+    kind = extra & 3
+    ensure host.sys_arr_len(codes) > 0 && kind < 3 else { return }
+    for 0..2 {
+        last = it
+        @w.put(last, 1)
+        if kind == 0 {
+            @w.put(0, 2)
+            @w.align()
+            n = host.sys_arr_len(codes)
+            @w.put(n, 16)
+            @w.put(65535 - n, 16)
+            for codes {
+                @w.put(it, 8)
+                want = host.sys_arr_push(want, it & 255)
+            }
+        } else {
+            @w.put(kind, 2)
+            // The fixed alphabet has two unused symbols of eight bits that a header cannot name.
+            w.nine = kind == 2 ? 396 : 400
+            if kind == 2 { @w.header() }
+            for codes {
+                have = host.sys_arr_len(want)
+                back = 1 + ((it >> 9) & 32767)
+                if (it & 256) == 256 && have > 0 {
+                    size = 3 + (it & 255)
+                    back = 1 + (back % have)
+                    @w.copy(size, back)
+                    for 0..size { want = host.sys_arr_push(want, want[have - back + it]) }
+                } else {
+                    @w.symbol(it & 255)
+                    want = host.sys_arr_push(want, it & 255)
+                }
+            }
+            @w.symbol(256)
+        }
+        kind = (kind + 1) % 3
+    }
+    @w.align()
+    n = host.sys_arr_len(w.out)
+    #assert(xl_inflate(w.out, 0, n) == want)
+    // Behind other data, and cut short.
+    moved = [1, 2, 3]
+    for w.out { moved = host.sys_arr_push(moved, it) }
+    #assert(xl_inflate(moved, 3, n) == want)
+    #assert_err(xl_inflate(w.out, 0, n - 1))
+    #assert_err(xl_inflate(w.out, 0, n + 1))
+}
+
+#law("a damaged file is refused, never read as something else")
+xlsx_damage(at: i64, flip: i64) {
+    wb = XlWorkbook.new()
+    @wb.add_sheet("s")
+    @wb.push_row(0, [xl_text("abc"), xl_num(1.5)])
+    b = wb.to_bytes() or []
+    n = host.sys_arr_len(b)
+    ensure at >= 0 && at < n && (flip & 255) != 0 else { return }
+    b[at] = b[at] ^ (flip & 255)
+    back = xlsx_read(b) or err { return }
+    // Bytes that carry no content, such as a time stamp, may differ.
+    #assert(back.cell(0, 0, 0).text == "abc" && back.cell(0, 0, 1).num == 1.5 && back.sheet_names() == ["s"])
+}
+
+#law("sheets of other programs: cells without references, inline and rich text, errors and formulas")
+xlsx_foreign_cells(n: i64) {
+    ensure n > 0 && n < 5000 else { return }
+    strings = xl_read_strings("<sst><si><r><t>a</t></r><r><t>b</t></r><rPh><t>no</t></rPh></si><si><t/></si></sst>") or []
+    #assert(strings == ["ab", ""])
+    row = "<row><c t='s'><v> 0 </v></c><c r='D1' t='inlineStr'><is><r><t>x</t></r><t>y</t></is></c><c t='e'><v>#N/A</v></c><c t='b'><v>1</v></c><c><f>1+1</f><v>2</v></c><c t='s'><v>9</v></c></row>"
+    sh = xl_read_sheet("s", "<worksheet><sheetData>" + row + "<row r='{n + 1}'><c><v>{n}</v></c></row></sheetData></worksheet>", strings) or XlSheet.{}
+    #assert(sh.height() == n + 1 && sh.get(n, 0).num == host.sys_to_float(n) && sh.count() == 6)
+    #assert(sh.get(0, 0).text == "ab" && sh.get(0, 3).text == "xy" && sh.get(0, 4).text == "#N/A")
+    #assert(sh.get(0, 5).flag && sh.get(0, 6) == xl_num(2.0) && sh.get(0, 7).is_empty() && sh.get(0, 1).is_empty())
+}

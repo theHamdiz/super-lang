@@ -1,0 +1,385 @@
+//! Running the suite: the gate that every program in Super has to pass, the timed runs, and the
+//! results of each language.
+
+use command
+use laws
+use loc
+use programs
+use protocol
+use samples
+use scoring
+use std.core.str
+use std.fmt.json
+use std.sys.fs
+use std.sys.path
+use std.sys.proc
+use std.sys.time
+use toolchains
+
+/// What came of one language on one algorithm.
++TargetResult = {
+    target: str
+    /// `ok`, `failed` or `skipped`.
+    status: str
+    checksum: str? = none
+    detail: str = ""
+    /// Wall times of the timed runs.
+    times_s: [f64] = []
+    /// Every run, the warm-ups marked.
+    raw_runs: [Json] = []
+    stats: Json = Json.object()
+    speedup_vs_c: f64? = none
+    peak_rss_kb: i64? = none
+    compile_s: f64? = none
+    cycle_s: f64? = none
+    /// Which languages it cannot be told apart from.
+    ranking_note: str = ""
+
+    to_json(self) : Json {
+        times: [Json] = []
+        for self.times_s { @times.push(Json.Float(it)) }
+        Json.of([
+            ["target", Json.Str(self.target)],
+            ["status", Json.Str(self.status)],
+            ["checksum", text_or_null(self.checksum)],
+            ["detail", Json.Str(self.detail)],
+            ["times_s", Json.List(times)],
+            ["raw_runs", Json.List(self.raw_runs)],
+            ["stats", self.stats],
+            ["speedup_vs_c", real_or_null(self.speedup_vs_c)],
+            ["peak_rss_kb", whole_or_null(self.peak_rss_kb)],
+            ["compile_s", real_or_null(self.compile_s)],
+            ["cycle_s", real_or_null(self.cycle_s)],
+            ["ranking_note", Json.Str(self.ranking_note)],
+        ])
+    }
+}
+
+/// What one round of editing and checking costs: compiling, where the language does that, and the
+/// first run. None without a run.
++cycle_cost_s(target: str, compile_s: f64?, one_run_s: f64?) : f64? {
+    run = one_run_s or 0.0
+    if run <= 0.0 { return none }
+    compile = INTERPRETED_TARGETS.contains(target) ? 0.0 : (compile_s or 0.0)
+    compile + run
+}
+
+/// Run every target of `targets` as the protocol says, one after the other in each round, and sum up
+/// what `run(target)` measures. A target that fails or prints another checksum than `expected`
+/// is not run again.
++time_targets_round_robin(targets: [str], run: _, expected: str?, compile_s: {str: f64}, extra_warm: {str: i64}, protocol: Protocol) : [TargetResult] {
+    results = targets.map(TargetResult{target: it, status: "", compile_s: compile_s[it]})
+    schedule = interleave_schedule(targets, protocol, extra_warm)
+    print("  interleave protocol={protocol.version} warm={protocol.warmups} timed={protocol.timed_runs} estimator={protocol.estimator} slots={len(schedule)} targets={len(targets)}")
+    for slot in schedule {
+        at = targets.index_of(slot.target)
+        result = results[at]
+        if result.status == "failed" { continue }
+        ran: Run = run(slot.target)
+        elapsed = parse_elapsed_s(ran.out) or parse_elapsed_s(ran.err)
+        // Julia tells the time without its start; the start may not vanish completely.
+        wall = elapsed == none ? ran.seconds : larger(elapsed, 0.05 * ran.seconds)
+        if len(result.raw_runs) == 0 { result.cycle_s = cycle_cost_s(slot.target, compile_s[slot.target], ran.seconds) }
+        peak = ran.peak_rss_kb or 0
+        if peak > (result.peak_rss_kb or 0) { result.peak_rss_kb = peak }
+        checksum = parse_checksum(ran.out) or parse_checksum(ran.err)
+        right = checksum != none && (expected == none || checksum == expected)
+        @result.raw_runs.push(Json.of([
+            ["index", Json.Int(slot.index)],
+            ["phase", Json.Str(slot.phase())],
+            ["warmup", Json.Bool(slot.warmup)],
+            ["time_s", Json.Float(wall)],
+            ["wall_s", Json.Float(ran.seconds)],
+            ["elapsed_s", real_or_null(elapsed)],
+            ["checksum", text_or_null(checksum)],
+            ["ok", Json.Bool(ran.code == 0 && right)],
+        ]))
+        if ran.code != 0 || checksum == none {
+            result.status = "failed"
+            result.checksum = none
+            result.detail = "{slot.phase()}#{slot.index} exit={ran.code} cs={shown(checksum)} err={tail(ran.err, 1500)} out={tail(ran.out, 500)}"
+        } else if !right {
+            result.status = "failed"
+            result.checksum = checksum
+            result.detail = "checksum mismatch: got {checksum} expected {shown(expected)}"
+        } else {
+            result.checksum = checksum
+            if !slot.warmup { @result.times_s.push(wall) }
+        }
+        results[at] = result
+    }
+    ok_stats = Json.object()
+    for @results {
+        if it.status == "failed" { continue }
+        it.status = "ok"
+        it.stats = stats(it.times_s, protocol)
+        @ok_stats.set(it.target, it.stats)
+    }
+    for ranking_within_noise(ok_stats, protocol) {
+        at = targets.index_of(it.get("target").str_or(""))
+        close = it.get("within_noise_of").items_or_none().map(it.str_or("")).join(", ")
+        results[at].ranking_note = close == "" ? "hard order (CI does not overlap peers)" : "within noise of: {close}"
+    }
+    results
+}
+
+/// What the gate says about one program in Super.
++Gate = {
+    ok: bool = false
+    /// The checksum that all other languages have to print.
+    checksum: str? = none
+    detail: str = ""
+}
+
+/// The gate: the program in Super keeps the laws, compiles, runs and prints a checksum. If not, the
+/// algorithm is skipped for every language. It is a native program, as a run of the largest ones in
+/// the VM can take hours.
++verify_super(tools: [Toolchain], algo_dir: str, repo: str) : Gate {
+    tool = toolchain(tools, "super").path or return .{detail: "super not installed"}
+    source = path_join(algo_dir, "algo.sr")
+    text = fs_read_str(source) or return .{detail: "algo.sr missing"}
+    broken = check_algo_bans_host(text) or check_host_surface_bans_bench(repo)
+    if broken != none { return .{detail: broken} }
+    dir = path_join(fs_temp_dir(), "super_gate_{proc_pid()}_{monotonic_ns()}")
+    _ = fs_mkdir_all(dir) or err { return .{detail: "{err}"} }
+    program = path_join(dir, "gate")
+    build = run_command(.{argv: [tool, "build", "--release", "-o", program, source], timeout_s: TIMEOUT_S})
+    if build.code != 0 || !fs_is_file(program) {
+        _ = fs_remove_all(dir) or false
+        return .{detail: "aot_build exit={build.code} err={tail(build.err, 2000)} out={tail(build.out, 800)}"}
+    }
+    run = run_command(.{argv: [program], timeout_s: TIMEOUT_S})
+    _ = fs_remove_all(dir) or false
+    checksum = parse_checksum(run.out)
+    if run.code != 0 || checksum == none { return .{detail: "aot_run exit={run.code} cs={shown(checksum)} err={tail(run.err, 2000)} out={tail(run.out, 800)}"} }
+    .{ok: true, checksum, detail: "ok"}
+}
+
+/// Run the algorithms of `only`, or all when it is empty, and collect the report.
++run_suite(root: str, only: [str], protocol: Protocol) : Json {
+    repo = path_dirname(root)
+    extend_path(repo)
+    tools = detect_toolchains()
+    toolchains: [Json] = []
+    for tools { @toolchains.push(it.to_json()) }
+    report = Json.of([
+        ["generated_at", Json.Str(now_text())],
+        ["machine", machine_info()],
+        ["toolchains", Json.List(toolchains)],
+        ["protocol", protocol.block()],
+        ["loc", collect_loc(root)],
+        ["algorithms", Json.List([])],
+        ["standings", Json.object()],
+    ])
+    algorithms: [Json] = []
+    speedups: {str: [f64]} = {}
+    for name in len(only) > 0 ? only : ALGOS {
+        print("\n=== {name} ===")
+        gate = verify_super(tools, path_join(root, name), repo)
+        entry = Json.of([
+            ["name", Json.Str(name)],
+            ["gate", Json.Str(gate.ok ? "ok" : "failed")],
+            ["reference_checksum", text_or_null(gate.checksum)],
+            ["targets", Json.List([])],
+        ])
+        targets: [Json] = []
+        if !gate.ok {
+            print("  SUPER GATE FAILED: {gate.detail.truncate(300)}")
+            @entry.set("gate_detail", Json.Str(gate.detail))
+            for protocol.targets { @targets.push(TargetResult{target: it, status: "skipped", detail: "SKIPPED (super failed)"}.to_json()) }
+        } else {
+            print("  Super gate OK checksum={shown(gate.checksum)}")
+            build = Build{dir: path_join(root, name), work: path_join_all([root, ".work", "{name}_build"]), tools}
+            @build.compile_all()
+            results = measure_algorithm(build, gate.checksum, protocol)
+            ok_stats = Json.object()
+            for results {
+                if it.status == "ok" { @ok_stats.set(it.target, it.stats) }
+            }
+            @entry.set("ranking", Json.List(ranking_within_noise(ok_stats, protocol)))
+            c_wall = wall_primary(ok_stats.get("c"), protocol)
+            for result in results {
+                wall = wall_primary(result.stats, protocol)
+                if result.status == "ok" && c_wall != none && wall != none {
+                    speedup = c_wall / wall
+                    result.speedup_vs_c = speedup
+                    speedups[result.target] = (speedups[result.target] or []) + [speedup]
+                }
+                @targets.push(result.to_json())
+            }
+        }
+        @entry.set("targets", Json.List(targets))
+        @algorithms.push(entry)
+    }
+    @report.set("algorithms", Json.List(algorithms))
+    standings = Json.object()
+    for protocol.targets {
+        mean = geo_mean(speedups[it] or [])
+        if mean != none { @standings.set(it, Json.Float(mean)) }
+    }
+    @report.set("standings", standings)
+    report
+}
+
+/// The results of all targets for one compiled algorithm, in the order of the protocol.
+measure_algorithm(build: Build, expected: str?, protocol: Protocol) : [TargetResult] {
+    steps = [["c", "c"], ["aot", "super_aot"], ["jit", "super_jit"], ["kotlin", "kotlin"], ["rust", "rust"], ["zig", "zig"]]
+    line = "  compile"
+    for steps {
+        built = build.result(it[1]) or .{target: it[1]}
+        word = built.ok ? "True" : "False"
+        line += " {it[0]}={word}"
+    }
+    print(line)
+    results = protocol.targets.map(TargetResult{target: it, status: "failed", detail: why_not(build, it)})
+    ready = results.keep(it.detail == "").map(it.target)
+    if len(ready) == 0 { return results }
+    compile_s: {str: f64} = {}
+    for ready {
+        built = build.result(it)
+        if INTERPRETED_TARGETS.contains(it) { compile_s[it] = 0.0 } else if built != none { compile_s[it] = built.seconds }
+    }
+    print("  timing interleaved across {len(ready)} targets…")
+    timed = time_targets_round_robin(ready, |target| { build.run(target) }, expected, compile_s, {kotlin: 1}, protocol)
+    for result in timed {
+        results[protocol.targets.index_of(result.target)] = result
+        print("    {result.target}: {summary(result, protocol)}")
+    }
+    results
+}
+
+/// Why the program of `target` cannot be run; "" when it can.
+why_not(build: Build, target: str) : str {
+    needs = {c: "cc", super_aot: "super", super_jit: "super"}
+    if !toolchain(build.tools, needs[target] or target).available { return "FAILED (toolchain not installed)" }
+    built = build.result(target)
+    if built != none && !built.ok { return tail(built.detail, 1500) }
+    build.command(target) == none ? "runner unavailable" : ""
+}
+
+/// The line about one target while the suite runs.
+summary(result: TargetResult, protocol: Protocol) : str {
+    if result.status != "ok" { return "FAIL {result.detail.truncate(200)}" }
+    st = result.stats
+    wall = wall_primary(st, protocol) or st.get("mean").float_or(0.0)
+    stddev = st.get("stddev").float_or(0.0).fixed(4)
+    from, to = st.get("ci_lo").float_or(wall).fixed(4), st.get("ci_hi").float_or(wall).fixed(4)
+    count = st.get("n").float_or(0.0).to_int()
+    cycle = result.cycle_s
+    cycle_text = cycle == none ? "" : " cycle={cycle.fixed(3)}s"
+    note = result.ranking_note == "" ? "" : " [{result.ranking_note}]"
+    "{protocol.wall_primary()}={wall.fixed(4)}s ±stdev={stddev}s CI=[{from},{to}] n={count}{cycle_text}{note}"
+}
+
+/// The local time with its distance from UTC, as `2026-12-26T01:35:22+0100`.
+now_text() : str => trim(run_command(.{argv: ["date", "+%Y-%m-%dT%H:%M:%S%z"]}).out)
+
+shown(checksum: str?) : str => checksum or "None"
+larger(a: f64, b: f64) : f64 => a > b ? a : b
+text_or_null(text: str?) : Json => text == none ? Json.Null : Json.Str(text)
+real_or_null(x: f64?) : Json => x == none ? Json.Null : Json.Float(x)
+whole_or_null(n: i64?) : Json => n == none ? Json.Null : Json.Int(n)
+
+// --- tests ---------------------------------------------------------------------------------------------
+
+test "the cost of a round" {
+    assert_eq(cycle_cost_s("python", 12.0, 0.5), 0.5)
+    assert_eq(cycle_cost_s("super_jit", 9.0, 1.0), 1.0)
+    assert_eq(cycle_cost_s("super_aot", 2.5, 0.5), 3.0)
+    assert_eq(cycle_cost_s("rust", 1.0, 0.2), 1.2)
+    assert_eq(cycle_cost_s("c", none, 0.2), 0.2)
+    assert_eq(cycle_cost_s("c", 1.0, none), none)
+}
+
+/// A program that takes the times of `walls`, one after the other.
+state walls: {str: [f64]} = {}
+state order: [str] = []
+
+pretend(target: str) : Run {
+    left = walls[target] or [0.01]
+    @order.push(target)
+    walls[target] = left.skip(1)
+    .{out: "CHECKSUM=CS\n", seconds: left.first() or panic "no more times for {target}", peak_rss_kb: 1000 + len(left)}
+}
+
+test "a suite with invented times" {
+    warm = [50.0, 40.0]
+    walls["rust"] = warm + [10.0, 10.2, 9.8, 10.1, 9.9, 10.05, 9.95, 10.15, 9.85, 10.0]
+    walls["zig"] = warm + [10.05, 10.25, 9.85, 10.15, 9.95, 10.1, 10.0, 10.2, 9.9, 10.05]
+    walls["c"] = warm + [30.0, 30.2, 29.8, 30.1, 29.9, 30.05, 29.95, 30.15, 29.85, 30.0]
+    results = time_targets_round_robin(["rust", "zig", "c"], pretend, "CS", {c: 2.0}, {}, .{})
+    for results {
+        assert_eq(it.status, "ok")
+        assert_eq(it.raw_runs.count(it.get("warmup").bool_or(false)), 2)
+        assert_eq(len(it.raw_runs), 12)
+        assert_eq(len(it.times_s), 10)
+        #assert(it.stats.get("stddev").float_or(0.0) > 0.0 && it.stats.has("ci_lo"))
+        assert_eq(it.stats.get("estimator").str_or(""), "median")
+        assert_eq(it.peak_rss_kb, 1012)
+    }
+    assert_eq(results.map(it.ranking_note), ["within noise of: zig", "within noise of: rust", "hard order (CI does not overlap peers)"])
+    assert_eq(results.map(it.cycle_s), [50.0, 50.0, 52.0])
+}
+
+test "runs are not grouped by language" {
+    order = []
+    walls = {}
+    names = ["rust", "zig", "c"]
+    for names { walls[it] = [0.01, 0.01, 0.01] }
+    _ = time_targets_round_robin(names, pretend, "CS", {}, {}, .{warmups: 1, timed_runs: 2})
+    assert_eq(order, names + names + names)
+}
+
+test "a failed program is not run again" {
+    order = []
+    answer = |target: str| {
+        @order.push(target)
+        when target {
+            "c" => Run{out: "CHECKSUM=1", seconds: 0.1}
+            "zig" => Run{out: "CHECKSUM=2", seconds: 0.1}
+            else => Run{code: 1, out: "CHECKSUM=1", err: "broken", seconds: 0.1}
+        }
+    }
+    results = time_targets_round_robin(["c", "zig", "lua"], answer, "1", {}, {}, .{warmups: 1, timed_runs: 1})
+    assert_eq(order, ["c", "zig", "lua", "c"])
+    assert_eq(results.map(it.status), ["ok", "failed", "failed"])
+    assert_eq(results[1].detail, "checksum mismatch: got 2 expected 1")
+    assert_eq(results[2].detail, "warmup#0 exit=1 cs=1 err=broken out=CHECKSUM=1")
+    assert_eq(results[2].checksum, none)
+    assert_eq(results[1].cycle_s, 0.1)
+}
+
+test "why a program is not run" {
+    tool = Toolchain{key: "zig", name: "zig", path: "/zig", available: true}
+    build = Build{dir: "/a", work: "/w", tools: [], built: [Built{target: "zig", detail: "broken"}]}
+    assert_eq(["c", "zig"].map(why_not(build, it)), ["FAILED (toolchain not installed)", "FAILED (toolchain not installed)"])
+    build.tools = [tool]
+    assert_eq(why_not(build, "zig"), "broken")
+    build.built = []
+    assert_eq(why_not(build, "zig"), "runner unavailable")
+    build.built = [Built{target: "zig", ok: true, program: "/w/algo_zig"}]
+    assert_eq(why_not(build, "zig"), "")
+}
+
+/// The result of the gate for the example `name` with `tool` as the compiler.
+gate_for(name: str, tool: str) : Gate {
+    dir = "{fs_temp_dir()}/super-bench-gate-{proc_pid()}-{monotonic_ns()}"
+    _ = fs_mkdir_all(dir) or panic "no directory for the test"
+    _ = fs_write_str("{dir}/algo.sr", fixture(name)) or panic "no file for the test"
+    gate = verify_super([Toolchain{key: "super", name: "super", path: tool, available: true}], dir, path_dirname(suite_dir()))
+    _ = fs_remove_all(dir) or false
+    gate
+}
+
+test "the gate stops a program that calls the runtime before it is compiled" {
+    // `false` as a compiler would leave another message.
+    gate = gate_for("bad_host_shim.sr", "/usr/bin/false")
+    #assert(!gate.ok && gate.checksum == none)
+    #assert(gate.detail.contains(LAW_BENCH_001))
+}
+
+test "the gate goes on with a clean program" {
+    gate = gate_for("clean_algo.sr", "/nonexistent/super")
+    #assert(!gate.ok)
+    #assert(gate.detail.starts_with("aot_build exit=127"))
+}

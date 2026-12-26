@@ -1,0 +1,196 @@
+// Log pipeline: a source, workers that parse and count, and one summary, with bounded memory
+//
+// Run:   super run examples/17_log_ingest_pipeline/src/main.sr
+//        super run examples/17_log_ingest_pipeline/src/main.sr -- - < service.log
+// Test:  super test examples/17_log_ingest_pipeline/
+//
+// A line reads: time, service, latency in ms, then `ok`, `retried DELAY` or `rejected REASON`.
+
+use std.core.str
+use std.io.stdio
+use std.sys.cli
+
+/// What became of a request. Only some outcomes have more to say.
++Status = {
+    Accepted
+    Retried(delay_ms: i64)
+    Rejected(reason: str)
+}
+
++Record = {
+    time: i64
+    service: str
+    latency_ms: i64
+    status: Status
+}
+
++parse(line: str) : Record! {
+    parts = line.fields()
+    ensure len(parts) >= 4 else { fail "too short" }
+    time = parts[0].to_i64() or err { fail err }
+    latency_ms = parts[2].to_i64() or err { fail err }
+    status = parse_status(parts[3..len(parts)]) or err { fail err }
+    Record{time, service: parts[1], latency_ms, status}
+}
+
+parse_status(words: _) : Status! {
+    when "{words[0]} {len(words)}" {
+        "ok 1" => Status.Accepted
+        "retried 2" => {
+            delay_ms = words[1].to_i64() or err { fail err }
+            Status.Retried(delay_ms)
+        }
+        "rejected 2" => Status.Rejected(words[1])
+        else => { fail "unknown outcome" }
+    }
+}
+
+/// Upper ends of the latency classes, in milliseconds. The last class has none.
++Limits = [10, 100, 1000]
+
+/// What is left of the records after counting. Two summaries can be put together, so every worker
+/// has its own and none waits for another.
++Summary = {
+    accepted: i64 = 0
+    unreadable: i64 = 0
+    /// Requests that were retried, and how long they waited together.
+    retried: i64 = 0
+    waited_ms: i64 = 0
+    /// Rejected requests by reason, and all requests by service.
+    reasons: _ = {}
+    services: _ = {}
+    latencies: _ = [0; len(Limits) + 1]
+
+    add(@self, line: str) {
+        record = parse(line) or {
+            self.unreadable += 1
+            return
+        }
+        when record.status {
+            Status.Accepted => { self.accepted += 1 }
+            Status.Retried { delay_ms } => {
+                self.retried += 1
+                self.waited_ms += delay_ms
+            }
+            Status.Rejected { reason } => { self.reasons[reason] = (self.reasons[reason] or 0) + 1 }
+        }
+        self.services[record.service] = (self.services[record.service] or 0) + 1
+        self.latencies[Limits.keep(it <= record.latency_ms).len()] += 1
+    }
+
+    join(@self, other: Summary) {
+        self.accepted += other.accepted
+        self.unreadable += other.unreadable
+        self.retried += other.retried
+        self.waited_ms += other.waited_ms
+        for other.reasons.keys() { self.reasons[it] = (self.reasons[it] or 0) + other.reasons[it] }
+        for other.services.keys() { self.services[it] = (self.services[it] or 0) + other.services[it] }
+        for other.latencies { self.latencies[index] += it }
+    }
+}
+
+/// Read a log block by block and send it on in pieces that end with a line. `read(k)` gives block
+/// `k`, "" at the end. While all workers are busy and the channel is full, this waits: a long log
+/// needs no more memory than a short one.
+feed(batches: chan[str], read: _) {
+    rest, k = "", 0
+    loop {
+        block = read(k)
+        break if block == ""
+        k += 1
+        block = rest + block
+        cut = block.find_last("\n") + 1
+        rest = block[cut..len(block)]
+        if cut > 0 { batches.send(block[0..cut]) }
+    }
+    batches.send(rest)
+    batches.close()
+}
+
+/// Count all lines of the blocks that `read` gives, with `workers` tasks.
++ingest(read: _, workers: i64) : Summary {
+    batches = chan[str](workers)
+    source = spawn feed(batches, read)
+    tasks = (0..workers).map(|_w| {
+        spawn {
+            own = Summary{}
+            for batch in batches {
+                for line in batch.lines() { if line != "" { @own.add(line) } }
+            }
+            own
+        }
+    })
+    whole = Summary{}
+    for tasks { @whole.join(await it) }
+    await source
+    whole
+}
+
+/// Line `i` of a log that a load of made-up services wrote.
+line_of(i: i64) : str {
+    outcome = "ok"
+    if i % 7 == 0 { outcome = "retried {i % 5 * 50}" }
+    if i % 97 == 0 { outcome = i % 2 == 0 ? "rejected quota" : "rejected malformed" }
+    if i % 1000 == 999 { outcome = "???" }
+    service = ["search", "cart", "login"][i % 3]
+    "{1700000000000 + i * 3} {service} {i * i % 1500} {outcome}\n"
+}
+
+/// The first `n` lines, 100 to a block.
+made_up(n: i64) : _ => |k| { (k * 100..k * 100 + 100).keep(it < n).map(line_of(it)).join("") }
+
++main() {
+    from_stdin = cli_args().skip(1) == ["-"]
+    read = from_stdin ? |_k| { stdin.read(65536) or "" } : made_up(20000)
+    s = ingest(read, 4)
+    print("accepted {s.accepted}, retried {s.retried} after {s.waited_ms} ms, unreadable {s.unreadable}")
+    for s.reasons.keys() { print("rejected for {it}: {s.reasons[it]}") }
+    for s.services.keys() { print("{it}: {s.services[it]} requests") }
+    for s.latencies {
+        name = index < len(Limits) ? "under {Limits[index]} ms" : "slower"
+        print("{name}: {it}")
+    }
+}
+
+test "a line becomes a record" {
+    record = parse("1700  cart 12 retried 250") or err { panic err }
+    assert_eq(record, Record{time: 1700, service: "cart", latency_ms: 12, status: Status.Retried(250)})
+    for ["", "1 cart 5", "x cart 5 ok", "1 cart fast ok", "1 cart 5 ok now", "1 cart 5 retried", "1 cart 5 retried soon", "1 cart 5 lost"] {
+        #assert_err(parse(it))
+    }
+}
+
+Few = "1 cart 9 ok\n2 login 10 retried 50\n3 cart 99 rejected quota\r\nnoise\n\n4 größe 1000 retried 7\n5 cart 100 rejected quota\n6 cart 1 rejected size"
+
+test "a log may be cut anywhere" {
+    wanted = Summary{
+        accepted: 1,
+        unreadable: 1,
+        retried: 2,
+        waited_ms: 57,
+        reasons: {quota: 2, size: 1},
+        services: {cart: 4, login: 1, "größe": 1},
+        latencies: [2, 2, 1, 1],
+    }
+    n = len(Few)
+    for size in [1, 2, 7, 50, 1000] {
+        read = |k| { k * size < n ? Few[k * size..(k * size + size < n ? k * size + size : n)] : "" }
+        for [1, 3] { assert_eq(ingest(read, it), wanted) }
+    }
+    assert_eq(ingest(|_k| { "" }, 2), Summary{})
+}
+
+test "a made-up log, against arithmetic" {
+    n = 3000
+    s = ingest(made_up(n), 5)
+    // Which line says what follows from its number, as `line_of` has it.
+    broken = (0..n).keep(it % 1000 == 999)
+    rejected = (0..n).keep(it % 97 == 0 && it % 1000 != 999)
+    retried = (0..n).keep(it % 7 == 0 && it % 97 != 0 && it % 1000 != 999)
+    assert_eq([s.unreadable, s.reasons.values().sum(), s.retried], [len(broken), len(rejected), len(retried)])
+    assert_eq(s.waited_ms, retried.map(it % 5 * 50).sum())
+    assert_eq(s.accepted, n - len(broken) - len(rejected) - len(retried))
+    // The three broken lines are 999, 1999 and 2999, one of each service.
+    assert_eq(s.services, {search: 999, cart: 999, login: 999})
+    assert_eq(s.latencies.sum(), n - 3)
+}

@@ -1,0 +1,241 @@
+// A task list for many users: SQLite, hashed passwords and signed tokens.
+//
+// Run:   export TASK_API_SECRET=$(openssl rand -hex 32)
+//        super run examples/02_task_api/          (-- --port N, -- --db FILE)
+// Test:  super test examples/02_task_api/
+//
+//   J='Content-Type: application/json'
+//   curl -H "$J" -d '{"name":"amina","password":"correct horse"}' localhost:8787/api/register
+//   curl -H "$J" -d '{"name":"amina","password":"correct horse"}' localhost:8787/api/login
+//   curl -H "$J" -H "Authorization: Bearer $TOKEN" -d '{"title":"Ship"}' localhost:8787/api/tasks
+
+use std.cli.cmd
+use std.core.str
+use std.fmt.json
+use std.net.http
+use std.sec.crypto
+use std.sec.jwt
+use std.sys.env
+use std.sys.time
+use auth.{Auth}
+use models.{open_db}
+use routes.{Api}
+
++build_app(api: Api) : App {
+    app = App.new()
+    @app
+        .use(Mw.RequestId)
+        .use(Mw.Security)
+        .use(Mw.StripSlash)
+        .get("/health", |req| { ok({ok: true}) })
+        .group("/api")
+        .use(Mw.Json)
+        .use_max_body(65536)
+        .post("/register", |req| { api.register(req) })
+        .post("/login", |req| { api.login(req) })
+        .crud("/tasks", CrudHandlers.rest(
+            |req| { api.list(req) },
+            |req| { api.create(req) },
+            |req| { api.show(req) },
+            |req| { api.update(req) },
+            |req| { api.remove(req) }
+        ))
+        .end()
+}
+
+/// An app on an empty database that is gone afterwards.
+throwaway_app(secret: str) : App! {
+    auth = Auth.new(secret) or err { fail err }
+    db = open_db(":memory:") or err { fail err }
+    build_app(Api.{db, auth})
+}
+
+/// One user's way through the API, for a quick look at a fresh build: `--self-test`.
+self_test() : bool! {
+    app = throwaway_app(rand_hex(32)) or err { fail err }
+    web = TestClient.new(app)
+    amina = sign_up(@web, "amina")
+    made = ask(@web, amina, "POST", "/api/tasks", {title: "Ship"})
+    ensure made.status == 201 else { fail "creating a task answered {made.status}: {made.body}" }
+    listed = ask(@web, amina, "GET", "/api/tasks", "")
+    ensure contains(listed.body, "Ship") else { fail "the task is not listed: {listed.body}" }
+    true
+}
+
++main() : i64 {
+    command = Command.new("task_api")
+        .flag("self-test", "", "try the API on an empty database, then exit")
+        .opt("port", "p", "PORT", "8787", "listen port", false).as_int()
+        .opt("db", "", "FILE", "tasks.db", "the SQLite database", false)
+    options = command.parse_cli() or err {
+        print("{err}")
+        return 2
+    }
+    if options.help {
+        print(command.help())
+        return 0
+    }
+    if options.flag("self-test") {
+        self_test() or err {
+            print("self-test: {err}")
+            return 1
+        }
+        print("self-test ok")
+        return 0
+    }
+    auth = Auth.new(env_get_or("TASK_API_SECRET", "")) or err {
+        print("set TASK_API_SECRET: {err}, for example from `openssl rand -hex 32`")
+        return 1
+    }
+    path = options.get("db")
+    db = open_db(path) or err {
+        print("cannot open {path}: {err}")
+        return 1
+    }
+    port = options.get_int("port", 8787)
+    addr = "127.0.0.1:{port}"
+    print("listening on {addr}")
+    app = build_app(Api.{db, auth})
+    @app.serve(addr) or err {
+        print("cannot serve on {addr}: {err}")
+        return 1
+    }
+    0
+}
+
+/// Send `body` with the bearer token `token`.
+ask(@web: TestClient, token: str, method: str, path: str, body: _) : Response {
+    req = req_with_header(request(method, path, json_body(body)), "Content-Type", HTTP_JSON)
+    @web.send(req_with_header(req, "Authorization", "Bearer {token}"))
+}
+
+/// Register `name` and log in: the token.
+sign_up(@web: TestClient, name: str) : str {
+    who = {name, password: "correct horse"}
+    @web.post("/api/register", who)
+    json_get_str(@web.post("/api/login", who).body, "token") or ""
+}
+
+// --- integration tests: requests go in, answers come out ---
+
+TEST_SECRET = "only the tests sign with this secret"
+
+test_client() : TestClient {
+    app = throwaway_app(TEST_SECRET) or err { panic "{err}" }
+    TestClient.new(app)
+}
+
+test "register: the name is free, then taken" {
+    web = test_client()
+    who = {name: "amina", password: "correct horse"}
+    made = @web.post("/api/register", who)
+    assert_eq([made.status, @web.post("/api/register", who).status], [201, 409])
+    // Neither the password nor its hash is in the answer.
+    assert_eq(made.body, r#"{"name":"amina"}"#)
+}
+
+test "register: what is wrong with the request" {
+    web = test_client()
+    assert_eq(@web.post("/api/register", r#"{"name":"#).status, 400)
+    assert_eq(@web.post("/api/register", {name: "amina"}).status, 400)
+    assert_eq(@web.post("/api/register", {name: "amina", password: 12345678901}).status, 400)
+    assert_eq(@web.post("/api/register", {name: "amina", password: "too short"}).status, 422)
+    assert_eq(@web.post("/api/register", {name: " ", password: "correct horse"}).status, 422)
+    assert_eq(@web.send(request("POST", "/api/register", "name=amina")).status, 415)
+    // Nobody was registered on the way.
+    assert_eq(@web.post("/api/register", {name: "amina", password: "correct horse"}).status, 201)
+}
+
+test "login: only the right password gives a token" {
+    web = test_client()
+    amina = sign_up(@web, "amina")
+    #assert(jwt_verify(TEST_SECRET, amina, DateTime.utc_now().as_unix()).valid)
+    wrong = @web.post("/api/login", {name: "amina", password: "wrong horses"})
+    nobody = @web.post("/api/login", {name: "omar", password: "correct horse"})
+    assert_eq([wrong.status, nobody.status], [401, 401])
+    // The answer does not tell which of the two was wrong.
+    assert_eq(wrong.body, nobody.body)
+    assert_eq(@web.post("/api/login", "[]").status, 400)
+}
+
+test "tasks: create, list, show, update and delete" {
+    web = test_client()
+    amina = sign_up(@web, "amina")
+    assert_eq(ask(@web, amina, "GET", "/api/tasks", "").body, r#"{"tasks":[]}"#)
+    made = ask(@web, amina, "POST", "/api/tasks", {title: "Ship"})
+    ship = r#"{"done":false,"id":1,"title":"Ship"}"#
+    assert_eq(made.status, 201)
+    assert_eq(made.body, ship)
+    ask(@web, amina, "POST", "/api/tasks", {title: "Rest"})
+    rest = r#"{"done":false,"id":2,"title":"Rest"}"#
+    assert_eq(ask(@web, amina, "GET", "/api/tasks", "").body, "\{\"tasks\":[{ship},{rest}]\}")
+    assert_eq(ask(@web, amina, "GET", "/api/tasks/2", "").body, rest)
+
+    changed = ask(@web, amina, "PUT", "/api/tasks/1", {title: "Shipped", done: true})
+    assert_eq(changed.status, 200)
+    shipped = r#"{"done":true,"id":1,"title":"Shipped"}"#
+    assert_eq(changed.body, shipped)
+    assert_eq(ask(@web, amina, "GET", "/api/tasks/1", "").body, shipped)
+
+    assert_eq(ask(@web, amina, "DELETE", "/api/tasks/1", "").status, 200)
+    assert_eq(ask(@web, amina, "GET", "/api/tasks/1", "").status, 404)
+    assert_eq(ask(@web, amina, "GET", "/api/tasks", "").body, "\{\"tasks\":[{rest}]\}")
+}
+
+test "tasks: what is wrong with the request" {
+    web = test_client()
+    amina = sign_up(@web, "amina")
+    ask(@web, amina, "POST", "/api/tasks", {title: "Ship"})
+    for ["", "   "] {
+        assert_eq(ask(@web, amina, "POST", "/api/tasks", {title: it}).status, 422)
+        assert_eq(ask(@web, amina, "PUT", "/api/tasks/1", {title: it, done: true}).status, 422)
+    }
+    assert_eq(ask(@web, amina, "POST", "/api/tasks", {name: "Ship"}).status, 400)
+    assert_eq(ask(@web, amina, "PUT", "/api/tasks/1", {title: "Ship"}).status, 400)
+    assert_eq(ask(@web, amina, "PUT", "/api/tasks/9", {title: "Ship", done: true}).status, 404)
+    assert_eq(ask(@web, amina, "DELETE", "/api/tasks/9", "").status, 404)
+    assert_eq(ask(@web, amina, "GET", "/api/tasks/one", "").status, 404)
+    assert_eq(ask(@web, amina, "GET", "/api/elsewhere", "").status, 404)
+    // What looks like SQL is only a title.
+    sly = "'); DROP TABLE tasks; --"
+    assert_eq(json_get_str(ask(@web, amina, "POST", "/api/tasks", {title: sly}).body, "title") or "", sly)
+    assert_eq(json_get_str(ask(@web, amina, "GET", "/api/tasks/1", "").body, "title") or "", "Ship")
+}
+
+test "tasks: nobody reaches the tasks of another user" {
+    web = test_client()
+    amina, omar = sign_up(@web, "amina"), sign_up(@web, "omar")
+    ask(@web, amina, "POST", "/api/tasks", {title: "Secret"})
+    assert_eq(ask(@web, omar, "GET", "/api/tasks", "").body, r#"{"tasks":[]}"#)
+    assert_eq(ask(@web, omar, "GET", "/api/tasks/1", "").status, 404)
+    assert_eq(ask(@web, omar, "PUT", "/api/tasks/1", {title: "Mine", done: true}).status, 404)
+    assert_eq(ask(@web, omar, "DELETE", "/api/tasks/1", "").status, 404)
+    assert_eq(ask(@web, amina, "GET", "/api/tasks/1", "").body, r#"{"done":false,"id":1,"title":"Secret"}"#)
+}
+
+test "tasks: every route wants a token that is signed and fresh" {
+    web = test_client()
+    amina = sign_up(@web, "amina")
+    ask(@web, amina, "POST", "/api/tasks", {title: "Ship"})
+    now = DateTime.utc_now().as_unix()
+    forged = jwt_make("some other secret, also long enough", "1", now, now + 60)
+    expired = jwt_make(TEST_SECRET, "1", now - 7200, now - 3600)
+    for token in ["", "nonsense", forged, expired] {
+        answers = [
+            ask(@web, token, "GET", "/api/tasks", ""),
+            ask(@web, token, "POST", "/api/tasks", {title: "No"}),
+            ask(@web, token, "GET", "/api/tasks/1", ""),
+            ask(@web, token, "PUT", "/api/tasks/1", {title: "No", done: true}),
+            ask(@web, token, "DELETE", "/api/tasks/1", ""),
+        ]
+        assert_eq(answers.map(it.status), [401, 401, 401, 401, 401])
+        assert_eq(header_of(answers[0], "WWW-Authenticate") or "", "Bearer")
+    }
+    assert_eq(@web.get("/api/tasks").status, 401)
+    assert_eq(ask(@web, amina, "GET", "/api/tasks", "").body, r#"{"tasks":[{"done":false,"id":1,"title":"Ship"}]}"#)
+}
+
+test "health needs no login" {
+    web = test_client()
+    assert_eq(@web.get("/health").status, 200)
+}

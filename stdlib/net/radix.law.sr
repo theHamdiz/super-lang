@@ -1,0 +1,211 @@
+//! Laws for `std.net.radix`: the tree finds what a scan of all templates finds, tokens are
+//! checked, and a request body is accepted only when it is the JSON the route expects.
+
+/// Templates that overlap in every way: static, parameter and wildcard side by side.
+law_templates() : _ => ["/", "/a", "/a/b", "/a/:x", "/:x/b", "/a/:x/b", "/a/b/:y", "/:x/:y/a", "/b/*rest", "/a/b/c", "/*rest", "/a/"]
+
+/// Segments of a path without its leading slash.
+law_segments(path: str) : _ {
+    out = []
+    start = 1
+    for 1..(host.sys_str_len(path) + 1) {
+        if it == host.sys_str_len(path) || path[it] == "/" {
+            out = host.sys_arr_push(out, path[start..it])
+            start = it + 1
+        }
+    }
+    out
+}
+
+/// How `template` matches `path`: one digit per segment (0 static, 1 parameter, 2 wildcard), or
+/// `""`. Among templates that match, the smallest text is the documented winner.
+law_match(template: str, path: str) : str {
+    want = law_segments(template)
+    got = law_segments(path)
+    n = host.sys_arr_len(got)
+    ranks = ""
+    for want {
+        if index >= n { return "" }
+        if host.sys_str_find(it, "*") == 0 {
+            if got[index] == "" { return "" }
+            return ranks + "2"
+        }
+        if host.sys_str_find(it, ":") == 0 {
+            if got[index] == "" { return "" }
+            ranks = ranks + "1"
+        } else {
+            if it != got[index] { return "" }
+            ranks = ranks + "0"
+        }
+    }
+    if host.sys_arr_len(want) != n { return "" }
+    ranks
+}
+
+/// `text` sorts before `other`; both hold digits only.
+law_before(text: str, other: str) : bool {
+    for 0..host.sys_str_len(text) {
+        if it >= host.sys_str_len(other) { return false }
+        if text[it] != other[it] { return host.sys_ord(text[it]) < host.sys_ord(other[it]) }
+    }
+    host.sys_str_len(text) < host.sys_str_len(other)
+}
+
+/// A path out of the segments the templates use, chosen by the digits of `pick`.
+law_path(pick: i64) : str {
+    parts = ["a", "b", "c", "7", ""]
+    p = pick
+    out = ""
+    for 0..(1 + (pick >> 40 & 3)) {
+        out = out + "/" + parts[(p & 255) % 5]
+        p = p >> 8
+    }
+    out
+}
+
+#law("lookup finds the route that a scan of all templates finds, and 404 or 405 like it")
+radix_agrees_with_scan(pick: i64, have: i64, order: i64, method: i64) {
+    m = method & 1
+    path = law_path(pick)
+    templates = law_templates()
+    count = host.sys_arr_len(templates)
+    r = radix_new(64)
+    best = ""
+    rid = -1
+    status = 404
+    // `have` says which templates exist and for which of two methods, `order` where to begin.
+    for 0..count {
+        k = (it + (order & 15)) % count
+        ranks = law_match(templates[k], path)
+        for on in 0..2 {
+            if ((have >> (k * 2 + on)) & 1) == 1 {
+                @r.add(templates[k], on, k * 2 + on)
+                if ranks != "" && status == 404 { status = 405 }
+                if ranks != "" && on == m && (best == "" || law_before(ranks, best)) {
+                    best = ranks
+                    rid = k * 2 + on
+                }
+            }
+        }
+    }
+    if best != "" { status = 0 }
+    found = r.lookup_range(path, 0, host.sys_str_len(path), m)
+    #assert(found.status == status)
+    #assert(found.rid == rid)
+}
+
+#law("the first parameter is read as a number, and bad_id says that it is none")
+radix_first_parameter(id: i64, other: i64) {
+    r = radix_new(16)
+    @r.add("/u/:id/p/:other", GET, 5)
+    path = "/u/{id}/p/{other}"
+    m = r.lookup_range(path, 0, host.sys_str_len(path), GET)
+    good = id >= 0 && id <= 999999999999999
+    #assert(m.rid == 5 && m.bad_id == !good && m.pid == if good { id } else { 0 })
+}
+
+#law("only the given range of the buffer is looked at")
+radix_range_only(before: str, after: str) {
+    r = radix_new(16)
+    @r.add("/a/:id", GET, 1)
+    lo = host.sys_byte_len(before)
+    s = before + "/a/12" + after
+    m = r.lookup_range(s, lo, lo + 5, GET)
+    #assert(m.status == 0 && m.rid == 1 && m.pid == 12)
+    #assert(r.lookup_range(s, lo, lo + 2, GET).status == 404)
+    #assert(r.lookup_range(s, lo + 1, lo + 5, GET).status == 404)
+    #assert(r.lookup_range(s, lo, lo, GET).status == 404)
+}
+
+#law("request_method reads what method_lit writes, and nothing else")
+radix_methods(rest: str) {
+    for 0..4 { #assert(request_method(method_lit(it) + rest) == it) }
+    #assert(request_method(" " + rest) == -1 && request_method("get " + rest) == -1 && request_method("GETS " + rest) == -1)
+}
+
+/// A 32-byte key of one repeated value.
+law_key(v: i64) : _ => host.sys_arr_new(32, v)
+
+law_token(key: i64, uid: str, exp: str) : str {
+    text = "{uid}.{exp}"
+    "{text}.{sha2_hex_of(sha2_hmac(law_key(key), sha2_bytes_of(text)))[0..8]}"
+}
+
+law_uid(s: str, key: i64, now: i64) : i64 => bearer_uid_range(s, 0, host.sys_byte_len(s), law_key(key), now)
+
+#law("a token is worth its user id until it expires, and nothing under another key")
+radix_bearer(uid: i64, exp: i64, now: i64) {
+    ensure uid >= 0 && uid < 1000000000 && exp >= 0 && exp < 1000000000 else { return }
+    t = law_token(1, "{uid}", "{exp}")
+    #assert(law_uid(t, 1, now) == if exp > now { uid } else { -1 })
+    #assert(law_uid(t, 2, 0 - 1) == -1)
+}
+
+#law("a changed, missing or added character spoils a token")
+radix_bearer_tampering(uid: i64, exp: i64, at: i64, c: i64) {
+    ensure uid >= 0 && uid < 1000000 && exp > 0 && exp < 1000000 && c >= 33 && c <= 126 else { return }
+    t = law_token(1, "{uid}", "{exp}")
+    n = host.sys_str_len(t)
+    k = (at & 63) % n
+    ch = host.sys_chr(c)
+    #assert(law_uid(t[0..k] + t[(k + 1)..n], 1, 0) == -1)
+    #assert(law_uid(t[0..k] + ch + t[k..n], 1, 0) == -1)
+    if t[k] != ch { #assert(law_uid(t[0..k] + ch + t[(k + 1)..n], 1, 0) == -1) }
+}
+
+law_valid(rid: i64, body: str) : bool => body_valid_range(rid, body, 0, host.sys_byte_len(body))
+
+#law("an order needs a user, a quantity and a four-letter article, each in its range")
+radix_order_body(user: i64, qty: i64, sku: str) {
+    ensure host.sys_str_find(sku, "\"") < 0 && host.sys_str_find(sku, "\\") < 0 else { return }
+    good = user >= 1 && user <= 9999 && qty >= 1 && qty <= 100 && host.sys_byte_len(sku) == 4
+    #assert(law_valid(4, "\{\"user\":{user},\"qty\":{qty},\"sku\":\"{sku}\"\}") == good)
+    // Order, spaces and unknown keys do not matter.
+    #assert(law_valid(4, " \{ \"sku\" : \"{sku}\" , \"x\" : 1 , \"qty\" : {qty} ,\n\"user\" : {user} \} ") == good)
+    #assert(law_valid(4, "\{\"user\":7,\"qty\":{qty & 63 | 1},\"sku\":\"abcd\"\}"))
+    #assert(!law_valid(4, "\{\"user\":\"7\",\"qty\":1,\"sku\":\"abcd\"\}"))
+}
+
+#law("a token has three parts, two of them numbers, however it is signed")
+radix_bearer_shape(text: str) {
+    // The right key signs nonsense too; the shape must be checked on its own.
+    for ["7", "7.", ".9", "7.9.9", "x.9", "7.x", "-7.9", "7.-9", ".", "", text] {
+        sig = sha2_hex_of(sha2_hmac(law_key(1), sha2_bytes_of(it)))[0..8]
+        #assert(law_uid("{it}.{sig}", 1, 0) == -1 || host.sys_str_find(text, ".") > 0)
+        #assert(law_uid("{it}{sig}", 1, 0) == -1 || host.sys_str_find(text, ".") > 0)
+    }
+    t = law_token(1, "7", "9")
+    #assert(law_uid(t, 1, 0) == 7 && law_uid(t + ".", 1, 0) == -1 && law_uid(t + "0", 1, 0) == -1)
+    #assert(bearer_uid_range("x" + t + "\r\nHost: a.b", 1, 1 + host.sys_byte_len(t), law_key(1), 0) == 7)
+}
+
+#law("an update needs a quantity, and its note may be missing but not a number")
+radix_update_body(qty: i64, note: str) {
+    ensure host.sys_str_find(note, "\"") < 0 && host.sys_str_find(note, "\\") < 0 else { return }
+    good = qty >= 1 && qty <= 100
+    q = (qty & 63) + 1
+    #assert(law_valid(6, "\{\"qty\":{qty}\}") == good)
+    #assert(law_valid(6, "\{\"qty\":{q},\"note\":\"{note}\"\}") == (host.sys_byte_len(note) <= 1000))
+    #assert(!law_valid(6, "\{\"qty\":{q},\"note\":1\}") && !law_valid(6, "\{\"note\":\"{note}\"\}") && !law_valid(6, "\{\}"))
+    #assert(!law_valid(6, "\{\"qty\":-{q}\}") && !law_valid(6, "\{\"qty\":\}") && !law_valid(6, "\{\"qty\":{q},\}"))
+}
+
+#law("a login needs a name and a password of 1 to 64 bytes each")
+radix_login_body(n: i64, m: i64) {
+    ensure n >= 0 && n <= 70 && m >= 0 && m <= 70 else { return }
+    seventy = "0123456789012345678901234567890123456789012345678901234567890123456789"
+    user = seventy[0..n]
+    pass = seventy[0..m]
+    body = "\{\"user\":\"{user}\",\"pass\":\"{pass}\"\}"
+    #assert(law_valid(9, body) == (n >= 1 && n <= 64 && m >= 1 && m <= 64))
+}
+
+#law("a body that is cut off or followed by anything is refused")
+radix_body_is_complete(cut: i64, tail: str) {
+    body = "\{\"user\":\"ann\",\"pass\":\"secret\"\}"
+    n = host.sys_str_len(body)
+    #assert(law_valid(9, body))
+    ensure cut >= 0 && cut < n else { return }
+    #assert(!law_valid(9, body[0..cut]))
+    #assert(!law_valid(9, body + "x" + tail))
+}

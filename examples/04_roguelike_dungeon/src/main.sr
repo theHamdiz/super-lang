@@ -1,0 +1,539 @@
+// A small roguelike: collect the gold of a dark dungeon and get out before the rats get you.
+//
+// Run:  super run examples/04_roguelike_dungeon/        (arrows or wasd move, r restarts, q quits)
+//       super run examples/04_roguelike_dungeon/ -- --demo 80 --seed 7
+// Test: super test examples/04_roguelike_dungeon/
+//
+// `@` is you, `r` a rat, `$` gold, `!` a potion and `>` the stairs. Walk into a rat to hit it.
+
+use std.cli.cmd
+use std.core.{collections, str}
+use std.game.ai
+use std.math.{core, rand}
+use std.sys.time
+use std.tui
+
+WIDTH = 60
+HEIGHT = 20
+/// No piece of the map is cut into parts narrower or lower than this.
+MIN_WIDTH = 10
+MIN_HEIGHT = 6
+SIGHT = 9
+FULL_HP = 12
+LEVELS = 3
+
+/// What can lie on the floor.
+Thing = {
+    Gold(coins: i64)
+    Potion
+    Stairs
+
+    glyph(self) : str {
+        when self {
+            Thing.Gold => "$"
+            Thing.Potion => "!"
+            Thing.Stairs => ">"
+        }
+    }
+}
+
+Item = {
+    x: i64
+    y: i64
+    thing: Thing
+}
+
+Room = {
+    x: i64
+    y: i64
+    w: i64
+    h: i64
+
+    mid_x(self) : i64 => self.x + self.w / 2
+    mid_y(self) : i64 => self.y + self.h / 2
+}
+
+Rat = {
+    x: i64
+    y: i64
+    hp: i64 = 2
+    /// It hunts from the first time it sees you.
+    awake: bool = false
+}
+
+/// The cell of a grid in one number, as `Grid` counts them.
+cell(x: i64, y: i64) : i64 => y * WIDTH + x
+
+/// Which of `some` rats or items is on that cell, or -1.
+index_at(some: _, x: i64, y: i64) : i64 {
+    for some { if it.x == x && it.y == y { return index } }
+    -1
+}
+
+// --- the map ---
+
+/// Rooms and corridors in solid rock.
+Dungeon = {
+    grid: Grid
+    rooms: _ = []
+
+    dig(@rng: Rng) : Dungeon {
+        dungeon = Dungeon{grid: Grid{w: WIDTH, h: HEIGHT, cells: arr_new(WIDTH * HEIGHT, 1)}}
+        @dungeon.split(Room{x: 0, y: 0, w: WIDTH, h: HEIGHT}, @rng)
+        dungeon
+    }
+
+    /// Cut `area` in two until the parts are small, dig a room in each, and join the halves of every cut:
+    /// so all rooms are joined. Answers one room of the area, where the next corridor can start.
+    split(@self, area: Room, @rng: Rng) : Room {
+        wide, high = area.w >= 2 * MIN_WIDTH, area.h >= 2 * MIN_HEIGHT
+        if !wide && !high {
+            w, h = @rng.range(4, area.w - 1), @rng.range(3, area.h - 1)
+            room = Room{x: area.x + @rng.range(1, area.w - w), y: area.y + @rng.range(1, area.h - h), w, h}
+            for y in room.y..room.y + h {
+                for x in room.x..room.x + w { @self.grid.set(x, y, false) }
+            }
+            @self.rooms.push(room)
+            return room
+        }
+        one, two = area, area
+        if wide && (!high || area.w > 2 * area.h) {
+            one.w = @rng.range(MIN_WIDTH, area.w - MIN_WIDTH + 1)
+            two.x, two.w = area.x + one.w, area.w - one.w
+        } else {
+            one.h = @rng.range(MIN_HEIGHT, area.h - MIN_HEIGHT + 1)
+            two.y, two.h = area.y + one.h, area.h - one.h
+        }
+        a = @self.split(one, @rng)
+        b = @self.split(two, @rng)
+        for x in i_min(a.mid_x(), b.mid_x())..i_max(a.mid_x(), b.mid_x()) + 1 { @self.grid.set(x, a.mid_y(), false) }
+        for y in i_min(a.mid_y(), b.mid_y())..i_max(a.mid_y(), b.mid_y()) + 1 { @self.grid.set(b.mid_x(), y, false) }
+        @rng.chance(0.5) ? a : b
+    }
+}
+
+/// Is there no rock on the straight line between the middles of two cells? A line that runs exactly
+/// between two cells may keep to either side, but not change it. So it is the same in both directions.
+sees(grid: Grid, x: i64, y: i64, to_x: i64, to_y: i64) : bool {
+    dx, dy = to_x - x, to_y - y
+    steps = i_max(i_abs(dx), i_abs(dy))
+    for side in [0, 1] {
+        clear = true
+        for i in 1..steps {
+            // The nearest cell; `side` decides when two are equally near.
+            clear = grid.free(nearest(x * steps + dx * i, steps, side), nearest(y * steps + dy * i, steps, side))
+            break if !clear
+        }
+        if clear { return true }
+    }
+    false
+}
+
+/// `a / b` rounded; a half goes down for side 0 and up for side 1.
+nearest(a: i64, b: i64, side: i64) : i64 => (2 * a + b - 1 + side) / (2 * b)
+
+// --- the game ---
+
+Game = {
+    rng: Rng
+    dungeon: Dungeon
+    items: _ = []
+    rats: _ = []
+    x: i64 = 0
+    y: i64 = 0
+    hp: i64 = FULL_HP
+    gold: i64 = 0
+    level: i64 = 0
+    /// Cells in sight now, and all that ever were.
+    seen: _ = []
+    known: _ = []
+
+    new(seed: i64) : Game {
+        rng = Rng.new(seed)
+        game = Game{rng, dungeon: Dungeon.dig(@rng)}
+        @game.descend()
+        game
+    }
+
+    over(self) : bool => self.hp <= 0 || self.level > LEVELS
+
+    /// A new level: you start in the first room, the stairs are in the last, and all others have
+    /// gold and a rat.
+    descend(@self) {
+        self.level += 1
+        self.dungeon = Dungeon.dig(@self.rng)
+        self.known = [false; WIDTH * HEIGHT]
+        self.items = []
+        self.rats = []
+        rooms = self.dungeon.rooms
+        self.x, self.y = rooms[0].mid_x(), rooms[0].mid_y()
+        for room in rooms[1..len(rooms) - 1] {
+            thing = @self.rng.chance(0.3) ? Thing.Potion : Thing.Gold(@self.rng.range(5, 20))
+            @self.items.push(Item{x: room.x, y: room.y, thing})
+            @self.rats.push(Rat{x: room.x + room.w - 1, y: room.y + room.h - 1})
+        }
+        exit = rooms[len(rooms) - 1]
+        @self.items.push(Item{x: exit.mid_x(), y: exit.mid_y(), thing: Thing.Stairs})
+        @self.look()
+    }
+
+    look(@self) {
+        self.seen = [false; WIDTH * HEIGHT]
+        for y in i_max(self.y - SIGHT, 0)..i_min(self.y + SIGHT + 1, HEIGHT) {
+            for x in i_max(self.x - SIGHT, 0)..i_min(self.x + SIGHT + 1, WIDTH) {
+                if sees(self.dungeon.grid, self.x, self.y, x, y) {
+                    self.seen[cell(x, y)] = true
+                    self.known[cell(x, y)] = true
+                }
+            }
+        }
+    }
+
+    /// One turn: you go or hit, then the rats do.
+    turn(@self, dx: i64, dy: i64) {
+        x, y = self.x + dx, self.y + dy
+        rat = index_at(self.rats, x, y)
+        if rat >= 0 {
+            self.rats[rat].hp -= 1
+            if self.rats[rat].hp <= 0 { @self.rats.remove(rat) }
+        } else if self.dungeon.grid.free(x, y) {
+            self.x, self.y = x, y
+            // On a new level the rats sleep.
+            if @self.take() { return }
+        }
+        @self.look()
+        @self.hunt()
+    }
+
+    press(@self, key: Key) {
+        ensure !self.over() else { return }
+        if key.kind == "left" || key.ch == "a" { return @self.turn(-1, 0) }
+        if key.kind == "right" || key.ch == "d" { return @self.turn(1, 0) }
+        if key.kind == "up" || key.ch == "w" { return @self.turn(0, -1) }
+        if key.kind == "down" || key.ch == "s" { return @self.turn(0, 1) }
+    }
+
+    /// Take what lies here; true after going down the stairs.
+    take(@self) : bool {
+        here = index_at(self.items, self.x, self.y)
+        ensure here >= 0 else { return false }
+        when self.items[here].thing {
+            Thing.Gold { coins } => self.gold += coins
+            Thing.Potion => self.hp = i_min(self.hp + 5, FULL_HP)
+            Thing.Stairs => {
+                @self.descend()
+                return true
+            }
+        }
+        @self.items.remove(here)
+        false
+    }
+
+    /// Every rat that has seen you goes one step on the shortest way to you, or snaps at you.
+    hunt(@self) {
+        for i in 0..len(self.rats) {
+            rat = self.rats[i]
+            // Lines of sight go both ways.
+            if self.seen[cell(rat.x, rat.y)] { self.rats[i].awake = true }
+            continue if !self.rats[i].awake
+            next = self.dungeon.grid.astar(rat.x, rat.y, self.x, self.y, false)[1]
+            x, y = next % WIDTH, next / WIDTH
+            if x == self.x && y == self.y {
+                if @self.rng.chance(0.5) { self.hp -= 1 }
+            } else if index_at(self.rats, x, y) < 0 {
+                self.rats[i].x, self.rats[i].y = x, y
+            }
+        }
+    }
+
+    /// The next step of a player who knows the map: hit a rat that is near, then take everything, the
+    /// nearest first, and the stairs last.
+    pilot(self) : _ {
+        for self.rats { if i_abs(it.x - self.x) + i_abs(it.y - self.y) == 1 { return [it.x - self.x, it.y - self.y] } }
+        far = self.dungeon.grid.flood(self.x, self.y)
+        // The stairs are the last item of a level.
+        goal = self.items[len(self.items) - 1]
+        best = WIDTH * HEIGHT
+        for self.items[0..len(self.items) - 1] {
+            steps = far[cell(it.x, it.y)]
+            if steps < best { goal, best = it, steps }
+        }
+        way = self.dungeon.grid.astar(self.x, self.y, goal.x, goal.y, false)
+        [way[1] % WIDTH - self.x, way[1] / WIDTH - self.y]
+    }
+
+    draw(self, @view: Screen) {
+        @view.clear(7, 0)
+        @view.print_at(0, 0, "HP={self.hp} GOLD={self.gold} LEVEL={i_min(self.level, LEVELS)}", 15, 0, 1)
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                at = cell(x, y)
+                continue if !self.known[at]
+                glyph = self.dungeon.grid.free(x, y) ? "." : "#"
+                @view.print_at(x, y + 1, glyph, self.seen[at] ? 15 : 8, 0, 0)
+            }
+        }
+        for self.items { if self.known[cell(it.x, it.y)] { @view.print_at(it.x, it.y + 1, it.thing.glyph(), 14, 0, 1) } }
+        for self.rats { if self.seen[cell(it.x, it.y)] { @view.print_at(it.x, it.y + 1, "r", 9, 0, 1) } }
+        @view.print_at(self.x, self.y + 1, "@", 11, 0, 1)
+        if self.over() { @view.print_at(WIDTH / 2 - 8, HEIGHT / 2, self.hp > 0 ? " YOU GOT OUT! " : " YOU DIED ", 15, 1, 1) }
+    }
+}
+
+// --- playing ---
+
+new_view() : Screen => Screen.new(WIDTH, HEIGHT + 1)
+
+/// Let the pilot play, and print the last picture.
+demo(seed: i64, turns: i64) {
+    game, view = Game.new(seed), new_view()
+    for 0..turns {
+        break if game.over()
+        way = game.pilot()
+        @game.turn(way[0], way[1])
+    }
+    game.draw(@view)
+    print(view.plain())
+}
+
+play(@term: Term, seed: i64) {
+    game, view = Game.new(seed), new_view()
+    while true {
+        game.draw(@view)
+        term.draw(@view)
+        key = @term.poll()
+        if key.kind == "none" {
+            sleep_ms(10)
+            continue
+        }
+        break if key.ch == "q" || key.kind == "esc" || (key.kind == "ctrl" && key.ch == "c")
+        if key.ch == "r" {
+            seed += 1
+            game = Game.new(seed)
+        }
+        @game.press(key)
+    }
+}
+
++main() {
+    command = Command.new("roguelike")
+        .opt("demo", "", "TURNS", "0", "let a pilot play that many turns", false).as_int()
+        .opt("seed", "", "N", "1", "which dungeon", false).as_int()
+    options = command.parse_cli() or err { return print("{err}") }
+    if options.help { return print(command.help()) }
+    seed, turns = options.get_int("seed", 1), options.get_int("demo", 0)
+    if turns > 0 { return demo(seed, turns) }
+    term = Term.open()
+    if term.raw { play(@term, seed) } else { demo(seed, 200) }
+    @term.close()
+}
+
+// --- tests ---
+
+/// A game in a hand-drawn map, `#` for rock, without rats and items.
+game_in(rows: _, my_x: i64, my_y: i64) : Game {
+    game = Game.new(1)
+    game.dungeon.grid = Grid{w: WIDTH, h: HEIGHT, cells: arr_new(WIDTH * HEIGHT, 1)}
+    for y in 0..len(rows) {
+        for x in 0..len(rows[y]) { @game.dungeon.grid.set(x, y, rows[y][x] == "#") }
+    }
+    game.rats, game.items = [], []
+    game.x, game.y = my_x, my_y
+    @game.look()
+    game
+}
+
+/// The cells in sight, drawn like the map; `?` for those that are not.
+sight_of(game: Game, w: i64, h: i64) : _ {
+    out = []
+    for y in 0..h {
+        row = ""
+        for x in 0..w { row = row + (game.seen[cell(x, y)] ? (game.dungeon.grid.free(x, y) ? "." : "#") : "?") }
+        @out.push(row)
+    }
+    out
+}
+
+test "every floor cell of a dungeon can be reached from every other" {
+    for seed in 0..60 {
+        rng = Rng.new(seed)
+        dungeon = Dungeon.dig(@rng)
+        #assert(len(dungeon.rooms) >= 6)
+        // Spread from the first room until nothing changes.
+        start = dungeon.rooms[0]
+        reached = [false; WIDTH * HEIGHT]
+        reached[cell(start.x, start.y)] = true
+        todo = [cell(start.x, start.y)]
+        count = 0
+        while len(todo) > 0 {
+            at = @todo.pop() or break
+            count += 1
+            for step in [1, -1, WIDTH, -WIDTH] {
+                next = at + step
+                if !reached[next] && dungeon.grid.free(next % WIDTH, next / WIDTH) {
+                    reached[next] = true
+                    @todo.push(next)
+                }
+            }
+        }
+        assert_eq(count, len(dungeon.grid.cells.keep(it == 0)))
+    }
+}
+
+test "rock is all around, and rooms do not touch" {
+    for seed in 0..50 {
+        rng = Rng.new(seed)
+        dungeon = Dungeon.dig(@rng)
+        for x in 0..WIDTH { #assert(!dungeon.grid.free(x, 0) && !dungeon.grid.free(x, HEIGHT - 1)) }
+        for y in 0..HEIGHT { #assert(!dungeon.grid.free(0, y) && !dungeon.grid.free(WIDTH - 1, y)) }
+        for i in 0..len(dungeon.rooms) {
+            for j in 0..i {
+                a, b = dungeon.rooms[i], dungeon.rooms[j]
+                #assert(a.x > b.x + b.w || b.x > a.x + a.w || a.y > b.y + b.h || b.y > a.y + a.h)
+            }
+        }
+    }
+}
+
+test "a pillar throws a shadow" {
+    rows = [
+        "#########",
+        "#.......#",
+        "#.......#",
+        "#..#....#",
+        "#.......#",
+        "#.......#",
+        "#########",
+    ]
+    // The line to (5, 2) passes exactly between two cells, the one to (6, 2) through the pillar.
+    // The corners lie behind the walls beside them.
+    assert_eq(sight_of(game_in(rows, 1, 3), 9, 7), [
+        "?#######?",
+        "#.......#",
+        "#.....???",
+        "#..#?????",
+        "#.....???",
+        "#.......#",
+        "?#######?",
+    ])
+}
+
+test "a door shows only a part of the next room" {
+    rows = [
+        "#########",
+        "#...#...#",
+        "#.......#",
+        "#...#...#",
+        "#########",
+    ]
+    assert_eq(sight_of(game_in(rows, 1, 2), 9, 5), [
+        "#####????",
+        "#...#??.#",
+        "#.......#",
+        "#...#??.#",
+        "#####????",
+    ])
+}
+
+test "who sees is seen" {
+    rng = Rng.new(5)
+    grid = Dungeon.dig(@rng).grid
+    both = 0
+    for 0..5000 {
+        x, y, to_x, to_y = @rng.range(0, WIDTH), @rng.range(0, HEIGHT), @rng.range(0, WIDTH), @rng.range(0, HEIGHT)
+        continue if !grid.free(x, y) || !grid.free(to_x, to_y)
+        assert_eq(sees(grid, x, y, to_x, to_y), sees(grid, to_x, to_y, x, y))
+        if sees(grid, x, y, to_x, to_y) { both += 1 }
+    }
+    #assert(both > 50)
+}
+
+test "a rat sleeps until it sees you, then comes the shortest way" {
+    rows = [
+        "###########",
+        "#.........#",
+        "#.#######.#",
+        "#.#.....#.#",
+        "#...###...#",
+        "###########",
+    ]
+    game = game_in(rows, 1, 1)
+    @game.rats.push(Rat{x: 5, y: 3})
+    @game.hunt()
+    assert_eq(game.rats[0], Rat{x: 5, y: 3})
+    game.rats[0].awake = true
+    way = game.dungeon.grid.flood(1, 1)
+    while way[cell(game.rats[0].x, game.rats[0].y)] > 1 {
+        before = way[cell(game.rats[0].x, game.rats[0].y)]
+        @game.hunt()
+        assert_eq(way[cell(game.rats[0].x, game.rats[0].y)], before - 1)
+    }
+    assert_eq(game.hp, FULL_HP)
+    for 0..200 { @game.hunt() }
+    #assert(game.hp < -50 && game.hp > FULL_HP - 200)
+}
+
+test "a rat in sight wakes up, two blows kill it, and two rats never share a cell" {
+    game = game_in(["########", "#......#", "########"], 1, 1)
+    game.rats = [Rat{x: 3, y: 1}, Rat{x: 4, y: 1}]
+    @game.look()
+    @game.hunt()
+    assert_eq(game.rats.map(it.x), [2, 3])
+    @game.turn(1, 0)
+    assert_eq(game.x, 1)
+    assert_eq(game.rats.map(it.hp), [1, 2])
+    @game.turn(1, 0)
+    assert_eq(game.rats.map(it.x), [2])
+    assert_eq(game.rats[0].hp, 2)
+}
+
+test "gold, a potion and the stairs do what they say" {
+    game = game_in(["########", "#......#", "########"], 1, 1)
+    game.hp = 4
+    game.items = [Item{x: 2, y: 1, thing: Thing.Gold(9)}, Item{x: 3, y: 1, thing: Thing.Potion}, Item{x: 4, y: 1, thing: Thing.Stairs}]
+    @game.turn(0, 1)
+    assert_eq("{game.x} {game.y}", "1 1")
+    @game.turn(1, 0)
+    @game.turn(1, 0)
+    assert_eq("{game.gold} {game.hp} {len(game.items)}", "9 9 1")
+    @game.turn(1, 0)
+    assert_eq(game.level, 2)
+    #assert(len(game.items) > 1)
+}
+
+test "arrows and letters move, other keys do not, and a game that is over stands still" {
+    game = game_in(["#####", "#...#", "#...#", "#...#", "#####"], 2, 2)
+    places = []
+    for ["right", "down", "left", "up"] {
+        @game.press(Key{kind: it, ch: ""})
+        @places.push("{game.x}{game.y}")
+    }
+    for ["d", "s", "a", "w", "x"] {
+        @game.press(Key{kind: "char", ch: it})
+        @places.push("{game.x}{game.y}")
+    }
+    assert_eq(places, ["32", "33", "23", "22", "32", "33", "23", "22", "22"])
+    game.hp = 0
+    @game.press(Key{kind: "right", ch: ""})
+    assert_eq(game.x, 2)
+}
+
+test "a pilot plays the same game twice, and gets out" {
+    out = 0
+    for seed in 1..4 {
+        ends = []
+        for 0..2 {
+            game = Game.new(seed)
+            for 0..2000 {
+                break if game.over()
+                way = game.pilot()
+                @game.turn(way[0], way[1])
+            }
+            #assert(game.over())
+            @ends.push("{game.hp} {game.gold} {game.level} {game.x} {game.y}")
+            if game.hp > 0 { out += 1 }
+        }
+        assert_eq(ends[0], ends[1])
+    }
+    assert_eq(out, 6)
+}

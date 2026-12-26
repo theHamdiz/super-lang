@@ -1,0 +1,192 @@
+//! neon — connect to Neon's PostgreSQL, and manage its projects and branches
+//!
+//! Import with:
+//!   use neon
+//!
+//!   db = neon_open("postgresql://app:secret@ep-cool-name-123456.us-east-2.aws.neon.tech/neondb", 8) or err { return print(err) }
+//!   n = db.value("SELECT count(*) FROM users", []) or err { return print(err) }
+//!
+//!   api = NeonApi.{key: env_get_or("NEON_API_KEY", "")}
+//!   made = api.call(api.create_branch("cool-project-123456", "preview", "")) or err { return print(err) }
+//!   print(json_get_str(json_get_raw_or(made, "branch", "{}"), "id") or "")
+//!
+//! The connection is a `Pg` from `std.db.postgres`. The management API is https://api-docs.neon.tech:
+//! each method of `NeonApi` answers a `NeonRequest` and does nothing else, `call` performs it and
+//! answers the reply's JSON, which `std.fmt.json` reads. Creating and deleting answer before Neon is
+//! done; `operations` tells when.
+
+use std.core.collections
+use std.core.str
+use std.db.postgres
+use std.fmt.json
+use std.io.socket
+use std.net.http
+
+/// `Pg.open` for Neon: always over verified TLS. A url with `-pooler` in the host goes through Neon's
+/// pooler, which allows many more clients; use `neon_direct` for LISTEN, session settings and
+/// migrations.
++neon_open(url: str, size: i64) : Pg! {
+    target = neon_url(url) or err { fail err }
+    Pg.open(target, size)
+}
+
+/// `url` with `sslmode=require`, and time for a suspended compute to start.
++neon_url(url: str) : str! {
+    u = host.sys_db_url(url, "postgres,postgresql") or err { fail "neon: {err}" }
+    ensure ends_with(u.host, ".neon.tech") else { fail "neon: `{u.host}` is not a Neon host" }
+    out = url
+    if (u.params["sslmode"] or "") == "" { out = neon_with(out, "sslmode=require") }
+    ensure (u.params["sslmode"] or "require") != "disable" else { fail "neon: connections without TLS are not accepted" }
+    if (u.params["connect_timeout"] or "") == "" { out = neon_with(out, "connect_timeout=30") }
+    out
+}
+
+neon_with(url: str, setting: str) : str => url + (contains(url, "?") ? "&" : "?") + setting
+
+/// `url` through the pooler.
++neon_pooled(url: str) : str! => neon_rehost(url, true)
+
+/// `url` straight to the compute, without the pooler.
++neon_direct(url: str) : str! => neon_rehost(url, false)
+
+neon_rehost(url: str, pooled: bool) : str! {
+    u = host.sys_db_url(url, "postgres,postgresql") or err { fail "neon: {err}" }
+    dot = str_cut(u.host, ".")
+    ensure ends_with(u.host, ".neon.tech") else { fail "neon: `{u.host}` is not a Neon host" }
+    endpoint = strip_suffix(dot.head, "-pooler")
+    name = pooled ? "{endpoint}-pooler" : endpoint
+    // The host follows the last `@`, or `://` when there is no login.
+    head = str_cut(url, "://")
+    at = find_last(str_cut(head.tail, "/").head, "@")
+    login = at >= 0 ? substr(head.tail, 0, at + 1) : ""
+    rest = substr(head.tail, char_count(login) + char_count(u.host), char_count(head.tail))
+    "{head.head}://{login}{name}.{dot.tail}{rest}"
+}
+
+/// A request to Neon's API that has not been sent.
++NeonRequest = {
+    method: str = "GET"
+    /// From the base url on, starting with `/`.
+    path: str = ""
+    /// JSON, or empty.
+    body: str = ""
+}
+
+/// Neon's management API.
++NeonApi = {
+    /// An API key from the Neon console.
+    key: str = ""
+    base: str = "https://console.neon.tech/api/v2"
+    timeout_ms: i64 = 30000
+
+    projects(_self) : NeonRequest => NeonRequest.{method: "GET", path: "/projects", body: ""}
+
+    branches(_self, project: str) : NeonRequest => NeonRequest.{method: "GET", path: "/projects/{http_escape(project)}/branches", body: ""}
+
+    /// Branch off `parent` (a branch id, or empty for the default branch), with a compute to connect to.
+    create_branch(_self, project: str, name: str, parent: str) : NeonRequest {
+        branch = {}
+        branch["name"] = name
+        if parent != "" { branch["parent_id"] = parent }
+        NeonRequest.{method: "POST", path: "/projects/{http_escape(project)}/branches", body: json_encode({branch, endpoints: [{"type": "read_write"}]})}
+    }
+
+    /// Delete a branch, its data and its computes.
+    delete_branch(_self, project: str, branch: str) : NeonRequest => NeonRequest.{method: "DELETE", path: "/projects/{http_escape(project)}/branches/{http_escape(branch)}", body: ""}
+
+    /// Computes, with their hosts and whether they are suspended.
+    endpoints(_self, project: str) : NeonRequest => NeonRequest.{method: "GET", path: "/projects/{http_escape(project)}/endpoints", body: ""}
+
+    start_endpoint(_self, project: str, endpoint: str) : NeonRequest => NeonRequest.{method: "POST", path: "/projects/{http_escape(project)}/endpoints/{http_escape(endpoint)}/start", body: ""}
+
+    suspend_endpoint(_self, project: str, endpoint: str) : NeonRequest => NeonRequest.{method: "POST", path: "/projects/{http_escape(project)}/endpoints/{http_escape(endpoint)}/suspend", body: ""}
+
+    /// The connection url of a branch (empty for the default one), password included, as `uri`.
+    connection_uri(_self, project: str, branch: str, database: str, role: str) : NeonRequest {
+        pairs = ["database_name", database, "role_name", role]
+        if branch != "" { pairs = arr_push(arr_push(pairs, "branch_id"), branch) }
+        NeonRequest.{method: "GET", path: "/projects/{http_escape(project)}/connection_uri?{build_query(pairs)}", body: ""}
+    }
+
+    operations(_self, project: str) : NeonRequest => NeonRequest.{method: "GET", path: "/projects/{http_escape(project)}/operations", body: ""}
+
+    /// Header names and values that go with every request.
+    headers(self) : _ => ["Authorization", "Bearer {self.key}", "Accept", "application/json", "Content-Type", "application/json"]
+
+    /// Perform `req`; answers the reply's JSON. Fails with Neon's message when it refuses.
+    call(self, req: NeonRequest) : str! => neon_send(self, req)
+}
+
+neon_send(api: NeonApi, req: NeonRequest) : str! {
+    web = Client.new()
+    web.timeout_ms = api.timeout_ms
+    web.max_redirects = 0
+    web.reuse = false
+    web.tls_enabled = starts_with(api.base, "https://")
+    res = @web.fetch(req.method, api.base + req.path, api.headers(), req.body) or err { fail "neon: {err}" }
+    ensure res.status >= 200 && res.status < 300 else {
+        why = json_get_str(res.body, "message") or truncate(res.body, 200)
+        fail "neon: HTTP {res.status}: {why}"
+    }
+    res.body
+}
+
+test "connection urls" {
+    url = "postgresql://app:p%40w@ep-cool-name-123456.us-east-2.aws.neon.tech/neondb"
+    assert_eq(neon_url(url) or "", url + "?sslmode=require&connect_timeout=30")
+    assert_eq(neon_url(url + "?sslmode=verify-full&connect_timeout=5") or "", url + "?sslmode=verify-full&connect_timeout=5")
+    #assert_err(neon_url(url + "?sslmode=disable"))
+    #assert_err(neon_url("postgres://app@localhost/db"))
+    pooled = neon_pooled(url + "?a=b") or err { panic "{err}" }
+    assert_eq(pooled, "postgresql://app:p%40w@ep-cool-name-123456-pooler.us-east-2.aws.neon.tech/neondb?a=b")
+    assert_eq(neon_pooled(pooled) or "", pooled)
+    assert_eq(neon_direct(pooled) or "", url + "?a=b")
+    assert_eq(neon_pooled("postgres://ep-x.eu.aws.neon.tech:5432/db") or "", "postgres://ep-x-pooler.eu.aws.neon.tech:5432/db")
+}
+
+test "requests" {
+    api = NeonApi.{key: "k"}
+    assert_eq(api.projects().path, "/projects")
+    r = api.create_branch("cool-1", "preview \"x\"", "br-main-1")
+    assert_eq(r.method, "POST")
+    assert_eq(r.path, "/projects/cool-1/branches")
+    branch = json_get_raw_or(r.body, "branch", "")
+    assert_eq(json_get_str(branch, "name") or "", "preview \"x\"")
+    assert_eq(json_get_str(branch, "parent_id") or "", "br-main-1")
+    #assert(contains(r.body, "\"type\":\"read_write\""))
+    #assert(!contains(api.create_branch("cool-1", "preview", "").body, "parent_id"))
+    r = api.delete_branch("cool-1", "br/../x")
+    assert_eq(r.method, "DELETE")
+    assert_eq(r.path, "/projects/cool-1/branches/br%2F..%2Fx")
+    assert_eq(api.suspend_endpoint("cool-1", "ep-1").path, "/projects/cool-1/endpoints/ep-1/suspend")
+    assert_eq(api.connection_uri("cool-1", "br-1", "neondb", "app").path, "/projects/cool-1/connection_uri?database_name=neondb&role_name=app&branch_id=br-1")
+}
+
+/// Answer one request with `reply` and pass on what was asked.
+one_reply(reply: str, asked: _) : str {
+    listener = socket_tcp_listen("127.0.0.1:0") or err { panic "{err}" }
+    spawn {
+        fd = socket_tcp_accept(listener) or -1
+        asked.send(socket_buf_text(socket_tcp_read(fd, 65536) or ""))
+        socket_tcp_write(fd, reply) or 0
+        socket_fd_close(fd)
+        socket_fd_close(listener)
+    }
+    addr = socket_local_addr(listener) or ""
+    "http://{addr}/api/v2"
+}
+
+test "call carries the key and reports refusals" {
+    asked = chan[str](2)
+    found = "\{\"branches\":[]}"
+    api = NeonApi.{key: "secret-key", base: one_reply("HTTP/1.1 200 OK\r\nContent-Length: {byte_len(found)}\r\n\r\n{found}", asked)}
+    assert_eq(api.call(api.branches("p-1")) or err { panic "{err}" }, found)
+    head = asked.recv() or ""
+    #assert(starts_with(head, "GET /api/v2/projects/p-1/branches HTTP/1.1"))
+    #assert(contains(head, "Authorization: Bearer secret-key"))
+    no = "\{\"code\":\"\",\"message\":\"project not found\"}"
+    api.base = one_reply("HTTP/1.1 404 Not Found\r\nContent-Length: {byte_len(no)}\r\n\r\n{no}", asked)
+    why = ""
+    api.call(api.branches("p-1")) or err { why = "{err}" }
+    assert_eq(why, "neon: HTTP 404: project not found")
+}

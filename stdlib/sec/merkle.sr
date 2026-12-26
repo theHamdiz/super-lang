@@ -1,0 +1,387 @@
+//! std.sec.merkle — a list whose content one hash fixes, with short proofs
+//!
+//! Import with:
+//!   use std.sec.merkle
+//!
+//!   log = HashTree.new()
+//!   for entries { _ = @log.append(it) or panic "an entry is no list of bytes" }
+//!   root = log.root()                                       // publish this
+//!   proof = log.inclusion_proof(3, log.len()) or panic "there is no entry 3"
+//!   HashTree.has_entry(root, log.len(), 3, entries[3], proof)  // true, without the log
+//!
+//! The tree is that of RFC 6962 with SHA-256: the hash of an entry is taken over a 0 byte and the entry,
+//! the hash of an inner node over a 1 byte and the two hashes below. The two marks keep an inner node
+//! from being passed off as an entry.
+//!
+//! An inclusion proof shows that an entry stands at a place in the list. A consistency proof shows that
+//! a list was only appended to between two roots. Both hold at most one or two hashes for each doubling
+//! of the length, and are checked without the list. A check needs roots that are trusted, for
+//! example because they are signed; the tree does not sign anything. Publish the length with each root and
+//! sign both: a root alone does not fix the length, and some proofs also pass with a wrong one.
+//!
+//! Entries are bytes, given as numbers from 0 to 255. A hash is a list of 32 bytes.
+
+/// SHA-256 of nothing.
+EMPTY_ROOT = [
+    0xE3, 0xB0, 0xC4, 0x42, 0x98, 0xFC, 0x1C, 0x14, 0x9A, 0xFB, 0xF4, 0xC8, 0x99, 0x6F, 0xB9, 0x24,
+    0x27, 0xAE, 0x41, 0xE4, 0x64, 0x9B, 0x93, 0x4C, 0xA4, 0x95, 0x99, 0x1B, 0x78, 0x52, 0xB8, 0x55,
+]
+
+are_bytes(data: [i64]) : bool => data.all(it >= 0 && it <= 255)
+
+is_hash(data: [i64]) : bool => len(data) == 32 && are_bytes(data)
+
+leaf_hash(data: [i64]) : [i64] {
+    marked = [0]
+    @marked.extend(data)
+    host.sys_sha256_bytes(marked)
+}
+
+node_hash(left: [i64], right: [i64]) : [i64] {
+    marked = [1]
+    @marked.extend(left)
+    @marked.extend(right)
+    host.sys_sha256_bytes(marked)
+}
+
+/// The largest power of two below `n`, for `n` of at least 2: how many entries stand on the left.
+left_part(n: i64) : i64 {
+    size = 1
+    while size < n - size { size = size * 2 }
+    size
+}
+
+/// A list of entries that can only grow, kept as the hashes of its tree. The entries themselves are not
+/// kept.
++HashTree: Eq = {
+    -size: i64 = 0
+    // The hashes of all complete parts: level `k` holds those of 2^k entries, one behind the other.
+    -levels: [[i64]] = []
+
+    /// An empty list.
+    new() : HashTree => HashTree{}
+
+    /// The number of entries.
+    len(self) : i64 => self.size
+
+    /// Adds an entry and gives its place, from 0 up. Fails if `data` holds a number that is no byte. The
+    /// time for an entry does not depend on the length of the list, on average.
+    append(@self, data: [i64]) : i64! {
+        ensure are_bytes(data) else {
+            fail "merkle: an entry must consist of bytes"
+        }
+        @self.grow(leaf_hash(data))
+    }
+
+    /// Adds an entry of which only the hash is known, as `entry_hash` gives it. Appending all entry hashes
+    /// of a list restores its tree. Fails if this is no hash.
+    append_hash(@self, hash: [i64]) : i64! {
+        ensure is_hash(hash) else {
+            fail "merkle: a hash must have 32 bytes"
+        }
+        @self.grow(hash)
+    }
+
+    -grow(@self, hash: [i64]) : i64 {
+        place = self.size
+        self.size += 1
+        node = hash
+        level = 0
+        rest = place
+        loop {
+            if level == len(self.levels) { @self.levels.push([]) }
+            @self.levels[level].extend(node)
+            if (rest & 1) == 0 { break }
+            // This was a right half, so the part above is complete now.
+            node = node_hash(self.stored(level, rest - 1), node)
+            rest = rest >> 1
+            level += 1
+        }
+        place
+    }
+
+    -stored(self, level: i64, place: i64) : [i64] => self.levels[level][(32 * place)..(32 * place + 32)]
+
+    /// The hash of entry number `place`. Fails if there is no such entry.
+    entry_hash(self, place: i64) : [i64]! {
+        ensure place >= 0 && place < self.size else {
+            fail "merkle: there is no such entry"
+        }
+        self.stored(0, place)
+    }
+
+    /// The hash of the tree over `count` entries from `start` on. `start` is a multiple of a power of two
+    /// that is not less than `count`, so every piece below is one that is stored.
+    -hash_over(self, start: i64, count: i64) : [i64] {
+        out: [i64] = []
+        end = start + count
+        level = 0
+        while (count >> level) > 0 {
+            if ((count >> level) & 1) == 1 {
+                end -= 1 << level
+                piece = self.stored(level, end >> level)
+                out = if len(out) == 0 { piece } else { node_hash(piece, out) }
+            }
+            level += 1
+        }
+        out
+    }
+
+    /// The root over all entries. That of an empty list is the hash of nothing.
+    root(self) : [i64] => if self.size == 0 { EMPTY_ROOT } else { self.hash_over(0, self.size) }
+
+    /// The root that the list had when it held `size` entries. Fails if it is shorter.
+    root_at(self, size: i64) : [i64]! {
+        ensure size >= 0 && size <= self.size else {
+            fail "merkle: the list was never that long"
+        }
+        if size == 0 { EMPTY_ROOT } else { self.hash_over(0, size) }
+    }
+
+    /// The hashes that lead from entry number `place` to the root over the first `size` entries, the
+    /// lowest one first. Fails if there is no such entry among them, or if the list is shorter.
+    inclusion_proof(self, place: i64, size: i64) : [[i64]]! {
+        ensure size >= 0 && size <= self.size else {
+            fail "merkle: the list was never that long"
+        }
+        ensure place >= 0 && place < size else {
+            fail "merkle: there is no such entry"
+        }
+        out: [[i64]] = []
+        start = 0
+        count = size
+        while count > 1 {
+            left = left_part(count)
+            if place < start + left {
+                @out.push(self.hash_over(start + left, count - left))
+                count = left
+            } else {
+                @out.push(self.hash_over(start, left))
+                start += left
+                count -= left
+            }
+        }
+        out.reversed()
+    }
+
+    /// The hashes that show that the list of `size` entries begins with the one of `old_size` entries. It
+    /// is empty if both are equally long or the old one was empty. Fails if the list was never that
+    /// long, or if `old_size` is the larger one.
+    consistency_proof(self, old_size: i64, size: i64) : [[i64]]! {
+        ensure size >= 0 && size <= self.size else {
+            fail "merkle: the list was never that long"
+        }
+        ensure old_size >= 0 && old_size <= size else {
+            fail "merkle: the old list must not be the longer one"
+        }
+        out: [[i64]] = []
+        if old_size == 0 { return out }
+        start = 0
+        count = size
+        // Is the part from `start` on still the whole old list? Then its hash is the old root, which the
+        // reader has.
+        whole = true
+        while old_size < start + count {
+            left = left_part(count)
+            if old_size <= start + left {
+                @out.push(self.hash_over(start + left, count - left))
+                count = left
+            } else {
+                @out.push(self.hash_over(start, left))
+                start += left
+                count -= left
+                whole = false
+            }
+        }
+        if !whole { @out.push(self.hash_over(start, count)) }
+        out.reversed()
+    }
+
+    /// Does this proof show that `data` is entry number `place` of the list with this root and `size`
+    /// entries? Malformed proofs show nothing.
+    has_entry(root: [i64], size: i64, place: i64, data: [i64], proof: [[i64]]) : bool => are_bytes(data) && HashTree.has_hash(root, size, place, leaf_hash(data), proof)
+
+    /// The same for an entry of which only the hash is known.
+    has_hash(root: [i64], size: i64, place: i64, hash: [i64], proof: [[i64]]) : bool {
+        if place < 0 || place >= size || !is_hash(hash) || !proof.all(is_hash(it)) { return false }
+        node = hash
+        at = place
+        last = size - 1
+        for proof {
+            if last == 0 { return false }
+            if (at & 1) == 1 || at == last {
+                node = node_hash(it, node)
+                // A last node without a neighbour goes up unchanged until it has one on its left.
+                while (at & 1) == 0 && at != 0 {
+                    at = at >> 1
+                    last = last >> 1
+                }
+            } else {
+                node = node_hash(node, it)
+            }
+            at = at >> 1
+            last = last >> 1
+        }
+        last == 0 && node == root
+    }
+
+    /// Does this proof show that the list with `root` and `size` entries begins with the list that has
+    /// `old_root` and `old_size` entries? Malformed proofs show nothing.
+    is_extension(old_root: [i64], old_size: i64, root: [i64], size: i64, proof: [[i64]]) : bool {
+        if old_size < 0 || old_size > size || !is_hash(old_root) || !is_hash(root) || !proof.all(is_hash(it)) { return false }
+        if old_size == size { return len(proof) == 0 && old_root == root && (size > 0 || root == EMPTY_ROOT) }
+        if old_size == 0 { return len(proof) == 0 && old_root == EMPTY_ROOT }
+        if len(proof) == 0 { return false }
+        at = old_size - 1
+        last = size - 1
+        while (at & 1) == 1 {
+            at = at >> 1
+            last = last >> 1
+        }
+        // If the old list is one complete part, the proof begins behind it.
+        complete = at == 0
+        old = if complete { old_root } else { proof[0] }
+        new = old
+        for proof {
+            if index == 0 && !complete { continue }
+            if last == 0 { return false }
+            if (at & 1) == 1 || at == last {
+                old = node_hash(it, old)
+                new = node_hash(it, new)
+                while (at & 1) == 0 && at != 0 {
+                    at = at >> 1
+                    last = last >> 1
+                }
+            } else {
+                new = node_hash(new, it)
+            }
+            at = at >> 1
+            last = last >> 1
+        }
+        last == 0 && old == old_root && new == root
+    }
+
+    /// Do both hold the same entries?
+    eq(self, other: HashTree) : bool => self.size == other.size && self.root() == other.root()
+}
+
+// --- tests ---------------------------------------------------------------------------------------------
+
+/// The entries that the published examples for RFC 6962 use.
+example() : HashTree {
+    t = HashTree.new()
+    for ["", "00", "10", "2021", "3031", "40414243", "5051525354555657", "606162636465666768696a6b6c6d6e6f"] {
+        _ = @t.append(bytes_of_hex(it)) or panic "bytes"
+    }
+    t
+}
+
+bytes_of_hex(text: str) : [i64] {
+    digits = "0123456789abcdef"
+    (0..(len(text) / 2)).map(host.sys_byte_find(digits, text[(2 * it)..(2 * it + 1)], 0) * 16 + host.sys_byte_find(digits, text[(2 * it + 1)..(2 * it + 2)], 0))
+}
+
+test "roots of the published examples" {
+    roots = [
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+        "fac54203e7cc696cf0dfcb42c92a1d9dbaf70ad9e621f4bd8d98662f00e3c125",
+        "aeb6bcfe274b70a14fb067a5e5578264db0fa9b51af5e0ba159158f329e06e77",
+        "d37ee418976dd95753c1c73862b9398fa2a2cf9b4ff0fdfe8b30cd95209614b7",
+        "4e3bbb1f7b478dcfe71fb631631519a3bca12c9aefca1612bfce4c13a86264d4",
+        "76e67dadbcdf1e10e1b74ddc608abd2f98dfb16fbce75277b5232a127f2087ef",
+        "ddb89be403809e325750d3d263cd78929c2942b7942a34b77e122c9594a74c8c",
+        "5dc9da79a70659a9ad559cb701ded9a2ab9d823aad2f4960cfe370eff4604328",
+    ]
+    t = example()
+    for roots { assert_eq(t.root_at(index) or [], bytes_of_hex(it)) }
+    assert_eq(t.root(), bytes_of_hex(roots[8]))
+    assert_eq(HashTree.new().root(), bytes_of_hex(roots[0]))
+}
+
+test "proofs of the published examples" {
+    t = example()
+    assert_eq((t.inclusion_proof(0, 8) or []).map(it[0..4]), [[0x96, 0xA2, 0x96, 0xD2], [0x5F, 0x08, 0x3F, 0x0A], [0x6B, 0x47, 0xAA, 0xF2]])
+    assert_eq((t.inclusion_proof(5, 8) or []).map(it[0..4]), [[0xBC, 0x1A, 0x06, 0x43], [0xCA, 0x85, 0x4E, 0xA1], [0xD3, 0x7E, 0xE4, 0x18]])
+    assert_eq((t.inclusion_proof(2, 3) or []).map(it[0..4]), [[0xFA, 0xC5, 0x42, 0x03]])
+    assert_eq((t.consistency_proof(6, 8) or []).map(it[0..4]), [[0x0E, 0xBC, 0x5D, 0x34], [0xCA, 0x85, 0x4E, 0xA1], [0xD3, 0x7E, 0xE4, 0x18]])
+    assert_eq((t.consistency_proof(2, 5) or []).map(it[0..4]), [[0x5F, 0x08, 0x3F, 0x0A], [0xBC, 0x1A, 0x06, 0x43]])
+}
+
+test "a proof shows one entry at one place" {
+    t = example()
+    data = bytes_of_hex("40414243")
+    proof = t.inclusion_proof(5, 7) or []
+    root = t.root_at(7) or []
+    #assert(HashTree.has_entry(root, 7, 5, data, proof))
+    #assert(HashTree.has_hash(root, 7, 5, t.entry_hash(5) or [], proof))
+    #assert(!HashTree.has_entry(root, 7, 4, data, proof))
+    #assert(!HashTree.has_entry(root, 7, 5, [0x40], proof))
+    #assert(!HashTree.has_entry(t.root(), 7, 5, data, proof))
+    #assert(!HashTree.has_entry(root, 7, -1, data, proof))
+    #assert(!HashTree.has_entry(root, 7, 7, data, proof))
+    #assert(!HashTree.has_entry(root, 0, 0, data, []))
+    #assert(!HashTree.has_entry(root, 7, 5, data, proof[0..2]))
+    #assert(!HashTree.has_entry(root, 7, 5, data, proof + [root]))
+    #assert(!HashTree.has_entry(root, 7, 5, data, proof.reversed()))
+    #assert(!HashTree.has_entry(root, 7, 5, data, [[1, 2], proof[1], proof[2]]))
+}
+
+test "numbers that are no bytes do not pass for bytes" {
+    t = HashTree.new()
+    #assert_err(@t.append([256]), "merkle: an entry must consist of bytes")
+    #assert_err(@t.append([-1]))
+    #assert_err(@t.append_hash([0; 31]), "merkle: a hash must have 32 bytes")
+    #assert_err(@t.append_hash([256; 32]))
+    #assert(t.len() == 0 && (@t.append([0]) or -1) == 0)
+    #assert(HashTree.has_entry(t.root(), 1, 0, [0], []) && !HashTree.has_entry(t.root(), 1, 0, [256], []))
+}
+
+test "an inner node is not an entry" {
+    // Without marks, these 64 bytes would have the hash of the node above the first two entries.
+    t = example()
+    pair = (t.entry_hash(0) or []) + (t.entry_hash(1) or [])
+    #assert(!HashTree.has_entry(t.root_at(2) or [], 1, 0, pair, []))
+}
+
+test "a list that was changed is no extension" {
+    t = example()
+    old = t.root_at(3) or []
+    proof = t.consistency_proof(3, 8) or []
+    #assert(HashTree.is_extension(old, 3, t.root(), 8, proof))
+    #assert(!HashTree.is_extension(old, 4, t.root(), 8, proof))
+    #assert(!HashTree.is_extension(old, 3, t.root(), 9, proof))
+    #assert(!HashTree.is_extension(t.root_at(2) or [], 3, t.root(), 8, proof))
+    #assert(!HashTree.is_extension(old, 3, old, 8, proof))
+    #assert(!HashTree.is_extension(old, 3, t.root(), 8, []))
+    #assert(!HashTree.is_extension(old, 3, t.root(), 8, proof[0..1]))
+    #assert(!HashTree.is_extension(old, 3, t.root(), 8, proof + [old]))
+    #assert(!HashTree.is_extension(t.root(), 8, old, 3, proof))
+    // Equal lists need no proof, and every list begins with the empty one.
+    #assert(HashTree.is_extension(old, 3, old, 3, []) && !HashTree.is_extension(old, 3, t.root(), 3, []))
+    #assert(HashTree.is_extension(HashTree.new().root(), 0, old, 3, []) && !HashTree.is_extension(old, 0, old, 3, []))
+    #assert(!HashTree.is_extension(old, 0, old, 0, []) && !HashTree.is_extension(old, -1, old, 3, []))
+}
+
+test "what does not exist has no proof" {
+    t = example()
+    #assert_err(t.root_at(9), "merkle: the list was never that long")
+    #assert_err(t.root_at(-1))
+    #assert_err(t.entry_hash(8), "merkle: there is no such entry")
+    #assert_err(t.inclusion_proof(3, 3), "merkle: there is no such entry")
+    #assert_err(t.inclusion_proof(-1, 3))
+    #assert_err(t.inclusion_proof(0, 9), "merkle: the list was never that long")
+    #assert_err(t.consistency_proof(4, 3), "merkle: the old list must not be the longer one")
+    #assert_err(t.consistency_proof(4, 9))
+    #assert_err(t.consistency_proof(-1, 3))
+    #assert((t.consistency_proof(0, 5) or [[1]]) == [] && (t.consistency_proof(5, 5) or [[1]]) == [])
+}
+
+test "a tree is restored from the hashes of its entries" {
+    t = example()
+    back = HashTree.new()
+    for 0..t.len() { assert_eq(@back.append_hash(t.entry_hash(it) or []) or -1, it) }
+    #assert(back == t && back != HashTree.new())
+    _ = @back.append([1]) or -1
+    #assert(back != t)
+}

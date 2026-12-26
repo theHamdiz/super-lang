@@ -1,0 +1,1566 @@
+//! std.core.regex — regular expressions that search in linear time
+//!
+//! Import with:
+//!   use std.core.regex
+//!
+//! Then:  re = compile("^[a-z]+[0-9]*$") or return
+//!        is_match(re, "abc42")           // true
+//!        match_text(re, "abc42")         // "abc42", the leftmost greedy match
+//!
+//!        date = compile("(?<year>\\d{4})-(\\d\\d)") or return
+//!        hit = captures(date, "on 2026-12") or return
+//!        hit.named("year")               // "2026", and so is hit.group(1)
+//!        replace_with(date, "2026-12", |m| => m.group(2) or "")      // "12"
+//!        replace_template(date, "2026-12", "$2/$\{year}") or ""      // "12/2026"
+//!
+//! | Written | Matches |
+//! |---|---|
+//! | `a` | the character itself; `\` before a character of `\^$.[]*+?(){}\|` makes it an ordinary one |
+//! | `.` | any character, a newline too |
+//! | `[abc]` `[a-z]` `[^0-9]` | one character of a set, or one that is not in it |
+//! | `\d` `\w` `\s` | a digit `0-9`, a word character `A-Za-z0-9_`, white space; `\D` `\W` `\S` the others |
+//! | `\t` `\n` `\r` `\f` `\v` `\x41` `\u00e9` | a character by its name or its code in hexadecimal digits |
+//! | `x*` `x+` `x?` | any number of `x`, at least one, at most one |
+//! | `x{3}` `x{2,}` `x{2,5}` | exactly three, at least two, two to five |
+//! | `ab\|cd` | one of several alternatives; the first that leads to a match counts |
+//! | `(ab)` | a group, for a quantifier or for alternatives; `captures` tells what it matched |
+//! | `(?<name>ab)` | the same with a name of `A-Za-z0-9_` that does not begin with a digit |
+//! | `(?:ab)` | a group that `captures` does not tell about |
+//! | `^` `$` | the start and the end of the text, at the start and the end of a pattern or alternative; elsewhere the characters |
+//! | `\b` `\B` | a place where a word begins or ends, and any other place |
+//!
+//! Inside a class the escapes work as outside, other characters stand for themselves, and a `-` that has
+//! no character on one side is a dash. A class ends at the first `]` that is not escaped. Ranges follow
+//! character codes.
+//!
+//! A quantifier takes as much as it can. Of a repeated group that can also match nothing, as in `(a?|b)*`,
+//! it is not specified how much it takes where there is a choice. What this engine cannot do is refused by
+//! `compile`, never read as something else: matching again what a group matched (`\1`), looking ahead or
+//! behind (`(?=…)`), quantifiers that take as little as they can (`x*?`), and unknown escapes.
+//!
+//! Groups have the numbers 1, 2, … in the order of their `(`; group 0 is the whole match. A group that is
+//! repeated tells what it matched last. A group that took no part has no text, which is not the same as `""`.
+//!
+//! A search follows all possible matches at once, one character of the text after the other. Its time
+//! grows with the length of the text times the size of the pattern, whatever both look like: no text can
+//! make a pattern hang. `count_matches` and `replace_all` make one search for every match. What the groups
+//! matched is worked out in a second pass over the match alone, and only by the functions that tell it. Its
+//! time grows with the length of the match times the size of the pattern times the number of groups.
+//!
+//! `compile` also notes the text that every match begins with, when there is one, and its first character
+//! (`Regex.first`). A search passes over the places without that text.
+//!
+//! Compared with `re` of Python (with the flags `ASCII` and `DOTALL`, and `\Z` for `$`) on 80,000 random
+//! patterns and texts, all matches but those of one pair were the same, and in 285 more a group differed:
+//!
+//! - A round of a repeated group that takes no character does not count here. `(a*)*` on `aa` has `aa` in
+//!   group 1, in Python `""` from one more round. In rare cases the match is a longer one for that reason.
+//!
+//! Other differences lie in what a search or a flag means, not in the patterns:
+//!
+//! - After an empty match the search goes on one character later. `re.finditer` first looks at the same place
+//!   for a match that is not empty: `|a` has two matches in `a` here, and three there.
+//! - The functions that replace leave empty matches alone; `re.sub` replaces them too.
+//! - `.` matches a newline too, `$` is only the very end, and `\d`, `\w`, `\s` and `\b` know ASCII alone.
+//!   Python does so only with the flags above.
+//! - `^` and `$` in the middle of a pattern are characters.
+//! - Names are written `(?<name>ab)`, not `(?P<name>ab)`.
+
+/// `RX_DIGITS` is `"0123456789"`.
++RX_DIGITS = "0123456789"
+/// `RX_WORD` is `"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"`.
++RX_WORD = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
+/// The most steps that a compiled pattern has. `(ab){500}` has 1000 and one for the end.
++RX_MAX_STEPS = 20000
+/// The largest number in `x{2,5}`.
++RX_MAX_REPEAT = 1000
+/// How deep groups can be nested.
++RX_MAX_DEPTH = 100
+
+// Steps of a compiled pattern. The first three take a character, the others do not.
+/// The character `xs`.
+#inline
+rx_char() : i64 => 0
+#inline
+rx_any() : i64 => 1
+/// One of the set at `xs` of the sets.
+#inline
+rx_set() : i64 => 2
+/// Go on at `xs` from here, or, second choice, at `ys` from here.
+#inline
+rx_fork() : i64 => 3
+/// Go on at `xs` from here.
+#inline
+rx_jump() : i64 => 4
+/// The start of the text.
+#inline
+rx_start() : i64 => 5
+/// The end of the text.
+#inline
+rx_end() : i64 => 6
+/// Where a word begins or ends.
+#inline
+rx_edge() : i64 => 7
+#inline
+rx_no_edge() : i64 => 8
+#inline
+rx_match() : i64 => 9
+/// The end of a repeated part: like a fork, back to its beginning or on.
+#inline
+rx_loop() : i64 => 10
+/// Here group `xs / 2 + 1` begins, or ends if `xs` is odd.
+#inline
+rx_mark() : i64 => 11
+/// How much of the text that every match begins with is noted.
+RX_MAX_LEAD = 64
+
+/// A set of characters: a bit for each code below 128, and pairs of first and last code above.
+RxSet = {
+    low: i64 = 0
+    high: i64 = 0
+    wide: [i64] = []
+    negate: bool = false
+
+    /// The set as `rx_set_has` reads it: `negate`, `low`, `high`, how many numbers `wide` has, and those.
+    numbers(self) : [i64] {
+        out = [self.negate ? 1 : 0, self.low, self.high, len(self.wide)]
+        for self.wide { @out.push(it) }
+        out
+    }
+
+    /// Add the codes `lo..=hi`. There are none when `lo` is greater.
+    add(@self, lo: i64, hi: i64) {
+        i = lo
+        while i <= hi && i < 128 {
+            if i < 64 { self.low = self.low | (1 << i) } else { self.high = self.high | (1 << (i - 64)) }
+            i += 1
+        }
+        if i <= hi {
+            @self.wide.push(i)
+            @self.wide.push(hi)
+        }
+    }
+
+    /// Add what the escape `\letter` stands for.
+    add_letter(@self, letter: str) {
+        named = RxSet.{}
+        if letter == "d" || letter == "D" { for RX_DIGITS { @named.add(host.sys_ord(it), host.sys_ord(it)) } }
+        if letter == "w" || letter == "W" { for RX_WORD { @named.add(host.sys_ord(it), host.sys_ord(it)) } }
+        if letter == "s" || letter == "S" {
+            @named.add(9, 13)
+            @named.add(32, 32)
+        }
+        if letter == "D" || letter == "W" || letter == "S" {
+            named.low = named.low ^ -1
+            named.high = named.high ^ -1
+            @self.wide.push(128)
+            @self.wide.push(1114111)
+        }
+        self.low = self.low | named.low
+        self.high = self.high | named.high
+    }
+}
+
+/// `Regex` is a compiled regular-expression pattern.
++Regex = {
+    /// The pattern. Defaults to `""`.
+    body: str = ""
+    /// Length of the pattern in characters, or -1 for `regex_none`. Defaults to `0`.
+    blen: i64 = 0
+    /// Can a match begin only at the start of the text? Defaults to `false`.
+    anchored: bool = false
+    /// Literal character every match must begin with, or "" when there is no such prefilter. Defaults to `""`.
+    first: str = ""
+    /// How many groups the pattern has that `captures` tells about. Defaults to `0`.
+    groups: i64 = 0
+    /// The name of each of these groups in order, or "" for one without a name. Defaults to `[]`.
+    names: [str] = []
+    // What `rx_program` makes of the pattern.
+    -program: [i64] = []
+    // The same with marks where groups begin and end. Without groups it is `program`.
+    -marked: [i64] = []
+}
+
+/// String length in characters.
++rx_len(s: str) : i64 => host.sys_str_len(s)
+
+/// Index of `c` inside `set`, or -1.
++rx_pos(set: str, c: str) : i64 {
+    for set {
+        if it == c { return index }
+    }
+    -1
+}
+
+/// Rx is space (`c`).
++rx_is_space(c: str) : bool => c == " " || c == "\t" || c == "\n" || c == "\r" || c == "\u{b}" || c == "\u{c}"
+
+// --- compile --------------------------------------------------------------
+
+/// The steps of a part of a pattern. Jumps are relative, so that steps can be copied.
+RxPart = {
+    ops: [i64] = []
+    xs: [i64] = []
+    ys: [i64] = []
+    /// How many of the steps are marks. They do not count towards the size of a pattern.
+    marks: i64 = 0
+    /// Can it match without a character?
+    empty: bool = true
+    /// Codes of the characters with which it always begins.
+    lead: [i64] = []
+    /// Does it match `lead` and nothing else?
+    exact: bool = true
+    /// Can it match only at the start of the text?
+    anchored: bool = false
+
+    step(@self, op: i64, x: i64, y: i64) {
+        @self.ops.push(op)
+        @self.xs.push(x)
+        @self.ys.push(y)
+        if op == rx_mark() { self.marks += 1 }
+    }
+
+    size(self) : i64 => len(self.ops) - self.marks
+
+    /// The same steps without marks.
+    unmarked(self) : RxPart {
+        // Where each step will be.
+        places = [0]
+        for self.ops { @places.push(places[index] + (it == rx_mark() ? 0 : 1)) }
+        out = RxPart{lead: self.lead}
+        for self.ops {
+            at = places[index]
+            x = self.xs[index]
+            y = self.ys[index]
+            if it == rx_mark() { continue }
+            if it == rx_fork() || it == rx_loop() { y = places[index + y] - at }
+            if it == rx_fork() || it == rx_loop() || it == rx_jump() { x = places[index + x] - at }
+            @out.step(it, x, y)
+        }
+        out
+    }
+
+    /// Note what `part` begins with, behind what is known already.
+    lead_on(@self, part: RxPart) {
+        self.lead = self.lead + part.lead
+        self.exact = part.exact
+        if len(self.lead) > RX_MAX_LEAD {
+            self.lead = self.lead[0..RX_MAX_LEAD]
+            self.exact = false
+        }
+    }
+
+    append(@self, part: RxPart) {
+        for part.ops { @self.step(it, part.xs[index], part.ys[index]) }
+    }
+}
+
+RxParser = {
+    chars: [str] = []
+    at: i64 = 0
+    /// The `numbers` of all sets, one behind the other.
+    sets: [i64] = []
+    depth: i64 = 0
+    names: [str] = []
+
+    /// The character at the place of reading, or "" at the end.
+    peek(self) : str => self.at < len(self.chars) ? self.chars[self.at] : ""
+
+    after(self, by: i64) : str => self.at + by < len(self.chars) ? self.chars[self.at + by] : ""
+
+    wrong(self, why: str) : str => "regex: {why} (character {self.at + 1})"
+
+    /// Alternatives up to the end of the group or the pattern.
+    choice(@self) : RxPart! {
+        parts = [@self.sequence() or err { fail err }]
+        while self.peek() == "|" {
+            self.at += 1
+            @parts.push(@self.sequence() or err { fail err })
+        }
+        if len(parts) == 1 { return parts[0] }
+        size, left = 0, -2
+        for parts {
+            size += it.size() + 2
+            left += len(it.ops) + 2
+        }
+        ensure size <= RX_MAX_STEPS else {
+            fail self.wrong("the pattern is too large")
+        }
+        out = RxPart{empty: false, lead: parts[0].lead, exact: parts.all(it.exact && it.lead == parts[0].lead), anchored: true}
+        for part in parts {
+            if index < len(parts) - 1 {
+                @out.step(rx_fork(), 1, len(part.ops) + 2)
+                @out.append(part)
+                left -= len(part.ops) + 2
+                @out.step(rx_jump(), left + 1, 0)
+            } else {
+                @out.append(part)
+            }
+            if part.empty { out.empty = true }
+            out.lead = out.lead[0..rx_common(out.lead, part.lead)]
+            if !part.anchored { out.anchored = false }
+        }
+        out
+    }
+
+    /// Atoms with their quantifiers, up to `|`, `)` or the end.
+    sequence(@self) : RxPart! {
+        out = RxPart{}
+        begin = self.at
+        while true {
+            c = self.peek()
+            if c == "" || c == "|" { break }
+            if c == ")" {
+                ensure self.depth > 0 else {
+                    fail self.wrong("`)` without `(`")
+                }
+                break
+            }
+            next = self.after(1)
+            op = rx_match()
+            if c == "^" && self.at == begin { op = rx_start() }
+            if c == "$" && (next == "" || next == "|" || (next == ")" && self.depth > 0)) { op = rx_end() }
+            if c == "\\" && next == "b" { op = rx_edge() }
+            if c == "\\" && next == "B" { op = rx_no_edge() }
+            if op != rx_match() {
+                self.at += op >= rx_edge() ? 2 : 1
+                if op == rx_start() { out.anchored = true }
+                @out.step(op, 0, 0)
+                continue
+            }
+            part = @self.atom() or err { fail err }
+            part = @self.repeated(part) or err { fail err }
+            ensure out.size() + part.size() < RX_MAX_STEPS else {
+                fail self.wrong("the pattern is too large")
+            }
+            if out.empty {
+                if !out.anchored { out.anchored = part.anchored }
+                out.empty = part.empty
+            }
+            if out.exact { @out.lead_on(part) }
+            @out.append(part)
+        }
+        out
+    }
+
+    atom(@self) : RxPart! {
+        c = self.peek()
+        if c == "*" || c == "+" || c == "?" || c == "\{" {
+            fail self.wrong("`{c}` has nothing to repeat")
+        }
+        if c == "(" { return @self.group() }
+        out = RxPart{empty: false, exact: false}
+        if c == "." {
+            self.at += 1
+            @out.step(rx_any(), 0, 0)
+            return out
+        }
+        letter = self.after(1)
+        if c == "[" || (c == "\\" && rx_is_class_letter(letter)) {
+            set = RxSet{}
+            if c == "[" {
+                set = @self.class() or err { fail err }
+            } else {
+                @set.add_letter(letter)
+                self.at += 2
+            }
+            @out.step(rx_set(), len(self.sets), 0)
+            self.sets = self.sets + set.numbers()
+            return out
+        }
+        code = @self.character() or err { fail err }
+        out.lead = [code]
+        out.exact = true
+        @out.step(rx_char(), code, 0)
+        out
+    }
+
+    group(@self) : RxPart! {
+        ensure self.depth < RX_MAX_DEPTH else {
+            fail self.wrong("groups are nested too deep")
+        }
+        open = self.at
+        self.at += 1
+        number = 0
+        if self.peek() == "?" && self.after(1) == ":" {
+            self.at += 2
+        } else {
+            name = @self.group_name() or err { fail err }
+            @self.names.push(name)
+            number = len(self.names)
+        }
+        self.depth += 1
+        out = @self.choice() or err { fail err }
+        self.depth -= 1
+        if number > 0 {
+            inner = out
+            out = RxPart{empty: inner.empty, lead: inner.lead, exact: inner.exact, anchored: inner.anchored}
+            @out.step(rx_mark(), number * 2 - 2, 0)
+            @out.append(inner)
+            @out.step(rx_mark(), number * 2 - 1, 0)
+        }
+        if self.peek() != ")" {
+            self.at = open
+            fail self.wrong("`(` without `)`")
+        }
+        self.at += 1
+        out
+    }
+
+    /// The name in `?<name>` behind a `(`, or "" without one.
+    group_name(@self) : str! {
+        if self.peek() != "?" { return "" }
+        ensure self.after(1) == "<" && self.after(2) != "=" && self.after(2) != "!" else {
+            fail self.wrong("of the groups that begin with `(?` only `(?:` and `(?<name>` are supported")
+        }
+        self.at += 2
+        name = ""
+        while rx_pos(RX_WORD, self.peek()) >= 0 {
+            name += self.peek()
+            self.at += 1
+        }
+        ensure name != "" && rx_pos(RX_DIGITS, name[0]) < 0 && self.peek() == ">" else {
+            fail self.wrong("the name of a group has letters, digits and `_`, no digit first, and a `>` behind it")
+        }
+        ensure !self.names.contains(name) else {
+            fail self.wrong("a second group with the name `{name}`")
+        }
+        self.at += 1
+        name
+    }
+
+    /// Code of one character, written as itself or with a backslash.
+    character(@self) : i64! {
+        c = self.peek()
+        self.at += 1
+        if c != "\\" { return host.sys_ord(c) }
+        e = self.peek()
+        self.at += 1
+        if e == "" {
+            self.at -= 2
+            fail self.wrong("a backslash at the end")
+        }
+        if e == "t" { return 9 }
+        if e == "n" { return 10 }
+        if e == "v" { return 11 }
+        if e == "f" { return 12 }
+        if e == "r" { return 13 }
+        if e == "x" || e == "u" {
+            code = 0
+            digits = e == "x" ? 2 : 4
+            for 0..digits {
+                digit = rx_pos("0123456789abcdef", rx_lower(self.peek()))
+                ensure digit >= 0 && self.peek() != "" else {
+                    fail self.wrong("`\\{e}` needs {digits} hexadecimal digits")
+                }
+                code = code * 16 + digit
+                self.at += 1
+            }
+            return code
+        }
+        if rx_pos(RX_WORD, e) >= 0 && e != "_" {
+            self.at -= 2
+            fail self.wrong("unknown escape `\\{e}`")
+        }
+        host.sys_ord(e)
+    }
+
+    class(@self) : RxSet! {
+        open = self.at
+        out = RxSet{}
+        self.at += 1
+        if self.peek() == "^" {
+            out.negate = true
+            self.at += 1
+        }
+        while self.peek() != "]" {
+            if self.peek() == "" || (self.peek() == "\\" && self.after(1) == "") {
+                self.at = open
+                fail self.wrong("`[` without `]`")
+            }
+            if self.peek() == "\\" && rx_is_class_letter(self.after(1)) {
+                @out.add_letter(self.after(1))
+                self.at += 2
+                continue
+            }
+            lo = @self.character() or err { fail err }
+            hi = lo
+            if self.peek() == "-" && self.after(1) != "]" && self.after(1) != "" {
+                self.at += 1
+                if self.peek() == "\\" && rx_is_class_letter(self.after(1)) {
+                    fail self.wrong("a range has to end with one character")
+                }
+                hi = @self.character() or err { fail err }
+            }
+            @out.add(lo, hi)
+        }
+        self.at += 1
+        out
+    }
+
+    /// The number at the place of reading, or -1.
+    number(@self) : i64 {
+        n = -1
+        while self.peek() != "" {
+            digit = rx_pos(RX_DIGITS, self.peek())
+            if digit < 0 { break }
+            // More digits do not make a number valid again that is too large.
+            n = n < 0 ? digit : (n > RX_MAX_REPEAT ? n : n * 10 + digit)
+            self.at += 1
+        }
+        n
+    }
+
+    /// `part` with the quantifier that follows it, if any.
+    repeated(@self, part: RxPart) : RxPart! {
+        c = self.peek()
+        least = 0
+        most = -1
+        open = self.at
+        if c == "*" || c == "+" || c == "?" {
+            self.at += 1
+            if c == "+" { least = 1 }
+            if c == "?" { most = 1 }
+        } else if c == "\{" {
+            self.at += 1
+            least = @self.number()
+            most = least
+            if self.peek() == "," {
+                self.at += 1
+                most = @self.number()
+            }
+            if least < 0 || self.peek() != "}" {
+                self.at = open
+                fail self.wrong("`\{` begins a repetition such as `\{2,5}`; for the character write `\\\{`")
+            }
+            self.at += 1
+            if least > RX_MAX_REPEAT || most > RX_MAX_REPEAT || (most >= 0 && most < least) {
+                self.at = open
+                fail self.wrong("a repetition goes from a smaller to a larger number, up to {RX_MAX_REPEAT}")
+            }
+        } else {
+            return part
+        }
+        next = self.peek()
+        if next == "?" || next == "+" { fail self.wrong("quantifiers always take as much as they can; `{next}` cannot change that") }
+        if next == "*" || next == "\{" { fail self.wrong("`{next}` repeats a repetition; put a group around it") }
+        ensure (most > least ? most : least + 1) * (part.size() + 2) <= RX_MAX_STEPS else {
+            fail self.wrong("the pattern is too large")
+        }
+        out = RxPart{empty: part.empty || least == 0, anchored: least > 0 && part.anchored}
+        for 0..least { if out.exact { @out.lead_on(part) } }
+        // What can come once more is not known to come, unless it is nothing.
+        if most != least && !(part.exact && part.lead == []) { out.exact = false }
+        for 0..(most < 0 && least > 0 ? least - 1 : least) { @out.append(part) }
+        if most < 0 {
+            // Once or more, and back. With no least number the way around it is the second choice.
+            if least == 0 { @out.step(rx_fork(), 1, len(part.ops) + 2) }
+            @out.append(part)
+            @out.step(rx_loop(), 0 - len(part.ops), 1)
+        } else {
+            // Each further one is optional, and only after the one before.
+            for least..most {
+                @out.step(rx_fork(), 1, (most - it) * (len(part.ops) + 1))
+                @out.append(part)
+            }
+        }
+        out
+    }
+}
+
+/// All that a search has to know as one list of numbers: how many steps there are, where the sets begin,
+/// how many codes every match begins with, three numbers for every step, the sets, and these codes.
+///
+/// Native code searches many times faster with one list than with several, of which some can be empty.
+rx_program(part: RxPart, sets: [i64]) : [i64] {
+    size = len(part.ops)
+    out = [size, 3 + size * 3, len(part.lead)]
+    for part.ops {
+        @out.push(it)
+        @out.push(part.xs[index])
+        @out.push(part.ys[index])
+    }
+    for sets { @out.push(it) }
+    for part.lead { @out.push(it) }
+    out
+}
+
+/// How many elements `a` and `b` have in common at the beginning.
+rx_common(a: [i64], b: [i64]) : i64 {
+    n = 0
+    while n < len(a) && n < len(b) && a[n] == b[n] { n += 1 }
+    n
+}
+
+rx_lower(c: str) : str => rx_pos("ABCDEF", c) >= 0 && c != "" ? "abcdef"[rx_pos("ABCDEF", c)] : c
+
+/// Does `\e` name a set of characters rather than `e` itself?
+rx_is_class_letter(e: str) : bool => e == "d" || e == "w" || e == "s" || e == "D" || e == "W" || e == "S"
+
+rx_parser(pattern: str) : RxParser {
+    chars: [str] = []
+    for pattern { @chars.push(it) }
+    RxParser{chars}
+}
+
+/// Compile the regular expression `pattern`, or fail and say what is wrong with it and where.
++compile(pattern: str) : Regex! {
+    p = rx_parser(pattern)
+    part = @p.choice() or err { fail err }
+    @part.step(rx_match(), 0, 0)
+    first = part.lead == [] ? "" : host.sys_chr(part.lead[0])
+    marked = rx_program(part, p.sets)
+    program = p.names == [] ? marked : rx_program(part.unmarked(), p.sets)
+    Regex.{
+        body: pattern, blen: rx_len(pattern), anchored: part.anchored, first, groups: len(p.names), names: p.names, program, marked
+    }
+}
+
+/// A `Regex` that matches nothing.
++regex_none() : Regex {
+    // One step, which waits for a character of an empty set.
+    program = rx_program(RxPart{ops: [rx_set()], xs: [0], ys: [0]}, RxSet{}.numbers())
+    Regex.{body: "", blen: -1, anchored: false, first: "", program, marked: program}
+}
+
+/// True when `pattern` is a pattern this engine can compile.
++is_valid(pattern: str) : bool {
+    re = compile(pattern) or regex_none()
+    re.blen >= 0
+}
+
+/// A pattern that matches exactly `text`: `text` with a backslash before every character that means
+/// something in a pattern.
++regex_escape(text: str) : str {
+    out = ""
+    for text {
+        if rx_pos("\\^$.[]*+?()\{}|", it) >= 0 { out += "\\" }
+        out += it
+    }
+    out
+}
+
+// --- atoms ------------------------------------------------------------------
+
+/// Does the class that begins at `pat[pi]` contain `c`?
++rx_class_has(pat: str, pi: i64, c: str) : bool => rx_atom_matches(pat, pi, c)
+
+/// Does the atom that begins at `pat[pi]`, such as `a`, `.`, `\d` or `[a-z]`, match the character `c`?
++rx_atom_matches(pat: str, pi: i64, c: str) : bool {
+    ensure rx_len(c) == 1 && pi >= 0 && pi < rx_len(pat) else { return false }
+    p = rx_parser(pat)
+    p.at = pi
+    part = @p.atom() or err { return false }
+    ensure len(part.ops) == 1 && part.ops[0] <= rx_set() else { return false }
+    rx_takes(rx_program(part, p.sets), 0, host.sys_ord(c))
+}
+
+// --- matcher ----------------------------------------------------------------
+
+/// Is `code` in the set whose `numbers` begin at `sets[at]`?
+rx_set_has(sets: [i64], at: i64, code: i64) : bool {
+    hit = false
+    if code < 64 {
+        hit = ((sets[at + 1] >> code) & 1) == 1
+    } else if code < 128 {
+        hit = ((sets[at + 2] >> (code - 64)) & 1) == 1
+    } else {
+        i = at + 4
+        end = i + sets[at + 3]
+        while i < end {
+            if code >= sets[i] && code <= sets[i + 1] { hit = true }
+            i += 2
+        }
+    }
+    hit != (sets[at] == 1)
+}
+
+/// Does step `pc` take the character `code`?
+#inline
+rx_takes(program: [i64], pc: i64, code: i64) : bool {
+    op = program[pc * 3 + 3]
+    x = program[pc * 3 + 4]
+    if op == rx_char() { return x == code }
+    op == rx_any() || rx_set_has(program, program[1] + x, code)
+}
+
+rx_is_word(code: i64) : bool => (code >= 97 && code <= 122) || (code >= 65 && code <= 90) || (code >= 48 && code <= 57) || code == 95
+
+/// Does what `op` asks for hold at `p` of the text of `n` characters that begins with `text`?
+#inline
+rx_holds(op: i64, text: [i64], p: i64, n: i64) : bool {
+    if op == rx_start() { return p == 0 }
+    if op == rx_end() { return p == n }
+    edge = (p > 0 && rx_is_word(text[p - 1])) != (p < n && rx_is_word(text[p]))
+    edge == (op == rx_edge())
+}
+
+/// The codes of the characters of `text`.
+rx_codes(text: str) : [i64] {
+    bytes: [i64] = host.sys_str_to_bytes(text)
+    // Without a character of several bytes the bytes are the codes.
+    if len(bytes) == rx_len(text) { return bytes }
+    codes: [i64] = []
+    i = 0
+    while i < len(bytes) {
+        b = bytes[i]
+        // The first byte tells how many follow, each with six bits.
+        more = b < 192 ? 0 : (b < 224 ? 1 : (b < 240 ? 2 : 3))
+        code = more == 0 ? b : b & (63 >> more)
+        for 1..more + 1 { code = (code << 6) | (bytes[i + it] & 63) }
+        @codes.push(code)
+        i += more + 1
+    }
+    codes
+}
+
+RxHit = {
+    /// First and next index of the match, or -1.
+    start: i64 = -1
+    end: i64 = -1
+    /// The end of what was given of the text came first.
+    more: bool = false
+}
+
+/// The first place from `p` on where the text of `n` characters that begins with `text` can have what every
+/// match begins with, or `n` if there is none.
+rx_seek(program: [i64], text: [i64], p: i64, n: i64) : i64 {
+    size = program[2]
+    lead = len(program) - size
+    first = program[lead]
+    given = len(text)
+    at = p
+    while at + size <= n {
+        while at < given && text[at] != first { at += 1 }
+        if at + size > n { break }
+        same = true
+        for 1..size {
+            if at + it < given && text[at + it] != program[lead + it] {
+                same = false
+                break
+            }
+        }
+        if same { return at }
+        at += 1
+    }
+    n
+}
+
+/// The leftmost match in `text` that starts at `from` or, if `search` is set, after it. Of the matches
+/// that start there it is the one with the first choice at every fork. With `any` it can be another one.
+///
+/// `text` holds codes, and can be the beginning of a text of `n` characters.
+///
+/// `slots` lists where all matches in progress wait for a character, best first, together with where
+/// each began. No two wait at the same step: the worse one could never win.
+rx_run(re: Regex, text: [i64], n: i64, from: i64, search: bool, any: bool) : RxHit {
+    ensure from >= 0 && from <= n && (from == 0 || !re.anchored) else { return RxHit{} }
+    hit = rx_scan(re.program, text, n, from, search && !re.anchored, any)
+    RxHit.{start: hit[0], end: hit[1], more: hit[2] == 1}
+}
+
+/// `rx_run` for a program: `[start, end, more]`.
+rx_scan(program: [i64], text: [i64], n: i64, from: i64, looking: bool, any: bool) : [i64] {
+    size = program[0]
+    led = program[2] > 0
+    given = len(text)
+    // Two lists of `size` places each, for this character and for the next one.
+    slots = [0; size * 2]
+    begins = [0; size * 2]
+    here = 0
+    there = size
+    count = 0
+    // Index at which a step was last reached.
+    seen = [-1; size]
+    later = [0; size + 1]
+    start = -1
+    end = -1
+    p = from
+    while true {
+        // An edge looks at the character that follows.
+        if p >= given && given < n { return [start, end, 1] }
+        made = 0
+        k = 0
+        while k <= count {
+            pc = 0
+            begin = p
+            if k < count {
+                pc = slots[here + k]
+                begin = begins[here + k]
+                k += 1
+                if !rx_takes(program, pc, text[p - 1]) { continue }
+                pc += 1
+            } else {
+                k += 1
+                if start >= 0 || (p > from && !looking) { break }
+                if led && rx_seek(program, text, p, p + program[2]) != p { break }
+            }
+            // Follow the steps that take no character, best choice first.
+            waiting = 0
+            while true {
+                op = program[pc * 3 + 3]
+                if op == rx_jump() {
+                    pc += program[pc * 3 + 4]
+                    continue
+                }
+                if seen[pc] != p {
+                    seen[pc] = p
+                    if op <= rx_set() {
+                        slots[there + made] = pc
+                        begins[there + made] = begin
+                        made += 1
+                    } else if op == rx_fork() || op == rx_loop() {
+                        later[waiting] = pc + program[pc * 3 + 5]
+                        waiting += 1
+                        pc += program[pc * 3 + 4]
+                        continue
+                    } else if op == rx_match() {
+                        start = begin
+                        end = p
+                        if any { return [start, end, 0] }
+                        // Everything that comes later is worse.
+                        k = count + 1
+                        break
+                    } else {
+                        if rx_holds(op, text, p, n) {
+                            pc += 1
+                            continue
+                        }
+                    }
+                } else if op == rx_loop() {
+                    // The repeated part took no character. Once more would do the same.
+                    pc += program[pc * 3 + 5]
+                    continue
+                }
+                if waiting == 0 { break }
+                waiting -= 1
+                pc = later[waiting]
+            }
+        }
+        t = here
+        here = there
+        there = t
+        count = made
+        if p >= n { break }
+        p += 1
+        if count == 0 {
+            if start >= 0 || !looking { break }
+            if led { p = rx_seek(program, text, p, n) }
+        }
+    }
+    [start, end, 0]
+}
+
+/// End index of a match starting exactly at `start`, or -1.
++match_end_at(re: Regex, text: str, start: i64) : i64 {
+    n = rx_len(text)
+    ensure start >= 0 && start <= n else { return -1 }
+    // Mostly only a few characters are looked at. The one before tells where a word begins.
+    base = start > 0 ? start - 1 : 0
+    size = 64
+    while true {
+        stop = base + size < n ? base + size : n
+        hit = rx_run(re, rx_codes(text[base..stop]), n - base, start - base, false, false)
+        if !hit.more { return hit.end < 0 ? -1 : hit.end + base }
+        size *= 4
+    }
+    -1
+}
+
+/// Start index of the leftmost match, or -1.
++find_first(re: Regex, text: str) : i64 {
+    codes = rx_codes(text)
+    rx_run(re, codes, len(codes), 0, true, false).start
+}
+
+/// True when `text` matches the pattern `re`.
++is_match(re: Regex, text: str) : bool {
+    codes = rx_codes(text)
+    rx_run(re, codes, len(codes), 0, true, true).start >= 0
+}
+
+/// Length of the leftmost match, or -1.
++match_len(re: Regex, text: str) : i64 {
+    codes = rx_codes(text)
+    hit = rx_run(re, codes, len(codes), 0, true, false)
+    hit.start < 0 ? -1 : hit.end - hit.start
+}
+
+/// Text of the leftmost match, or "".
++match_text(re: Regex, text: str) : str {
+    codes = rx_codes(text)
+    hit = rx_run(re, codes, len(codes), 0, true, false)
+    hit.start < 0 ? "" : text[hit.start..hit.end]
+}
+
+/// Number of non-overlapping matches (empty matches advance by one).
++count_matches(re: Regex, text: str) : i64 {
+    codes = rx_codes(text)
+    total = 0
+    at = 0
+    while at <= len(codes) {
+        hit = rx_run(re, codes, len(codes), at, true, false)
+        if hit.start < 0 { break }
+        total += 1
+        at = hit.end > hit.start ? hit.end : hit.end + 1
+    }
+    total
+}
+
+/// Replace every non-overlapping, non-empty match.
++replace_all(re: Regex, text: str, with: str) : str {
+    codes = rx_codes(text)
+    n = len(codes)
+    out = ""
+    // Up to here `text` is in `out`, as an index and as a number of bytes.
+    done = 0
+    done_bytes = 0
+    at = 0
+    while at < n {
+        hit = rx_run(re, codes, n, at, true, false)
+        if hit.start < 0 { break }
+        if hit.end > hit.start {
+            until = rx_skip_bytes(codes, done, hit.start, done_bytes)
+            out += host.sys_byte_slice(text, done_bytes, until)
+            out += with
+            done = hit.end
+            done_bytes = rx_skip_bytes(codes, hit.start, hit.end, until)
+            at = hit.end
+        } else {
+            at = hit.end + 1
+        }
+    }
+    out + host.sys_byte_slice(text, done_bytes, rx_skip_bytes(codes, done, n, done_bytes))
+}
+
+/// `bytes` and how many bytes the characters `codes[lo..hi]` take.
+rx_skip_bytes(codes: [i64], lo: i64, hi: i64, bytes: i64) : i64 {
+    total = bytes + hi - lo
+    for lo..hi {
+        c = codes[it]
+        if c >= 128 { total += c < 2048 ? 1 : (c < 65536 ? 2 : 3) }
+    }
+    total
+}
+
+// --- groups -----------------------------------------------------------------
+
+/// Where a group matched: the first character and the one behind the last.
++GroupSpan = {
+    start: i64
+    end: i64
+}
+
+/// A match and what its groups matched. Group 0 is the whole match.
++Captures: Display = {
+    /// Index of the first character of the match, and of the one behind the last.
+    start: i64
+    end: i64
+    /// The text of the match.
+    text: str
+    // Start and end of every group, or -1 twice for one that took no part.
+    -spans: [i64]
+    -names: [str]
+
+    display(self) : str => self.text
+
+    /// How many groups the pattern has, without group 0.
+    len(self) : i64 => len(self.names)
+
+    /// Where group `n` matched. `none` when it took no part, and when there is no such group.
+    span(self, n: i64) : GroupSpan? {
+        ensure n >= 0 && n <= len(self.names) && self.spans[n * 2] >= 0 else { return none }
+        GroupSpan{start: self.spans[n * 2], end: self.spans[n * 2 + 1]}
+    }
+
+    /// What group `n` matched. `none` when it took no part, and when there is no such group.
+    group(self, n: i64) : str? {
+        ensure n >= 0 && n <= len(self.names) && self.spans[n * 2] >= 0 else { return none }
+        self.text[self.spans[n * 2] - self.start..self.spans[n * 2 + 1] - self.start]
+    }
+
+    /// What the group with this name matched. `none` when it took no part, and when there is no such group.
+    named(self, name: str) : str? => self.group(rx_group_number(self.names, name))
+
+    /// What every group matched, in order and without group 0.
+    groups(self) : [str?] => (1..len(self.names) + 1).map(self.group(it))
+
+    /// `template` with what the groups matched, as in `replace_template`.
+    expand(self, template: str) : str! {
+        parts = rx_template(template, self.names) or err { fail err }
+        rx_fill(parts, self)
+    }
+}
+
+/// The number of the group with this name, or -1.
+rx_group_number(names: [str], name: str) : i64 {
+    for names { if it == name && name != "" { return index + 1 } }
+    -1
+}
+
+/// The start and the end of the match `start..end` and of its groups, or -1 twice for a group that took no
+/// part. `program` has the marks. The match was found without them, so that groups cost only those who ask.
+///
+/// It goes like `rx_scan`, with a note of the groups for every place that waits. Only a way that ends at
+/// `end` counts, and of these the first.
+rx_spans(program: [i64], text: [i64], start: i64, end: i64, groups: i64) : [i64] {
+    size = program[0]
+    n = len(text)
+    note = [-1; groups * 2 + 2]
+    note[0] = start
+    note[1] = end
+    if groups == 0 { return note }
+    wide = groups * 2
+    // The steps that wait for this character and for the next one, best first, each with its note behind it.
+    // The lists grow, because a long pattern with many groups mostly has few steps that wait.
+    here = [0; 1]
+    there = [0; 1]
+    count = 0
+    seen = [-1; size]
+    // What is left to do: go on at a step (and -1), or put a number back into the note (its place, the number).
+    later = [0; size * 2 + 2]
+    for start..end + 1 {
+        p = it
+        made = 0
+        for 0..(p == start ? 1 : count) {
+            pc = 0
+            if p > start {
+                at = it * (wide + 1)
+                pc = here[at]
+                if !rx_takes(program, pc, text[p - 1]) { continue }
+                for 0..wide { note[it + 2] = here[at + 1 + it] }
+                pc += 1
+            }
+            waiting = 0
+            while true {
+                op = program[pc * 3 + 3]
+                x = program[pc * 3 + 4]
+                if op == rx_jump() {
+                    pc += x
+                    continue
+                }
+                if seen[pc] != p {
+                    seen[pc] = p
+                    if op <= rx_set() {
+                        at = made * (wide + 1)
+                        while len(there) < at + wide + 1 { @there.push(0) }
+                        there[at] = pc
+                        for 0..wide { there[at + 1 + it] = note[it + 2] }
+                        made += 1
+                    } else if op == rx_fork() || op == rx_loop() {
+                        later[waiting * 2] = pc + program[pc * 3 + 5]
+                        later[waiting * 2 + 1] = -1
+                        waiting += 1
+                        pc += x
+                        continue
+                    } else if op == rx_mark() {
+                        later[waiting * 2] = note[x + 2]
+                        later[waiting * 2 + 1] = x + 2
+                        waiting += 1
+                        note[x + 2] = p
+                        pc += 1
+                        continue
+                    } else if op == rx_match() {
+                        if p == end { return note }
+                    } else if rx_holds(op, text, p, n) {
+                        pc += 1
+                        continue
+                    }
+                } else if op == rx_loop() {
+                    pc += program[pc * 3 + 5]
+                    continue
+                }
+                while waiting > 0 && later[waiting * 2 - 1] >= 0 {
+                    waiting -= 1
+                    note[later[waiting * 2 + 1]] = later[waiting * 2]
+                }
+                if waiting == 0 { break }
+                waiting -= 1
+                pc = later[waiting * 2]
+            }
+        }
+        here, there = there, here
+        count = made
+    }
+    note
+}
+
+rx_captures(re: Regex, codes: [i64], hit: RxHit, text: str) : Captures {
+    spans = rx_spans(re.marked, codes, hit.start, hit.end, re.groups)
+    Captures{start: hit.start, end: hit.end, text, spans, names: re.names}
+}
+
+/// The leftmost match in `text` with its groups, or `none`.
++captures(re: Regex, text: str) : Captures? {
+    codes = rx_codes(text)
+    hit = rx_run(re, codes, len(codes), 0, true, false)
+    if hit.start < 0 { return none }
+    from = rx_skip_bytes(codes, 0, hit.start, 0)
+    rx_captures(re, codes, hit, host.sys_byte_slice(text, from, rx_skip_bytes(codes, hit.start, hit.end, from)))
+}
+
+/// All matches that `count_matches` counts, with their groups.
++captures_all(re: Regex, text: str) : [Captures] {
+    codes = rx_codes(text)
+    out: [Captures] = []
+    // Up to here `text` was gone through, as an index and as a number of bytes.
+    done, done_bytes = 0, 0
+    at = 0
+    while at <= len(codes) {
+        hit = rx_run(re, codes, len(codes), at, true, false)
+        if hit.start < 0 { break }
+        from = rx_skip_bytes(codes, done, hit.start, done_bytes)
+        done = hit.end
+        done_bytes = rx_skip_bytes(codes, hit.start, hit.end, from)
+        @out.push(rx_captures(re, codes, hit, host.sys_byte_slice(text, from, done_bytes)))
+        at = hit.end > hit.start ? hit.end : hit.end + 1
+    }
+    out
+}
+
+/// Replace every match that `replace_all` replaces, which are those that are not empty, by what `with` gives
+/// for it: `replace_with(re, text, |m| => "<{m}>")`.
++replace_with(re: Regex, text: str, with: Fn[Captures, str]) : str {
+    codes = rx_codes(text)
+    n = len(codes)
+    out = ""
+    done, done_bytes = 0, 0
+    at = 0
+    while at < n {
+        hit = rx_run(re, codes, n, at, true, false)
+        if hit.start < 0 { break }
+        at = hit.end
+        if hit.end == hit.start {
+            at += 1
+            continue
+        }
+        until = rx_skip_bytes(codes, done, hit.start, done_bytes)
+        out += host.sys_byte_slice(text, done_bytes, until)
+        done = hit.end
+        done_bytes = rx_skip_bytes(codes, hit.start, hit.end, until)
+        out += with(rx_captures(re, codes, hit, host.sys_byte_slice(text, until, done_bytes)))
+    }
+    out + host.sys_byte_slice(text, done_bytes, rx_skip_bytes(codes, done, n, done_bytes))
+}
+
+/// Replace every match that is not empty by `template`, in which `$1` and `$\{name}` stand for what a group
+/// matched, or for nothing when it took no part. `$0` is the whole match, `$\{1}` is `$1` in front of a digit,
+/// and `$$` is a dollar sign. In a text literal, `{` needs a backslash: `"$\{name}"`.
+///
+/// Fails when the pattern has no such group, and for a `$` that means none of this. `replace_all` takes its
+/// text as it is, dollar signs too.
++replace_template(re: Regex, text: str, template: str) : str! {
+    parts = rx_template(template, re.names) or err { fail err }
+    replace_with(re, text, |m| => rx_fill(parts, m))
+}
+
+/// A piece of a template: a text, and the number of the group behind it, or -1 at the end.
+RxPiece = {
+    text: str
+    group: i64 = -1
+}
+
+rx_template(template: str, names: [str]) : [RxPiece]! {
+    out: [RxPiece] = []
+    chars: [str] = []
+    for template { @chars.push(it) }
+    text = ""
+    i = 0
+    while i < len(chars) {
+        if chars[i] != "$" {
+            text += chars[i]
+            i += 1
+            continue
+        }
+        next = i + 1 < len(chars) ? chars[i + 1] : ""
+        if next == "$" {
+            text += "$"
+            i += 2
+            continue
+        }
+        braced = next == "\{"
+        begin = i + (braced ? 2 : 1)
+        end = begin
+        while end < len(chars) && rx_pos(braced ? RX_WORD : RX_DIGITS, chars[end]) >= 0 { end += 1 }
+        ensure end > begin && (!braced || (end < len(chars) && chars[end] == "}")) else {
+            fail "regex: `$` begins a group such as `$1` or `$\{name}`; for a dollar sign write `$$` (character {i + 1} of the template)"
+        }
+        name = chars[begin..end].join("")
+        number = rx_pos(RX_DIGITS, name[0]) >= 0 ? rx_number(name) : rx_group_number(names, name)
+        ensure number >= 0 && number <= len(names) else {
+            fail "regex: the pattern has no group `{name}` (character {i + 1} of the template)"
+        }
+        @out.push(RxPiece{text, group: number})
+        text = ""
+        i = braced ? end + 1 : end
+    }
+    @out.push(RxPiece{text})
+    out
+}
+
+/// The number that `digits` writes, or -1 when something else is among them or it is too large.
+rx_number(digits: str) : i64 {
+    n = 0
+    for digits {
+        digit = rx_pos(RX_DIGITS, it)
+        if digit < 0 || n > 100000000 { return -1 }
+        n = n * 10 + digit
+    }
+    n
+}
+
+rx_fill(parts: [RxPiece], m: Captures) : str {
+    out = ""
+    for parts { out += it.text + (m.group(it.group) or "") }
+    out
+}
+
+// --- tests --------------------------------------------------------------------
+
+/// Test that literal patterns match as substrings.
+test "literal patterns match as substrings" {
+    re = compile("super") or regex_none()
+    #assert(is_match(re, "i love super lang"))
+    #assert(!(is_match(re, "i love go")))
+    assert_eq(find_first(re, "i love super"), 7)
+}
+
+/// Test that dot and star.
+test "dot and star" {
+    re = compile("a.c") or regex_none()
+    #assert(is_match(re, "xxabcxx"))
+    #assert(!(is_match(re, "ac")))
+    re2 = compile("ab*c") or regex_none()
+    #assert(is_match(re2, "ac"))
+    #assert(is_match(re2, "abbbc"))
+    #assert(!(is_match(re2, "adc")))
+}
+
+/// Test that plus and question.
+test "plus and question" {
+    plus = compile("ab+c") or regex_none()
+    #assert(!(is_match(plus, "ac")))
+    #assert(is_match(plus, "abc"))
+    opt = compile("colou?r") or regex_none()
+    #assert(is_match(opt, "color"))
+    #assert(is_match(opt, "colour"))
+    #assert(!(is_match(opt, "colouur")))
+}
+
+/// Test that anchors.
+test "anchors" {
+    re = compile("^abc$") or regex_none()
+    #assert(is_match(re, "abc"))
+    #assert(!(is_match(re, "xabc")))
+    #assert(!(is_match(re, "abcx")))
+    start = compile("^ab") or regex_none()
+    #assert(is_match(start, "abz"))
+    #assert(!(is_match(start, "zab")))
+    tail = compile("ab$") or regex_none()
+    #assert(is_match(tail, "zab"))
+    #assert(!(is_match(tail, "abz")))
+}
+
+/// Test that character classes and ranges.
+test "character classes and ranges" {
+    re = compile("^[a-c]+$") or regex_none()
+    #assert(is_match(re, "abcabc"))
+    #assert(!(is_match(re, "abd")))
+    neg = compile("^[^0-9]+$") or regex_none()
+    #assert(is_match(neg, "abc"))
+    #assert(!(is_match(neg, "ab1")))
+    mixed = compile("^[xz0-2]+$") or regex_none()
+    #assert(is_match(mixed, "x1z0"))
+    #assert(!(is_match(mixed, "x3")))
+}
+
+/// Test that escapes d w s and literal dot.
+test "escapes d w s and literal dot" {
+    ident = compile("^\\w+$") or regex_none()
+    #assert(is_match(ident, "user_42"))
+    #assert(!(is_match(ident, "user-42")))
+    num = compile("^\\d+\\.\\d+$") or regex_none()
+    #assert(is_match(num, "3.14"))
+    #assert(!(is_match(num, "314")))
+    #assert(!(is_match(num, "3x14")))
+    sp = compile("a\\sb") or regex_none()
+    #assert(is_match(sp, "a b"))
+    #assert(!(is_match(sp, "ab")))
+}
+
+/// Test that greedy match with backtracking.
+test "greedy match with backtracking" {
+    re = compile("a.*b") or regex_none()
+    assert_eq(match_text(re, "xxaYYbZZbQ"), "aYYbZZb")
+    assert_eq(match_len(re, "xxaYYbZZbQ"), 7)
+    assert_eq(match_text(re, "nothing"), "")
+    assert_eq(match_len(re, "nothing"), -1)
+    tail = compile("\\d+x") or regex_none()
+    assert_eq(match_text(tail, "id 1234x!"), "1234x")
+}
+
+/// Test that a class ends at its bracket and holds quantifiers, brackets and escapes.
+test "class contents are plain characters" {
+    ab = compile("^[ab]cd$") or regex_none()
+    #assert(is_match(ab, "acd"))
+    #assert(!is_match(ab, "ccd"))
+    ops = compile("^[*+/-]+$") or regex_none()
+    #assert(is_match(ops, "+-*/"))
+    #assert(!is_match(ops, ","))
+    brackets = compile("^[[\\]]+$") or regex_none()
+    #assert(is_match(brackets, "[]"))
+    #assert(!is_match(brackets, "\\"))
+    set = compile("^[\\d.]+$") or regex_none()
+    #assert(is_match(set, "3.14"))
+    #assert(!is_match(set, "d"))
+    accents = compile("^[à-ü]+$") or regex_none()
+    #assert(is_match(accents, "éö"))
+    quote = compile("[ -/]") or regex_none()
+    #assert(is_match(quote, "\""))
+    #assert(!is_valid("[ab\\]"))
+}
+
+/// Test that count_matches and replace_all.
+test "count_matches and replace_all" {
+    digits = compile("\\d+") or regex_none()
+    assert_eq(count_matches(digits, "a1b22c333"), 3)
+    assert_eq(count_matches(digits, "abc"), 0)
+    assert_eq(replace_all(digits, "a1b22c333", "#"), "a#b#c#")
+    vowels = compile("[aeiou]") or regex_none()
+    assert_eq(replace_all(vowels, "banana", "_"), "b_n_n_")
+}
+
+/// Test that compile rejects malformed patterns.
+test "compile rejects malformed patterns" {
+    #assert(!(is_valid("[abc")))
+    #assert(!(is_valid("*a")))
+    #assert(!(is_valid("a\\")))
+    #assert(!(is_valid("a+*")))
+    #assert(is_valid("[a-z]+\\d*"))
+    #assert(is_valid(""))
+}
+
+/// Test that compile records the first-literal prefilter only when it is sound.
+test "first-literal prefilter is recorded only for required literals" {
+    assert_eq((compile("abc") or regex_none()).first, "a")
+    assert_eq((compile("^abc") or regex_none()).first, "a")
+    assert_eq((compile("a+b") or regex_none()).first, "a")
+    assert_eq((compile("a*b") or regex_none()).first, "")
+    assert_eq((compile("a?b") or regex_none()).first, "")
+    assert_eq((compile(".bc") or regex_none()).first, "")
+    assert_eq((compile("[ab]c") or regex_none()).first, "")
+    assert_eq((compile("\\dx") or regex_none()).first, "")
+    assert_eq((compile("\\wx") or regex_none()).first, "")
+    assert_eq((compile("\\sx") or regex_none()).first, "")
+    assert_eq((compile("\\.x") or regex_none()).first, ".")
+    assert_eq((compile("\\.*x") or regex_none()).first, "")
+    assert_eq((compile("$") or regex_none()).first, "")
+    assert_eq((compile("") or regex_none()).first, "")
+    assert_eq(regex_none().first, "")
+}
+
+/// Test that prefiltered scans give the same answers as unfiltered ones.
+test "prefilter preserves find, count and replace results" {
+    lit = compile("ab+c") or regex_none()
+    assert_eq(find_first(lit, "xxabbbcxx"), 2)
+    assert_eq(find_first(lit, "aabc"), 1)
+    assert_eq(find_first(lit, "ac abc"), 3)
+    assert_eq(find_first(lit, "nothing here"), -1)
+    assert_eq(find_first(lit, ""), -1)
+    assert_eq(count_matches(lit, "abc abbc ac abc"), 3)
+    assert_eq(replace_all(lit, "abc-abbc-ac", "#"), "#-#-ac")
+    dot = compile("\\.txt") or regex_none()
+    assert_eq(find_first(dot, "a.txt"), 1)
+    assert_eq(find_first(dot, "atxt"), -1)
+    assert_eq(count_matches(dot, "a.txt b.txt"), 2)
+    anch = compile("^ab") or regex_none()
+    assert_eq(find_first(anch, "abab"), 0)
+    assert_eq(find_first(anch, "xab"), -1)
+    assert_eq(count_matches(anch, "abab"), 1)
+    opt = compile("a*b") or regex_none()
+    assert_eq(find_first(opt, "xxb"), 2)
+    assert_eq(find_first(opt, "xaab"), 1)
+    tail = compile("x$") or regex_none()
+    assert_eq(find_first(tail, "xax"), 2)
+    assert_eq(find_first(tail, "xa"), -1)
+    first_only = compile("z") or regex_none()
+    assert_eq(count_matches(first_only, "zzz"), 3)
+    assert_eq(replace_all(first_only, "azbz", ""), "ab")
+}
+
+/// Test that class matching with the hoisted pattern length keeps range, negation and dash semantics.
+test "class matching with cached length" {
+    word = compile("[a-c][0-2]+") or regex_none()
+    assert_eq(match_text(word, "zz b12 c9"), "b12")
+    assert_eq(find_first(word, "d1 a0"), 3)
+    neg = compile("[^a-c]+") or regex_none()
+    assert_eq(match_text(neg, "abxyzc"), "xyz")
+    dash = compile("[-9]+") or regex_none()
+    assert_eq(match_text(dash, "ab-9-c"), "-9-")
+    big = compile("[a-zA-Z0-9]+") or regex_none()
+    assert_eq(match_text(big, "!!Hello42!!"), "Hello42")
+    #assert(rx_class_has("[a-c]", 0, "b"))
+    #assert(!(rx_class_has("[a-c]", 0, "d")))
+    #assert(rx_atom_matches("[x-z]", 0, "y"))
+    #assert(rx_atom_matches("\\d", 0, "7"))
+    assert_eq(rx_pos("abc", "c"), 2)
+    assert_eq(rx_pos("abc", "z"), -1)
+    assert_eq(rx_pos("", "a"), -1)
+}
+
+test "groups, alternatives and counted repetition" {
+    re = compile("^(ab|cd){2,3}(?:-(x|yy))?$") or regex_none()
+    for ["abcd", "cdcdab", "abab-x", "cdab-yy"] { #assert(is_match(re, it)) }
+    for ["ab", "abcdabcd", "abab-", "abab-xy", "abc", ""] { #assert(!is_match(re, it)) }
+    date = compile("\\d{4}-\\d{2}-\\d{2}") or regex_none()
+    assert_eq(match_text(date, "on 2026-12-24, at 5"), "2026-12-24")
+    assert_eq(match_text(compile("a{2,}") or regex_none(), "abaaab"), "aaa")
+    assert_eq(match_text(compile("a{0}b") or regex_none(), "ab"), "b")
+    // The first alternative that leads to a match counts, not the longest one.
+    assert_eq(match_text(compile("a|ab") or regex_none(), "ab"), "a")
+    assert_eq(match_text(compile("(a|ab)$") or regex_none(), "ab"), "ab")
+    assert_eq(match_text(compile("^a|b$") or regex_none(), "ba b"), "b")
+    assert_eq(find_first(compile("^a|b") or regex_none(), "ca b"), 3)
+    assert_eq(match_text(compile("(a*)*b") or regex_none(), "xaab"), "aab")
+    assert_eq(match_text(compile("(|.)+-") or regex_none(), "ab-c-"), "ab-")
+}
+
+test "escapes name characters, sets and word edges" {
+    assert_eq(match_text(compile("\\x41\\u00e9\\t") or regex_none(), "-Aé\t-"), "Aé\t")
+    assert_eq(match_text(compile("\\D+") or regex_none(), "12ab€3"), "ab€")
+    assert_eq(match_text(compile("[^\\W\\d]+") or regex_none(), "1-ab_2"), "ab_")
+    assert_eq(match_text(compile("[\\Sé]+") or regex_none(), " aé "), "aé")
+    word = compile("\\bcat\\b") or regex_none()
+    assert_eq(find_first(word, "concat cat"), 7)
+    assert_eq(match_end_at(word, "a cat", 2), 5)
+    assert_eq(match_end_at(word, "acat", 1), -1)
+    assert_eq(find_first(compile("\\Bcat") or regex_none(), "cat concat"), 7)
+    #assert(is_match(compile("a\\nb") or regex_none(), "a\nb"))
+}
+
+test "what cannot be done is refused with a reason" {
+    for ["(a", "a)", "(?=a)", "a*?", "a++", "a{2}{3}", "a{", "{2}", "a{3,2}", "a{1001}", "a{,3}", "\\1", "\\q", "\\x4", "[\\b]", "[a-\\d]", "(*a)", "|*", "((a{1000}){1000}){9}"] {
+        #assert(!is_valid(it))
+    }
+    why = ""
+    _ = compile("ab(c") or err {
+        why = err
+        regex_none()
+    }
+    assert_eq(why, "regex: `(` without `)` (character 3)")
+    deep = ""
+    for 0..100000 { deep += "(" }
+    #assert(!is_valid(deep))
+    #assert(!is_match(regex_none(), "") && count_matches(regex_none(), "ab") == 0 && replace_all(regex_none(), "ab", "x") == "ab")
+}
+
+test "a pattern of many choices takes no longer than others" {
+    text = ""
+    for 0..3000 { text += "a" }
+    start = host.sys_mono_ns()
+    for ["(a+)+$b", "(a|a)*c", "(a|aa)+c", "a*a*a*a*a*a*c", "(a?){30}a{30}c", "(.*)(.*)(.*)=c"] {
+        #assert(!is_match(compile(it) or regex_none(), text))
+    }
+    #assert(host.sys_mono_ns() - start < 20000000000)
+}
+
+test "replacing keeps characters of every size" {
+    re = compile("[é€]|b+") or regex_none()
+    assert_eq(replace_all(re, "aé€😀bb€zß", "-"), "a--😀--zß")
+}
+
+test "an escaped text is an ordinary one" {
+    text = "f(x) = [a|b]* + \{c}? ^$.\\"
+    re = compile("^" + regex_escape(text) + "$") or regex_none()
+    #assert(is_match(re, text))
+    assert_eq(regex_escape("a.b"), "a\\.b")
+}
+
+test "captures tells what the groups matched" {
+    date = compile("(?<year>\\d{4})-(\\d\\d)(?:-(?<day>\\d\\d))?") or regex_none()
+    assert_eq(date.groups, 3)
+    assert_eq(date.names, ["year", "", "day"])
+    m = captures(date, "é 2026-12, 2027-01-02") or panic "no match"
+    assert_eq("{m} {m.start} {m.end} {m.len()}", "2026-12 2 9 3")
+    assert_eq(m.group(0) or "", "2026-12")
+    assert_eq(m.named("year") or "", "2026")
+    assert_eq(m.groups(), ["2026", "12", none])
+    assert_eq(m.span(2), GroupSpan{start: 7, end: 9})
+    #assert(m.group(3) == none && m.span(3) == none && m.named("day") == none)
+    #assert(m.group(4) == none && m.group(-1) == none && m.named("month") == none && m.named("") == none)
+    last = captures_all(date, "é 2026-12, 2027-01-02")[1]
+    assert_eq(last.named("day") or "", "02")
+    #assert(captures(date, "2026") == none && captures(regex_none(), "") == none)
+    // A group that matched nothing is not one that took no part.
+    assert_eq((captures(compile("(a?)b") or regex_none(), "b") or m).group(1), "")
+}
+
+test "a repeated group tells what it matched last" {
+    last = |pattern, text| => (captures(compile(pattern) or regex_none(), text) or panic "no match").groups()
+    assert_eq(last("(a|b)*", "abab"), ["b"])
+    assert_eq(last("(?:(a)|b)*", "ab"), ["a"])
+    assert_eq(last("(\\w){3}", "abcd"), ["c"])
+    assert_eq(last("((a)|(b)){2}", "ab"), ["b", "a", "b"])
+    assert_eq(last("(a*)*b", "aab"), ["aa"])
+    assert_eq(last("(a*)*", "b"), [""])
+    assert_eq(last("(a)|(ab)", "ab"), ["a", none])
+    assert_eq(last("(a|ab)(c|bcd)(d*)", "abcd"), ["a", "bcd", ""])
+    assert_eq(last("()\\b(a)\\b$", "b a"), ["", "a"])
+}
+
+test "names of groups" {
+    for ["(?<>a)", "(?<1a>a)", "(?<a-b>a)", "(?<a", "(?<a>a", "(?<a>a)(?<a>b)", "(?<=a)", "(?<!a)", "(?P<a>a)", "(?a)"] { #assert(!is_valid(it)) }
+    re = compile("(?<_a1>x)(?<B>y)(z)") or regex_none()
+    assert_eq(re.names, ["_a1", "B", ""])
+    assert_eq((compile("(?<x>a)b") or regex_none()).first, "a")
+}
+
+test "replacing by a function" {
+    pair = compile("(\\w+)=(\\w*)") or regex_none()
+    swapped = pair.replace_with("a=1, é=2, b=", |m| => "{m.group(2) or \"?\"}={m.group(1) or \"?\"}")
+    assert_eq(swapped, "1=a, é=2, =b")
+    count = shared 0
+    numbered = replace_with(pair, "a=1 b=2", |m| {
+        n = @count += 1
+        "{n}{m}"
+    })
+    assert_eq(numbered, "1a=1 2b=2")
+    assert_eq(replace_with(compile("x*") or regex_none(), "axxb", |_| => "-"), "a-b")
+    assert_eq(replace_with(pair, "", |m| => m.text), "")
+}
+
+test "replacing by a template" {
+    pair = compile("(?<key>\\w+)=(\\w*)(!)?") or regex_none()
+    assert_eq(replace_template(pair, "a=1, b=2!", "$2=$\{key}$3") or "", "1=a, 2=b!")
+    assert_eq(replace_template(pair, "a=1", "$$1 $\{1}0 [$0] é") or "", "$1 a0 [a=1] é")
+    assert_eq(replace_all(pair, "a=1", "$1"), "$1")
+    for ["$", "a$", "$x", "$ 1", "$\{", "$\{}", "$\{key", "$\{key ", "$4", "$\{4}", "$\{no}", "$\{1x}", "$99999999999999999999"] {
+        #assert_err(replace_template(pair, "a=1", it))
+    }
+    #assert_err(replace_template(pair, "", "$7"), "regex: the pattern has no group `7` (character 1 of the template)")
+    m = captures(pair, "a=1") or panic "no match"
+    assert_eq(m.expand("<$key") or "failed", "failed")
+    assert_eq(m.expand("<$1>") or "", "<a>")
+}
+
+test "groups in a long match take time by its length" {
+    text = ""
+    for 0..20000 { text += "ab" }
+    start = host.sys_mono_ns()
+    m = captures(compile("(?:(a)|(b)|(a|b)+)*$") or regex_none(), text) or panic "no match"
+    assert_eq(m.span(2), GroupSpan{start: 39999, end: 40000})
+    #assert(host.sys_mono_ns() - start < 20000000000)
+}
+
+test "what every match begins with is found whole" {
+    code = compile("error: \\d+") or regex_none()
+    assert_eq(match_text(code, "err error error: x eerror: 42"), "error: 42")
+    assert_eq(find_first(code, "é error: 7"), 2)
+    assert_eq(find_first(code, "error:"), -1)
+    #assert(match_end_at(code, "error: 12", 0) == 9 && match_end_at(code, "error", 0) == -1)
+    twice = compile("(?:ab){2}c|abad") or regex_none()
+    assert_eq(match_text(twice, "abab abaabad"), "abad")
+    long = ""
+    for 0..200 { long += "ab" }
+    assert_eq(find_first(compile(long + "c") or regex_none(), "ab" + long + "c"), 2)
+}

@@ -1,0 +1,223 @@
+//! Laws for `std.net.ws`: framing (RFC 6455 section 5), the handshake and rooms.
+
+law_bytes(xs: _) : _ {
+    out = []
+    for xs { out = host.sys_arr_push(out, it & 255) }
+    out
+}
+
+/// `n` bytes that differ from their neighbours.
+law_payload(n: i64) : _ {
+    out = host.sys_arr_new(n, 0)
+    for 0..n { out[it] = (it * 7 + it / 256) & 255 }
+    out
+}
+
+/// Section 5.2 written out: the frame for `payload`, masked with `key` unless that is empty.
+law_wire(b0: i64, payload: _, key: _) : _ {
+    n = host.sys_arr_len(payload)
+    mask = if host.sys_arr_len(key) == 4 { 128 } else { 0 }
+    out = [b0, mask + n]
+    if n > 125 { out = [b0, mask + 126, n >> 8, n & 255] }
+    if n > 65535 { out = [b0, mask + 127, 0, 0, 0, 0, 0, n >> 16, (n >> 8) & 255, n & 255] }
+    for key { out = host.sys_arr_push(out, it) }
+    for payload {
+        v = it
+        if mask > 0 { v = v ^ key[index % 4] }
+        out = host.sys_arr_push(out, v)
+    }
+    out
+}
+
+law_bad() : WsFrame => WsFrame.{opcode: -1}
+
+/// A frame as text, so that two can be compared.
+law_show(f: WsFrame) : str => "{f.fin} {f.opcode} {f.masked} {f.payload}"
+
+#law("frames have the layout of RFC 6455 section 5.2 in every length class")
+ws_encode_layout(xs: _, key: i64, extra: i64) {
+    k = key & 4294967295
+    ensure k != 0 else { return }
+    bytes = [k >> 24, (k >> 16) & 255, (k >> 8) & 255, k & 255]
+    for [law_bytes(xs), law_payload(120 + (extra & 15))] {
+        f = ws_binary(it)
+        #assert((ws_encode(f, 0) or []) == law_wire(130, it, []))
+        #assert((ws_encode(f, key) or []) == law_wire(130, it, bytes))
+        f.fin = false
+        #assert((ws_encode(f, 0) or []) == law_wire(2, it, []))
+    }
+}
+
+#law("the length field changes its form at 126 and at 65536 bytes")
+ws_length_classes() {
+    sizes = [0, 1, 125, 126, 65535, 65536]
+    heads = [2, 2, 2, 4, 4, 10]
+    for sizes {
+        payload = law_payload(it)
+        wire = ws_encode(ws_binary(payload), 0) or []
+        #assert(host.sys_arr_len(wire) == heads[index] + it && ws_frame_size(wire) == heads[index] + it)
+        #assert(wire == law_wire(130, payload, []))
+        #assert((ws_decode(wire) or law_bad()).payload == payload)
+    }
+}
+
+#law("decode undoes encode")
+ws_round_trip(xs: _, text: str, key: i64) {
+    for [ws_binary(law_bytes(xs)), ws_text(text), ws_ping([1, 2, 3]), ws_close(1000, "bye")] {
+        f = it
+        back = ws_decode(ws_encode(f, key) or []) or law_bad()
+        f.masked = key != 0
+        #assert(law_show(back) == law_show(f))
+    }
+    #assert(ws_text_of(ws_decode(ws_encode(ws_text(text), key) or []) or law_bad()) == text)
+}
+
+#law("whatever decode accepts is written back as the same bytes: a frame has one form")
+ws_decode_is_canonical(b0: i64, b1: i64, xs: _) {
+    // Few enough payload bytes that short lengths fit.
+    wire = [b0 & 255, b1 & 143, 0, 5]
+    for law_bytes(xs) { wire = host.sys_arr_push(wire, it) }
+    for [wire, [130, 126 + (b1 & 129)] + wire, [b0 & 255, 126] + wire] {
+        f = ws_decode(it) or err { continue }
+        n = ws_frame_size(it)
+        key = 0
+        if f.masked {
+            at = if (it[1] & 127) == 126 { 4 } else { 2 }
+            key = (it[at] << 24) | (it[at + 1] << 16) | (it[at + 2] << 8) | it[at + 3]
+        }
+        if f.masked && key == 0 { continue }
+        #assert((ws_encode(f, key) or []) == it[0..n])
+    }
+}
+
+#law("a frame that is cut off anywhere is refused")
+ws_cut_off(xs: _, key: i64, cut: i64, long: bool) {
+    payload = if long { law_payload(130) } else { law_bytes(xs) }
+    wire = ws_encode(ws_binary(payload), key) or []
+    ensure cut >= 0 && cut < host.sys_arr_len(wire) else { return }
+    #assert((ws_decode(wire[0..cut]) or law_bad()).opcode == -1)
+}
+
+#law("reserved bits, unknown opcodes and long or split control frames are faults, and nothing else")
+ws_header_rules(b0: i64, len7: i64) {
+    ensure b0 >= 0 && b0 < 256 && len7 >= 0 && len7 < 128 else { return }
+    op = b0 & 15
+    known = op == 0 || op == 1 || op == 2 || op == 8 || op == 9 || op == 10
+    split_control = op >= 8 && (b0 >> 7) == 0
+    fine = known && ((b0 >> 4) & 7) == 0 && !split_control && !(op >= 8 && len7 > 125)
+    #assert((ws_header_fault(b0, len7) == 0) == fine)
+}
+
+#law("a length field is accepted only in its shortest form")
+ws_minimal_lengths(size: i64) {
+    ensure size >= 0 else { return }
+    // 126 announces two bytes, 127 eight; without them a length is at most 125.
+    #assert(ws_length_minimal(126, size) == (size > 125))
+    #assert(ws_length_minimal(127, size) == (size > 65535))
+}
+
+#law("control frames hold 125 bytes and are never split")
+ws_control_limits(n: i64, op: i64) {
+    ensure n >= 0 && n <= 200 && op >= 8 && op <= 10 else { return }
+    f = ws_frame(op, law_payload(n))
+    #assert(ws_is_control(f) && !ws_is_control(ws_text("x")))
+    #assert(((ws_encode(f, 0) or []) != []) == (n <= 125))
+    f.fin = false
+    #assert((ws_encode(f, 0) or []) == [])
+}
+
+#law("masking twice with the same key gives the bytes back, and both ways of masking agree")
+ws_mask_involution(xs: _, a: i64, b: i64) {
+    key = [a & 255, (a >> 8) & 255, b & 255, (b >> 8) & 255]
+    data = law_bytes(xs)
+    once = ws_unmask_words(data, key)
+    #assert(ws_unmask_words(once, key) == data)
+    for data { #assert(once[index] == (it ^ key[index % 4])) }
+    #assert(host.sys_str_to_bytes(ws_mask(data, key)) == once)
+    copy = data
+    ws_unmask_inplace(@copy, key)
+    #assert(copy == once)
+}
+
+#law("a close frame carries its code and as much of the reason as fits")
+ws_close_frame(code: i64, reason: str) {
+    ensure code >= 0 && code <= 65535 else { return }
+    f = ws_close(code, reason)
+    n = host.sys_arr_len(f.payload)
+    #assert(ws_close_code(f) == code && n <= WS_MAX_CONTROL_PAYLOAD)
+    kept = host.sys_bytes_to_str(f.payload[2..n])
+    #assert(host.sys_str_find(reason, kept) == 0)
+    if host.sys_byte_len(reason) <= 123 { #assert(kept == reason) } else { #assert(n > 121) }
+    #assert(ws_close_code(ws_frame(WS_CLOSE, f.payload[0..1])) == -1 && ws_close_code(ws_pong(f.payload)) == -1)
+}
+
+#law("a pong repeats its ping")
+ws_pong_repeats(xs: _) {
+    p = ws_pong_for(ws_ping(law_bytes(xs)))
+    #assert(p.opcode == 10 && p.fin && p.payload == law_bytes(xs))
+}
+
+#law("the accept digest is that of RFC 6455 section 1.3, and the reply carries it")
+ws_accept_vector() {
+    accept = ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==") or ""
+    #assert(accept == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+    reply = ws_upgrade_response("dGhlIHNhbXBsZSBub25jZQ==") or ""
+    #assert(ws_reply_ok(reply, accept) && !ws_reply_ok(reply, ws_accept_key("AAAAAAAAAAAAAAAAAAAAAA==") or ""))
+}
+
+#law("an upgrade needs each header, as a whole word in any case and place")
+ws_upgrade_headers(other: str, key: str) {
+    ensure host.sys_str_find(other, ",") < 0 && host.sys_str_find(to_lower(other), "upgrade") < 0 else { return }
+    k = "dGhlIHNhbXBsZSBub25jZQ=="
+    #assert(ws_check_upgrade("WebSocket", other + ", UPGRADE ", k, "13"))
+    #assert(ws_check_upgrade("websocket", "Upgrade," + other, k, "13"))
+    #assert(!ws_check_upgrade("websocket", other, k, "13") && !ws_check_upgrade("websocket", "x-upgrade", k, "13"))
+    #assert(!ws_check_upgrade("websockets", "upgrade", k, "13") && !ws_check_upgrade("", "upgrade", k, "13"))
+    #assert(!ws_check_upgrade("websocket", "upgrade", key + "=", "13") && !ws_check_upgrade("websocket", "upgrade", k, "12"))
+    #assert(!ws_check_upgrade("websocket", "upgrade", " " + k[1..24], "13") && !ws_check_upgrade("websocket", "upgrade", k[0..23], "13"))
+}
+
+#law("a room holds each client once, up to its capacity")
+ws_room_is_a_bounded_set(cap: i64, ops: _) {
+    ensure cap >= 1 && cap <= 6 else { return }
+    room = WsRoom.new(cap)
+    // The same operations on eight flags.
+    here = [false, false, false, false, false, false, false, false]
+    count = 0
+    for ops {
+        c = it & 7
+        if (it & 8) == 0 {
+            can = !here[c] && count < cap
+            #assert(@room.join(c) == can)
+            if can {
+                here[c] = true
+                count += 1
+            }
+        } else {
+            #assert(@room.leave(c) == here[c])
+            if here[c] {
+                here[c] = false
+                count -= 1
+            }
+        }
+    }
+    for 0..8 { #assert(room.has(it) == here[it]) }
+    ids = room.subscribers()
+    #assert(host.sys_arr_len(ids) == count)
+    for ids { #assert(here[it]) }
+}
+
+#law("a connection refuses to send a control frame the peer would reject, and sends nothing once closed")
+ws_conn_refuses(n: i64) {
+    ensure n >= 126 && n <= 1000 else { return }
+    c = WsConn.{fd: -1}
+    #assert((@c.send(WS_PING, law_payload(n)) or -1) == -1 && !c.closed)
+    done = WsConn.{fd: -1, closed: true}
+    #assert((@done.send_text("x") or -1) == -1 && !@done.close(1000, ""))
+}
+
+#law("ASCII characters keep their code, others count as a question mark")
+ws_ascii(b: i64) {
+    ensure b >= 0 && b < 1000 else { return }
+    #assert(ws_byte_of(ws_char_of(b)) == if b < 128 { b } else { 63 })
+}

@@ -1,0 +1,190 @@
+name: cross-platform
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  unix-tier1:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15-intel, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Frontend, PAL, and feature gates
+        run: |
+          cargo test -p super-frontend --lib --locked cfg
+          cargo test -p super-host --lib --locked platform_poller_reports_listener_readiness
+          cargo test -p super-cli --test cli --locked build_selects_cfg_items_from_pod_features
+      - name: C23 hello-world
+        run: |
+          cargo run -p super-cli --locked -- build examples/doc_hello/hello.sr --codegen-units single --out "$RUNNER_TEMP/super-hello"
+          "$RUNNER_TEMP/super-hello"
+      - name: Pod feature configurations
+        run: |
+          cargo build -p super-cli --locked
+          (cd examples/doc_features && ../../target/debug/super build)
+          (cd examples/doc_features && ../../target/debug/super build --all-features)
+          (cd examples/doc_features && ../../target/debug/super build --no-default-features)
+      - name: Installer rejects corrupt checksum
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          shellcheck install.sh scripts/test_install_checksum.sh
+          scripts/test_install_checksum.sh
+
+  linux-musl-tier1:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Native musl frontend, PAL, features, and C23 smoke
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src rust:1-alpine sh -euc '
+            apk add --no-cache bash build-base git perl pkgconf openssl-dev
+            git config --global --add safe.directory /src
+            cargo test -p super-frontend --lib --locked cfg
+            cargo test -p super-host --locked --lib --test http_kernel
+            cargo test -p super-runtime --locked --lib jit::
+            cargo test -p super-cli --test cli --locked build_selects_cfg_items_from_pod_features
+            cargo run -p super-cli --locked -- build examples/doc_hello/hello.sr \
+              --codegen-units single --out /tmp/super-hello
+            /tmp/super-hello
+            cargo build -p super-cli --locked
+            (cd examples/doc_features && ../../target/debug/super build)
+            (cd examples/doc_features && ../../target/debug/super build --all-features)
+            (cd examples/doc_features && ../../target/debug/super build --no-default-features)
+          '
+
+  windows-tier1:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Rust host and VM fallback
+        run: |
+          cargo check -p super-host --all-targets --locked
+          cargo test -p super-runtime --lib --locked unavailable_executable_memory_falls_back_to_vm
+          cargo test -p super-cli --test cli --locked build_selects_cfg_items_from_pod_features
+      - name: C23 hello-world
+        shell: pwsh
+        run: |
+          cargo run -p super-cli --locked -- build examples/doc_hello/hello.sr --codegen-units single --cc-bin clang --out "$env:RUNNER_TEMP\super-hello.exe"
+          & "$env:RUNNER_TEMP\super-hello.exe"
+      - name: C23 AOT TCP loopback (Winsock2)
+        shell: pwsh
+        run: |
+          cargo run -p super-cli --locked -- build examples/aot_tcp_echo/main.sr --codegen-units single --cc-bin clang --out "$env:RUNNER_TEMP\aot-tcp-echo.exe"
+          & "$env:RUNNER_TEMP\aot-tcp-echo.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Pod feature configurations
+        shell: pwsh
+        run: |
+          cargo build -p super-cli --locked
+          Push-Location examples/doc_features
+          ..\..\target\debug\super.exe build
+          ..\..\target\debug\super.exe build --all-features
+          ..\..\target\debug\super.exe build --no-default-features
+          Pop-Location
+      - name: PowerShell installer parses on 5.1+
+        shell: powershell
+        run: |
+          foreach ($script in @(".\install.ps1", ".\docs\install.ps1", ".\scripts\test_install_checksum.ps1")) {
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile(
+              (Resolve-Path $script), [ref]$null, [ref]$errors)
+            if ($errors.Count) { $errors | Out-String | Write-Error }
+          }
+          .\scripts\test_install_checksum.ps1
+
+  # Everything that does not need a tool of one system, on the system itself.
+  full-suites:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, macos-15-intel, macos-15, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      SUPER_STD: ${{ github.workspace }}/stdlib
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ runner.os == 'Windows' && 'x86_64-pc-windows-gnu' || '' }}
+      # On Windows, test the build that is released.
+      - name: Choose the target
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            echo "CARGO_BUILD_TARGET=x86_64-pc-windows-gnu" >> "$GITHUB_ENV"
+            echo "SUPER_BIN=${GITHUB_WORKSPACE//\\//}/target/x86_64-pc-windows-gnu/release/super" >> "$GITHUB_ENV"
+          else
+            echo "SUPER_BIN=$GITHUB_WORKSPACE/target/release/super" >> "$GITHUB_ENV"
+          fi
+      # The `openssl` of macOS cannot make the certificates of the tests.
+      - name: Use a current OpenSSL
+        if: runner.os == 'macOS'
+        run: echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
+      - name: Build
+        run: cargo build --release --locked -p super-cli -p super-rt
+      - name: HTTP kernel, databases, TLS and other host functions
+        if: ${{ !cancelled() }}
+        run: cargo test --release --locked -p super-host --no-fail-fast
+      - name: HTTP server, HTTPS, workers, restarts
+        if: ${{ !cancelled() }}
+        run: cargo test --release --locked -p super-cli --test http_server
+      - name: Workers use several cores
+        if: ${{ !cancelled() }}
+        run: cargo test --release --locked -p super-cli --test http_server workers_use_several_cores -- --ignored --nocapture
+      - name: JIT and backends
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test --release --locked -p super-runtime --lib
+          cargo test --release --locked -p super-cli --test jit
+      - name: Frontend, language server and command line
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test --release --locked --no-fail-fast -p super-frontend -p super-lsp || failed=1
+          cargo test --release --locked --no-fail-fast -p super-cli --test cli --test contracts --test verify_soundness --test verify_texts || failed=1
+          exit "${failed:-0}"
+      - name: Language, standard library, examples and pods
+        if: ${{ !cancelled() }}
+        timeout-minutes: 20
+        run: |
+          status=0
+          for part in crates/super-cli/tests/language stdlib examples pods; do
+            "$SUPER_BIN" test "$part" || status=1
+          done
+          exit $status
+      # Windows has its own C compiler setup, covered by the jobs above.
+      - name: Every example and benchmark program builds
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        timeout-minutes: 20
+        run: ./scripts/build_examples.sh
+      - name: The same language tests in native programs
+        if: ${{ !cancelled() }}
+        timeout-minutes: 20
+        run: |
+          "$SUPER_BIN" test --native crates/super-cli/tests/language
+
+  freebsd-tier2:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Native FreeBSD compile and smoke
+        uses: vmactions/freebsd-vm@v1
+        with:
+          prepare: pkg install -y rust
+          run: |
+            cargo test -p super-frontend --lib --locked cfg
+            cargo test -p super-host --locked --lib --test http_kernel
+            cargo test -p super-runtime --locked --lib jit::
+            cargo run -p super-cli --locked -- build examples/doc_hello/hello.sr --codegen-units single --out /tmp/super-hello
+            /tmp/super-hello

@@ -1,0 +1,374 @@
+//! supabase — tables, functions, auth and storage of a Supabase project, and its PostgreSQL
+//!
+//! Import with:
+//!   use supabase
+//!
+//!   sb = Supabase.{url: "https://xyzcompany.supabase.co", key: env_get_or("SUPABASE_KEY", "")}
+//!   rows = sb.rows(from("todos").eq("done", false).order("id", true).limit(20).select("id,title")) or err { return print(err) }
+//!   for rows { print("{it.id} {it.title}") }
+//!   sb.call(from("todos").insert([{title: "Ship"}])) or err { return print(err) }
+//!
+//!   db = supabase_open("postgresql://postgres.xyz:secret@aws-0-eu-central-1.pooler.supabase.com:6543/postgres", 8) or err { return print(err) }
+//!
+//! Queries and the methods named after an action answer an `SbRequest` and do nothing else; `call`
+//! performs one and answers the reply's text, `rows` answers its JSON as values. What a request may
+//! see and change is decided by the project's row level security, for the key or the signed-in user.
+//!
+//! `supabase_open` answers a `Pg` from `std.db.postgres`, for everything SQL. Realtime channels are not
+//! covered; `LISTEN` on a direct connection is the nearest thing.
+
+use std.core.collections
+use std.core.str
+use std.db.postgres
+use std.fmt.json
+use std.net.http
+use std.sys.env
+
+/// `Pg.open` for Supabase: over verified TLS, and without prepared statements on port 6543, whose
+/// pooler hands every transaction to a different session. That port has no LISTEN and no `session`
+/// settings either; use 5432 for those and for migrations.
++supabase_open(url: str, size: i64) : Pg! {
+    target = supabase_url(url) or err { fail err }
+    Pg.open(target, size)
+}
+
+/// `url` with the settings `supabase_open` adds.
++supabase_url(url: str) : str! {
+    u = host.sys_db_url(url, "postgres,postgresql") or err { fail "supabase: {err}" }
+    out = url
+    if (u.params["sslmode"] or "") == "" { out = sb_with(out, "sslmode=require") }
+    if u.port == 6543 && (u.params["statement_cache"] or "") == "" { out = sb_with(out, "statement_cache=0") }
+    out
+}
+
+sb_with(url: str, setting: str) : str => url + (contains(url, "?") ? "&" : "?") + setting
+
+/// A request that has not been sent.
++SbRequest = {
+    method: str = "GET"
+    /// From the project's url on, starting with `/`.
+    path: str = ""
+    /// Extra headers: name, value, name, value.
+    headers: _ = []
+    body: str = ""
+}
+
+/// A project, as seen with one key.
++Supabase = {
+    /// `https://<project>.supabase.co`.
+    url: str = ""
+    /// The anon (publishable) key, or the service role (secret) key, which ignores row level security
+    /// and must stay on servers.
+    key: str = ""
+    /// Access token of a signed-in user; requests are made as that user.
+    token: str = ""
+    timeout_ms: i64 = 30000
+    max_bytes: i64 = 67108864
+
+    /// This project as the user who owns `token`.
+    as_user(self, token: str) : Supabase {
+        sb = self
+        sb.token = token
+        sb
+    }
+
+    /// Header names and values of `req`, with the key.
+    headers(self, req: SbRequest) : _ {
+        out = ["apikey", self.key, "Authorization", "Bearer " + (self.token != "" ? self.token : self.key)]
+        for req.headers { out = arr_push(out, it) }
+        out
+    }
+
+    /// Perform `req`; answers the reply's text. Fails with the server's message when it refuses.
+    call(self, req: SbRequest) : str! => sb_call(self, req)
+
+    /// Perform `req`; answers its JSON as values, with a map for each row.
+    rows(self, req: SbRequest) : _! {
+        body = sb_call(self, req) or err { fail err }
+        ensure body != "" else { return [] }
+        host.sys_json_value(body)
+    }
+
+    /// Sign in with a password.
+    sign_in(self, email: str, password: str) : SbSession! {
+        body = sb_call(self, sb_json("/auth/v1/token?grant_type=password", {email, password})) or err { fail err }
+        sb_session(body)
+    }
+
+    /// Create a user. The session's tokens are empty when the project wants the address confirmed.
+    sign_up(self, email: str, password: str) : SbSession! {
+        body = sb_call(self, sb_json("/auth/v1/signup", {email, password})) or err { fail err }
+        sb_session(body)
+    }
+
+    /// A new session for a refresh token, which works once.
+    refresh(self, refresh_token: str) : SbSession! {
+        body = sb_call(self, sb_json("/auth/v1/token?grant_type=refresh_token", {refresh_token})) or err { fail err }
+        sb_session(body)
+    }
+
+    /// The user behind `token`, checked by the server: `{id, email, …}`.
+    user(self) : _! => self.rows(SbRequest.{method: "GET", path: "/auth/v1/user", headers: [], body: ""})
+
+    /// End the sessions of the user behind `token`.
+    sign_out(self) : bool! {
+        sb_call(self, SbRequest.{method: "POST", path: "/auth/v1/logout", headers: [], body: ""}) or err { fail err }
+        true
+    }
+
+    /// Where anyone can read a file of a public bucket.
+    public_url(self, bucket: str, path: str) : str => "{self.url}/storage/v1/object/public/{http_escape(bucket)}/{sb_path(path)}"
+}
+
+/// A signed-in user.
++SbSession = {
+    access_token: str = ""
+    refresh_token: str = ""
+    /// Seconds the access token lasts.
+    expires_in: i64 = 0
+    user_id: str = ""
+}
+
+sb_session(body: str) : SbSession! {
+    // Sign-up answers the user itself when there is no session yet.
+    user = json_get_raw_or(body, "user", body)
+    user_id = json_get_str(user, "id") or ""
+    ensure user_id != "" else { fail "supabase: the reply names no user" }
+    SbSession.{access_token: json_get_str(body, "access_token") or "", refresh_token: json_get_str(body, "refresh_token") or "", expires_in: json_get_int(body, "expires_in") or 0, user_id}
+}
+
+// --- tables and functions ----------------------------------------------------------------------------
+
+/// A query on one table or view. Filters add up: all of them must hold.
++SbQuery = {
+    table: str = ""
+    /// Name, value, name, value.
+    params: _ = []
+    filtered: bool = false
+
+    eq(self, col: str, v: _) : SbQuery => sb_filter(self, col, "eq.{v}")
+    neq(self, col: str, v: _) : SbQuery => sb_filter(self, col, "neq.{v}")
+    gt(self, col: str, v: _) : SbQuery => sb_filter(self, col, "gt.{v}")
+    gte(self, col: str, v: _) : SbQuery => sb_filter(self, col, "gte.{v}")
+    lt(self, col: str, v: _) : SbQuery => sb_filter(self, col, "lt.{v}")
+    lte(self, col: str, v: _) : SbQuery => sb_filter(self, col, "lte.{v}")
+
+    /// LIKE without regard to case; `*` stands for any text.
+    ilike(self, col: str, pattern: str) : SbQuery => sb_filter(self, col, "ilike.{pattern}")
+    is_null(self, col: str) : SbQuery => sb_filter(self, col, "is.null")
+    not_null(self, col: str) : SbQuery => sb_filter(self, col, "not.is.null")
+
+    /// One of `values`.
+    one_of(self, col: str, values: _) : SbQuery {
+        list = []
+        for values { list = arr_push(list, sb_quote("{it}")) }
+        joined = join(list, ",")
+        sb_filter(self, col, "in.({joined})")
+    }
+
+    order(self, col: str, ascending: bool) : SbQuery => sb_param(self, "order", ascending ? "{col}.asc" : "{col}.desc")
+    limit(self, n: i64) : SbQuery => sb_param(self, "limit", "{n}")
+    offset(self, n: i64) : SbQuery => sb_param(self, "offset", "{n}")
+
+    /// Read `cols`: `"*"`, `"id,name"`, or with related tables `"id,author(name)"`.
+    select(self, cols: str) : SbRequest => SbRequest.{method: "GET", path: sb_table_path(sb_param(self, "select", cols)), headers: [], body: ""}
+
+    /// Insert an array of maps; the reply holds the new rows.
+    insert(self, rows: _) : SbRequest => sb_write("POST", sb_table_path(self), rows, "return=representation")
+
+    /// Insert rows, or update the ones whose `key` columns exist already.
+    upsert(self, rows: _, key: str) : SbRequest => sb_write("POST", sb_table_path(sb_param(self, "on_conflict", key)), rows, "return=representation,resolution=merge-duplicates")
+
+    /// Change the rows that match; the reply holds them. Refused without a filter, because it would
+    /// change the whole table.
+    update(self, changes: _) : SbRequest! {
+        ensure self.filtered else { fail "supabase: `update` needs a filter" }
+        sb_write("PATCH", sb_table_path(self), changes, "return=representation")
+    }
+
+    /// Delete the rows that match; the reply holds them. Refused without a filter.
+    delete(self) : SbRequest! {
+        ensure self.filtered else { fail "supabase: `delete` needs a filter" }
+        SbRequest.{method: "DELETE", path: sb_table_path(self), headers: ["Prefer", "return=representation"], body: ""}
+    }
+}
+
+/// Start a query on `table`.
++from(table: str) : SbQuery => SbQuery.{table, params: [], filtered: false}
+
+/// Call a PostgreSQL function with a map of named arguments.
++rpc(name: str, args: _) : SbRequest => sb_json("/rest/v1/rpc/{http_escape(name)}", args)
+
+sb_param(q: SbQuery, name: str, v: str) : SbQuery => SbQuery.{table: q.table, params: arr_push(arr_push(q.params, name), v), filtered: q.filtered}
+
+sb_filter(q: SbQuery, col: str, test: str) : SbQuery {
+    out = sb_param(q, col, test)
+    out.filtered = true
+    out
+}
+
+/// `s` in double quotes, for a list.
+sb_quote(s: str) : str => "\"" + replace(replace(s, "\\", "\\\\"), "\"", "\\\"") + "\""
+
+sb_table_path(q: SbQuery) : str {
+    path = "/rest/v1/{http_escape(q.table)}"
+    len(q.params) == 0 ? path : path + "?" + build_query(q.params)
+}
+
+sb_write(method: str, path: str, body: _, prefer: str) : SbRequest => SbRequest.{method, path, headers: ["Content-Type", "application/json", "Prefer", prefer], body: json_encode(body)}
+
+sb_json(path: str, body: _) : SbRequest => SbRequest.{method: "POST", path, headers: ["Content-Type", "application/json"], body: json_encode(body)}
+
+// --- storage -----------------------------------------------------------------------------------------
+
+/// Create a bucket. A public one can be read by anyone who knows the url.
++create_bucket(name: str, public: bool) : SbRequest => sb_json("/storage/v1/bucket", {id: name, name, public})
+
+/// Store text as `path`, replacing what is there. Binary files need a client that sends bytes, which
+/// `std.net.http` does not do yet.
++upload_text(bucket: str, path: str, text: str, content_type: str) : SbRequest => SbRequest.{method: "POST", path: "/storage/v1/object/{http_escape(bucket)}/{sb_path(path)}", headers: ["Content-Type", content_type, "x-upsert", "true"], body: text}
+
++download(bucket: str, path: str) : SbRequest => SbRequest.{method: "GET", path: "/storage/v1/object/authenticated/{http_escape(bucket)}/{sb_path(path)}", headers: [], body: ""}
+
+/// Files under `prefix`, at most 1000.
++list_files(bucket: str, prefix: str) : SbRequest => sb_json("/storage/v1/object/list/{http_escape(bucket)}", {prefix, limit: 1000, offset: 0})
+
+/// Delete an array of paths.
++remove_files(bucket: str, paths: _) : SbRequest => SbRequest.{method: "DELETE", path: "/storage/v1/object/{http_escape(bucket)}", headers: ["Content-Type", "application/json"], body: json_encode({prefixes: paths})}
+
+/// A url that lets anyone read `path` for `seconds`: `signedURL` in the reply, relative to
+/// `/storage/v1`.
++sign_url(bucket: str, path: str, seconds: i64) : SbRequest => sb_json("/storage/v1/object/sign/{http_escape(bucket)}/{sb_path(path)}", {expiresIn: seconds})
+
+/// `path` with each part escaped.
+sb_path(path: str) : str => join(split(path, "/").map(http_escape(it)), "/")
+
+// --- sending ------------------------------------------------------------------------------------------
+
+sb_call(sb: Supabase, req: SbRequest) : str! {
+    web = Client.new()
+    web.timeout_ms = sb.timeout_ms
+    web.max_body_bytes = sb.max_bytes
+    web.max_redirects = 0
+    web.reuse = false
+    web.tls_enabled = starts_with(sb.url, "https://")
+    res = @web.fetch(req.method, strip_suffix(sb.url, "/") + req.path, sb.headers(req), req.body) or err { fail "supabase: {err}" }
+    ensure res.status >= 200 && res.status < 300 else {
+        why = sb_reason(res.body)
+        fail "supabase: HTTP {res.status}: {why}"
+    }
+    res.body
+}
+
+/// The message in an error reply. Tables, auth and storage each name it differently.
+sb_reason(body: str) : str {
+    for ["message", "msg", "error_description", "error"] {
+        found = json_get_str(body, it) or ""
+        if found != "" {
+            code = json_get_str(body, "code") or ""
+            return code != "" ? "{code}: {found}" : found
+        }
+    }
+    truncate(body, 200)
+}
+
+// --- tests --------------------------------------------------------------------------------------------
+
+test "queries" {
+    r = from("todos").eq("done", false).ilike("title", "*tea & milk*").order("id", false).limit(5).select("id,title")
+    assert_eq(r.method, "GET")
+    assert_eq(r.path, "/rest/v1/todos?done=eq.false&title=ilike.%2Atea%20%26%20milk%2A&order=id.desc&limit=5&select=id%2Ctitle")
+    r = from("todos").one_of("id", [1, "a\"b,c"]).select("*")
+    assert_eq(r.path, "/rest/v1/todos?id=in.%28%221%22%2C%22a%5C%22b%2Cc%22%29&select=%2A")
+    r = from("todos").insert([{title: "Ship"}])
+    assert_eq(r.method, "POST")
+    assert_eq(r.body, "[\{\"title\":\"Ship\"}]")
+    r = from("todos").upsert([{id: 1}], "id")
+    assert_eq(r.path, "/rest/v1/todos?on_conflict=id")
+    #assert(contains(r.headers[3], "merge-duplicates"))
+    r = from("todos").eq("id", 1).update({done: true}) or err { panic "{err}" }
+    assert_eq(r.method, "PATCH")
+    #assert_err(from("todos").update({done: true}))
+    #assert_err(from("todos").limit(1).delete())
+    assert_eq(rpc("add", {a: 1}).path, "/rest/v1/rpc/add")
+}
+
+test "storage, headers and urls" {
+    sb = Supabase.{url: "https://x.supabase.co", key: "anon"}
+    r = upload_text("notes", "2026/a b.txt", "hi", "text/plain")
+    assert_eq(r.path, "/storage/v1/object/notes/2026/a%20b.txt")
+    assert_eq(sb.headers(r), ["apikey", "anon", "Authorization", "Bearer anon", "Content-Type", "text/plain", "x-upsert", "true"])
+    user = sb.as_user("jwt")
+    assert_eq(user.headers(download("notes", "a")), ["apikey", "anon", "Authorization", "Bearer jwt"])
+    assert_eq(remove_files("notes", ["a", "b"]).body, "\{\"prefixes\":[\"a\",\"b\"]}")
+    assert_eq(sb.public_url("pics", "a/b?.png"), "https://x.supabase.co/storage/v1/object/public/pics/a/b%3F.png")
+    assert_eq(supabase_url("postgresql://u:p@h.pooler.supabase.com:6543/postgres") or "", "postgresql://u:p@h.pooler.supabase.com:6543/postgres?sslmode=require&statement_cache=0")
+    assert_eq(supabase_url("postgresql://u:p@db.x.supabase.co:5432/postgres?sslmode=require") or "", "postgresql://u:p@db.x.supabase.co:5432/postgres?sslmode=require")
+}
+
+test "replies" {
+    s = sb_session("\{\"access_token\":\"a\",\"refresh_token\":\"r\",\"expires_in\":3600,\"user\":\{\"id\":\"u-1\",\"email\":\"a@b.co\"}}") or err { panic "{err}" }
+    assert_eq(s.user_id, "u-1")
+    assert_eq(s.expires_in, 3600)
+    s = sb_session("\{\"id\":\"u-2\",\"email\":\"a@b.co\"}") or err { panic "{err}" }
+    assert_eq(s.user_id, "u-2")
+    assert_eq(s.access_token, "")
+    #assert_err(sb_session("[]"))
+    assert_eq(sb_reason("\{\"code\":\"23505\",\"message\":\"duplicate key\"}"), "23505: duplicate key")
+    assert_eq(sb_reason("\{\"code\":400,\"error_code\":\"invalid_credentials\",\"msg\":\"Invalid login credentials\"}"), "Invalid login credentials")
+    assert_eq(sb_reason("oops"), "oops")
+}
+
+/// SUPER_TEST_SUPABASE_URL and SUPER_TEST_SUPABASE_KEY name a project with
+/// `CREATE TABLE super_todos (id int8 PRIMARY KEY, title text UNIQUE, done bool)`, which the key may
+/// read and write, and a function `super_add(a int, b int)`.
+test "live: tables and functions" {
+    url = env_get_or("SUPER_TEST_SUPABASE_URL", "")
+    ensure url != "" else { return print("skipped (set SUPER_TEST_SUPABASE_URL): supabase tables") }
+    sb = Supabase.{url, key: env_get_or("SUPER_TEST_SUPABASE_KEY", "")}
+    wipe = from("super_todos").gte("id", 0).delete() or err { panic "{err}" }
+    sb.call(wipe) or err { panic "{err}" }
+    evil = "a\"b,c) & é = 'x'"
+    made = sb.rows(from("super_todos").insert([{id: 1, title: evil, done: false}, {id: 2, title: "two", done: true}])) or err { panic "{err}" }
+    assert_eq(len(made), 2)
+    rows = sb.rows(from("super_todos").eq("title", evil).select("id,title,done")) or err { panic "{err}" }
+    first = rows[0]
+    assert_eq(first.id, 1)
+    assert_eq(first.title, evil)
+    assert_eq(first.done, false)
+    rows = sb.rows(from("super_todos").one_of("title", [evil, "two"]).order("id", false).limit(1).select("*")) or err { panic "{err}" }
+    first = rows[0]
+    assert_eq(first.id, 2)
+    change = from("super_todos").eq("id", 2).update({title: none}) or err { panic "{err}" }
+    sb.call(change) or err { panic "{err}" }
+    rows = sb.rows(from("super_todos").is_null("title").select("id")) or err { panic "{err}" }
+    assert_eq(len(rows), 1)
+    sb.call(from("super_todos").upsert([{id: 2, title: "again", done: true}], "id")) or err { panic "{err}" }
+    why = ""
+    sb.call(from("super_todos").insert([{id: 3, title: "again", done: true}])) or err { why = "{err}" }
+    #assert(starts_with(why, "supabase: HTTP 409: 23505: "))
+    sb.call(from("super_missing").select("*")) or err { why = "{err}" }
+    #assert(starts_with(why, "supabase: HTTP 404: "))
+    assert_eq(sb.rows(rpc("super_add", {a: 2, b: 3})) or 0, 5)
+}
+
+test "live: auth" {
+    url = env_get_or("SUPER_TEST_SUPABASE_AUTH_URL", env_get_or("SUPER_TEST_SUPABASE_URL", ""))
+    ensure url != "" else { return print("skipped (set SUPER_TEST_SUPABASE_URL): supabase auth") }
+    sb = Supabase.{url, key: env_get_or("SUPER_TEST_SUPABASE_KEY", "")}
+    email = "user{host.sys_unix_ns()}@example.com"
+    made = sb.sign_up(email, "correct horse 1") or err { panic "{err}" }
+    #assert(made.user_id != "")
+    why = ""
+    sb.sign_in(email, "wrong") or err { why = "{err}" }
+    #assert(contains(why, "Invalid login credentials"))
+    s = sb.sign_in(email, "correct horse 1") or err { panic "{err}" }
+    assert_eq(s.user_id, made.user_id)
+    who = sb.as_user(s.access_token).user() or err { panic "{err}" }
+    assert_eq(who.email, email)
+    next = sb.refresh(s.refresh_token) or err { panic "{err}" }
+    #assert(next.access_token != "")
+    #assert(sb.as_user(next.access_token).sign_out() or false)
+    sb.refresh(next.refresh_token) or err { why = "{err}" }
+    #assert(contains(why, "Refresh Token"))
+}

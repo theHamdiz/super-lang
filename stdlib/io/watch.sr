@@ -1,0 +1,422 @@
+//! std.io.watch — see what changes in files and directories
+//!
+//! Import with:
+//!   use std.io.watch
+//!   use std.io.walk
+//!   use std.diag.sim
+//!
+//! A watcher looks at a tree again and again and compares, which works on every system and every
+//! kind of disk. It reports when things have been quiet for a moment, so that saving a file in five
+//! steps is one change, and a file that came and went is none:
+//!
+//!   clock = SystemClock{}
+//!   walker = Walker.new(DiskTree{}, "src")
+//!   @walker.use_gitignore()
+//!   watcher = Watcher.new([walker], clock)
+//!   loop {
+//!       changes = @watcher.wait(@clock, Duration.ms(200), Duration.s(60))
+//!       for changes { print(it.text()) }
+//!   }
+//!
+//! The walker says what belongs to the tree: ignore files, links, depth. To watch one file, begin
+//! the walk at that file; it need not exist yet.
+//!
+//! What is compared is time, size and identity of a file. The time counts only seconds, so files that
+//! were changed a moment ago are compared by a digest of their contents too, unless they are longer
+//! than `DIGEST_MAX`.
+
+use std.core.str
+use std.diag.sim
+use std.io.walk
+use std.sys.time
+
+/// Longest file whose contents are read: 4 MiB. In a longer one, a change is missed that happens in
+/// the same second as the one before and leaves the size as it was.
++DIGEST_MAX = 4194304
+
+/// Seconds for which the time of a file may still belong to more than one change.
+DIGEST_FRESH = 2
+
+/// What happened to a path.
++ChangeKind = {
+    /// Not there before.
+    Created
+    /// Another content, or another file under the old name.
+    Modified
+    /// Not there any more.
+    Removed
+    /// The same file or directory has another name now. Everything in a directory moves with it and
+    /// is not reported.
+    Renamed
+}
+
+/// One difference.
++Change = {
+    /// What happened.
+    kind: ChangeKind
+    /// The path; for something renamed, the new one.
+    path: str
+    /// The old path of something renamed.
+    from: str = ""
+    /// Is it, or was it, a directory?
+    is_dir: bool = false
+
+    /// One line, such as `renamed a.txt to b.txt`.
+    text(self) : str {
+        when self.kind {
+            ChangeKind.Created => "created {self.path}"
+            ChangeKind.Modified => "modified {self.path}"
+            ChangeKind.Removed => "removed {self.path}"
+            ChangeKind.Renamed => "renamed {self.from} to {self.path}"
+        }
+    }
+}
+
+/// What a tree looked like at one time.
++TreeSnapshot = {
+    /// What is known about each path.
+    files: {str: FileInfo} = {}
+    /// Digests of the contents, for files that had been changed shortly before.
+    digests: {str: str} = {}
+    /// When it was taken, in seconds since 1970.
+    taken_s: i64 = 0
+    /// What could not be read, one line each.
+    errors: [str] = []
+
+    /// Look at everything that the walkers give. `before` is the snapshot before this one, or an
+    /// empty one, and `now_s` the time in seconds since 1970. What was in a directory that cannot be
+    /// read now is taken over from `before`, since it need not be gone.
+    take(walkers: [Walker], before: TreeSnapshot, now_s: i64) : TreeSnapshot {
+        out = TreeSnapshot{taken_s: now_s}
+        // A file changed later than this may have been changed again within the same second.
+        fresh = (before.taken_s > 0 && before.taken_s < now_s ? before.taken_s : now_s) - DIGEST_FRESH
+        for walker in walkers {
+            closed: [str] = []
+            for entry in walker {
+                path, info = entry.path, entry.info
+                if entry.error != "" {
+                    @out.errors.push("{path}: {entry.error}")
+                    if !info.is_dir && !info.is_link { continue }
+                    if info.is_dir { @closed.push(path) }
+                }
+                out.files[path] = info
+                if info.is_dir || (info.is_link && info.id == "") || info.size > DIGEST_MAX { continue }
+                old = before.digests[path] or ""
+                digest = info.mtime >= fresh ? walker.digest(path) or "" : before.files[path] == info ? old : ""
+                if digest != "" { out.digests[path] = digest }
+            }
+            for dir in closed {
+                inside = path_inner(dir)
+                continue if out.files.keys().any(|p| => starts_with(p, inside))
+                for path in before.files.keys() {
+                    continue if !starts_with(path, inside)
+                    out.files[path] = before.files[path] or FileInfo{}
+                    if before.digests.has(path) { out.digests[path] = before.digests[path] or "" }
+                }
+            }
+        }
+        out
+    }
+
+    /// The changes that lead from this snapshot to `later`: first what was renamed, directories
+    /// before all else; then what was removed, from the inside out; then what was created, from the
+    /// outside in; then what was modified. Done in this order to a copy of the tree, where a rename
+    /// first makes the directories above its new path, they give the later tree. A file counts as
+    /// renamed if its identity, size and time are the same, a directory if its identity is.
+    /// Directories are never `Modified`. Every renamed directory costs one more look at all paths.
+    changes_to(self, later: TreeSnapshot) : [Change] {
+        out: [Change] = []
+        old = self
+        // What a directory takes along has to be moved before the rest is compared.
+        for 0..len(self.files.keys()) {
+            move = old.renamed(later, true)
+            break if len(move) == 0
+            @out.push(move[0])
+            old = old.moved(move[0].from, move[0].path)
+        }
+        for old.renamed(later, false) {
+            @out.push(it)
+            old.files[it.path] = old.files[it.from] or FileInfo{}
+            _ = @old.files.remove(it.from)
+            if old.digests.has(it.from) { old.digests[it.path] = old.digests[it.from] or "" }
+        }
+        created: [Change] = []
+        modified: [Change] = []
+        for path in later.files.keys() {
+            new = later.files[path] or FileInfo{}
+            was = old.files[path] or {
+                @created.push(Change{kind: ChangeKind.Created, path, is_dir: new.is_dir})
+                continue
+            }
+            if !same_kind(was, new) {
+                @created.push(Change{kind: ChangeKind.Created, path, is_dir: new.is_dir})
+            } else if !new.is_dir && (was != new || !digests_agree(old.digests[path] or "", later.digests[path] or "")) {
+                @modified.push(Change{kind: ChangeKind.Modified, path})
+            }
+        }
+        for path in old.files.keys().reversed() {
+            was = old.files[path] or FileInfo{}
+            new = later.files[path]
+            if new == none || !same_kind(was, new or FileInfo{}) { @out.push(Change{kind: ChangeKind.Removed, path, is_dir: was.is_dir}) }
+        }
+        out + created + modified
+    }
+
+    /// Pairs of a path that is only here and one that is only in `later` and stand for the same
+    /// thing: the first directory of this kind, or all files. They come in the order of the new
+    /// paths, so that a directory has its new name before anything is moved into it.
+    -renamed(self, later: TreeSnapshot, dirs: bool) : [Change] {
+        out: [Change] = []
+        gone: {str: [str]} = {}
+        for path in self.files.keys() {
+            info = self.files[path] or FileInfo{}
+            continue if later.files.has(path) || info.is_dir != dirs || info.id == ""
+            gone[info.id] = (gone[info.id] or []) + [path]
+        }
+        if len(gone.keys()) == 0 { return out }
+        for path in later.files.keys() {
+            info = later.files[path] or FileInfo{}
+            continue if info.is_dir != dirs || info.id == "" || self.files.has(path)
+            names = gone[info.id] or continue
+            // Its place is not free before something else there is removed, and that comes later.
+            continue if len(names) == 0 || self.blocked(later, path)
+            from = names[0]
+            if !dirs {
+                continue if self.files[from] != info || !digests_agree(self.digests[from] or "", later.digests[path] or "")
+            }
+            gone[info.id] = names.skip(1)
+            @out.push(Change{kind: ChangeKind.Renamed, path, from, is_dir: dirs})
+            break if dirs
+        }
+        out
+    }
+
+    /// Is something above `path` that is a directory in `later` something else here?
+    -blocked(self, later: TreeSnapshot, path: str) : bool {
+        for i in 0..byte_len(path) {
+            continue if byte_at(path, i) != 47
+            above = byte_slice(path, 0, i)
+            was = self.files[above] or continue
+            now = later.files[above] or continue
+            if !same_kind(was, now) { return true }
+        }
+        false
+    }
+
+    /// This tree after `from` and what is in it got the name `to`.
+    -moved(self, from: str, to: str) : TreeSnapshot {
+        out = TreeSnapshot{taken_s: self.taken_s}
+        inside = path_inner(from)
+        for path in self.files.keys() {
+            new = path == from ? to : starts_with(path, inside) ? path_inner(to) + strip_prefix(path, inside) : path
+            out.files[new] = self.files[path] or FileInfo{}
+            if self.digests.has(path) { out.digests[new] = self.digests[path] or "" }
+        }
+        out
+    }
+}
+
+/// How the paths in the directory `dir` begin.
+path_inner(dir: str) : str => ends_with(dir, "/") ? dir : "{dir}/"
+
+same_kind(a: FileInfo, b: FileInfo) : bool => a.is_dir == b.is_dir && a.is_link == b.is_link
+
+/// Contents are known to differ only if both were read.
+digests_agree(a: str, b: str) : bool => a == "" || b == "" || a == b
+
+/// Reports the changes of a tree once it is quiet.
++Watcher = {
+    /// How long nothing may change before changes are reported.
+    quiet: Duration = Duration{ns: 100000000}
+    /// A tree that is never quiet is reported after this time.
+    max_wait: Duration = Duration{ns: 2000000000}
+    -walkers: [Walker]
+    /// What was reported, and what was seen last.
+    -told: TreeSnapshot = TreeSnapshot{}
+    -seen: TreeSnapshot = TreeSnapshot{}
+    -waiting: bool = false
+    /// When the first and the latest change since the last report were seen.
+    -first_ns: i64 = 0
+    -latest_ns: i64 = 0
+
+    /// Watch what the walkers give, beginning with what is there now.
+    new(walkers: [Walker], clock: Clock) : Watcher {
+        now = TreeSnapshot.take(walkers, TreeSnapshot{}, clock.unix_ns() / 1000000000)
+        Watcher{walkers, told: now, seen: now}
+    }
+
+    /// A watcher that looks at nothing itself: every snapshot after `first` comes by `feed`.
+    fed(first: TreeSnapshot) : Watcher => .{walkers: [], told: first, seen: first}
+
+    /// Look once. Gives the changes since the last report if it is time, and otherwise nothing.
+    poll(@self, clock: Clock) : [Change] {
+        next = TreeSnapshot.take(self.walkers, self.seen, clock.unix_ns() / 1000000000)
+        @self.feed(next, clock.mono_ns())
+    }
+
+    /// `poll` with a snapshot that was taken elsewhere, at `now_ns` of a clock that never goes back.
+    feed(@self, next: TreeSnapshot, now_ns: i64) : [Change] {
+        if len(self.seen.changes_to(next)) > 0 {
+            if !self.waiting { self.first_ns = now_ns }
+            self.waiting, self.latest_ns = true, now_ns
+        }
+        self.seen = next
+        if !self.waiting || (now_ns - self.latest_ns < self.quiet.ns && now_ns - self.first_ns < self.max_wait.ns) { return [] }
+        changes = self.told.changes_to(next)
+        self.told, self.waiting = next, false
+        changes
+    }
+
+    /// Look every `every` until there are changes to report, for at most `timeout`; nothing if there
+    /// were none.
+    wait(@self, @clock: Clock, every: Duration, timeout: Duration) : [Change] {
+        end = clock.mono_ns() + timeout.ns
+        // Without a pause the loop would take a whole processor.
+        pause = every.ns > 1000000 ? every.ns : 1000000
+        loop {
+            changes = @self.poll(clock)
+            left = end - clock.mono_ns()
+            if len(changes) > 0 || left <= 0 { return changes }
+            @clock.pause(Duration{ns: pause < left ? pause : left})
+        }
+        []
+    }
+
+    /// Paths that could not be read at the last look, with the reason.
+    errors(self) : [str] => self.seen.errors
+}
+
+// --- tests ----------------------------------------------------------------------
+
+/// The changes between two states of a tree, as text.
+told(before: MemTree, after: MemTree) : [str] {
+    first = TreeSnapshot.take([Walker.new(before, "r")], TreeSnapshot{}, 100)
+    first.changes_to(TreeSnapshot.take([Walker.new(after, "r")], first, 101)).map(it.text())
+}
+
+test "created, modified, removed" {
+    tree = MemTree.of({"r/a": "1", "r/d/b": "2", "r/d/c": "3"})
+    next = tree
+    assert_eq(told(tree, next), [])
+    @next.put("r/a", "1!", 0)
+    @next.remove("r/d")
+    @next.put("r/n/m/x", "", 5)
+    assert_eq(told(tree, next), ["removed r/d/c", "removed r/d/b", "removed r/d", "created r/n", "created r/n/m", "created r/n/m/x", "modified r/a"])
+    @next.remove("r")
+    assert_eq(told(tree, next), ["removed r/d/c", "removed r/d/b", "removed r/d", "removed r/a", "removed r"])
+    assert_eq(told(next, tree).take(2), ["created r", "created r/a"])
+    touched = tree
+    @touched.put("r/a", "1", 7)
+    assert_eq(told(tree, touched), ["modified r/a"])
+}
+
+test "a file that becomes a directory or a link" {
+    tree = MemTree.of({"r/a": ""})
+    next = MemTree.of({"r/a/x": ""})
+    assert_eq(told(tree, next), ["removed r/a", "created r/a", "created r/a/x"])
+    link = MemTree.of({"r/": ""})
+    @link.link("r/a", "nowhere")
+    assert_eq(told(tree, link), ["removed r/a", "created r/a"])
+    assert_eq(told(link, link), [])
+}
+
+test "renamed files and directories" {
+    tree = MemTree.of({"r/a": "1", "r/d/b": "2", "r/d/e/c": "3"})
+    next = tree
+    @next.rename("r/a", "r/z")
+    @next.rename("r/d", "r/n")
+    assert_eq(told(tree, next), ["renamed r/d to r/n", "renamed r/a to r/z"])
+    @next.rename("r/n/e", "r/e")
+    @next.rename("r/n/b", "r/e/b")
+    @next.put("r/e/c", "3!", 0)
+    assert_eq(told(tree, next), ["renamed r/d/e to r/e", "renamed r/d to r/n", "renamed r/n/b to r/e/b", "renamed r/a to r/z", "modified r/e/c"])
+    // Renamed and changed at once looks like another file that got a free identity.
+    @next.put("r/z", "other", 0)
+    #assert(told(tree, next).contains("removed r/a") && told(tree, next).contains("created r/z"))
+}
+
+test "renames can be done in the order in which they are told" {
+    // `r/a` goes into what `r/b` is called now, so that has to come first.
+    tree = MemTree.of({"r/a/x": "1", "r/b/y": "2"})
+    next = tree
+    @next.rename("r/b", "r/c")
+    @next.rename("r/a", "r/c/a")
+    assert_eq(told(tree, next), ["renamed r/b to r/c", "renamed r/a to r/c/a"])
+    // Nothing is moved into a directory whose name a file still has: the file is removed later.
+    tree = MemTree.of({"r/a": "1", "r/d/x": "2"})
+    next = tree
+    @next.remove("r/a")
+    @next.rename("r/d", "r/a/d")
+    assert_eq(told(tree, next), ["removed r/d/x", "removed r/d", "removed r/a", "created r/a", "created r/a/d", "created r/a/d/x"])
+}
+
+test "a second change within one second is seen by the contents" {
+    tree = MemTree.of({"r/": ""})
+    @tree.put("r/a", "one", 100)
+    walker = Walker.new(tree, "r")
+    first = TreeSnapshot.take([walker], TreeSnapshot{}, 100)
+    @tree.put("r/a", "two", 100)
+    // However late the next look comes.
+    second = TreeSnapshot.take([Walker.new(tree, "r")], first, 500)
+    assert_eq(first.changes_to(second).map(it.text()), ["modified r/a"])
+    third = TreeSnapshot.take([Walker.new(tree, "r")], second, 501)
+    #assert(second.changes_to(third) == [] && third.digests == second.digests)
+    // An old file is not read.
+    assert_eq(TreeSnapshot.take([walker], TreeSnapshot{}, 500).digests, {})
+}
+
+test "a directory that cannot be read keeps what was in it" {
+    tree = MemTree.of({"r/a/x": "", "r/b": ""})
+    next = tree
+    @next.break_path("r/a", "denied")
+    @next.remove("r/b")
+    assert_eq(told(tree, next), ["removed r/b"])
+    watcher = Watcher.new([Walker.new(next, "r")], FixedClock{})
+    assert_eq(watcher.errors(), ["r/a: denied"])
+}
+
+/// A snapshot of files with their sizes.
+sizes(files: {str: i64}) : TreeSnapshot {
+    out = TreeSnapshot{}
+    for files.keys() { out.files[it] = FileInfo{size: files[it] or 0, id: it} }
+    out
+}
+
+test "changes are told when it is quiet, and only what is left of them" {
+    w = Watcher.fed(sizes({a: 1}))
+    w.quiet, w.max_wait = Duration.ns(10), Duration.ns(50)
+    assert_eq(@w.feed(sizes({a: 1}), 100), [])
+    assert_eq(@w.feed(sizes({a: 2, tmp: 1}), 101), [])
+    assert_eq(@w.feed(sizes({a: 3}), 105), [])
+    assert_eq(@w.feed(sizes({a: 3}), 114), [])
+    assert_eq(@w.feed(sizes({a: 3}), 115).map(it.text()), ["modified a"])
+    assert_eq(@w.feed(sizes({a: 3}), 200), [])
+    // There and back again is nothing.
+    assert_eq(@w.feed(sizes({a: 4}), 201), [])
+    assert_eq(@w.feed(sizes({a: 3}), 202), [])
+    assert_eq(@w.feed(sizes({a: 3}), 300), [])
+    // Never quiet, so the longest wait counts.
+    out: [str] = []
+    for 0..12 { out = out + @w.feed(sizes({a: 10 + it}), 400 + it * 5).map("{it.text()}") }
+    assert_eq(out, ["modified a"])
+}
+
+test "waiting ends with changes or with the time" {
+    clock = TestClock{}
+    root = "{host.sys_temp_dir()}/super-watch-{host.sys_hex_encode(host.sys_rand_bytes(8))}"
+    walker = Walker.new(DiskTree{}, "{root}/file")
+    watcher = Watcher.new([walker], clock)
+    assert_eq(@watcher.wait(@clock, Duration.ms(30), Duration.ms(100)), [])
+    assert_eq(clock.mono_ns(), 100000000)
+    #assert(host.sys_mkdir_all(root) or false)
+    #assert(host.sys_write_str("{root}/file", "one") or false)
+    changes = @watcher.wait(@clock, Duration.ms(30), Duration.s(9))
+    #assert(host.sys_write_str("{root}/file", "two") or false)
+    more = @watcher.wait(@clock, Duration.ms(30), Duration.s(9))
+    #assert(host.sys_rename("{root}/file", "{root}/other") or false)
+    last = @watcher.wait(@clock, Duration.ms(30), Duration.s(9))
+    _ = host.sys_remove(root)
+    #assert(len(changes) == 1 && changes[0].kind == ChangeKind.Created && changes[0].path == "{root}/file")
+    #assert(len(last) == 1 && last[0].kind == ChangeKind.Removed)
+    assert_eq(more.map(|c| => c.kind), [ChangeKind.Modified])
+}

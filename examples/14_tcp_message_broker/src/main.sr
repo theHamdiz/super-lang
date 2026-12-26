@@ -1,0 +1,298 @@
+// Message broker over TCP: length-prefixed binary frames, topics, one queue per subscriber
+//
+// Run:   super run examples/14_tcp_message_broker/src/main.sr
+// Serve: super run examples/14_tcp_message_broker/src/main.sr -- --serve 127.0.0.1:7000
+// Test:  super test examples/14_tcp_message_broker/
+
+use std.core.bytes
+use std.core.str
+use std.io.socket
+use std.net.tcp
+use std.sys.cli
+use std.sys.signal
+
+/// Largest frame after its length, to bound what a client can make us hold.
++MaxFrame = 1048576
+
+/// What a frame asks for. On the wire a kind is its position in this list.
++Kind = {
+    Subscribe
+    Unsubscribe
+    Publish
+    /// The broker's answer to the other two: from here on it holds.
+    Done
+}
+
+/// On the wire: 4 bytes length of the rest, 1 byte kind, 1 byte length of the topic, topic, body.
+/// Numbers are big-endian.
++Frame = {
+    kind: i64
+    topic: str
+    /// Bytes, which mean nothing to the broker.
+    body: _ = []
+
+    bytes(self) : _! {
+        topic, out = str_to_bytes(self.topic), ByteBuf.new()
+        n = 2 + len(topic) + len(self.body)
+        ensure len(topic) < 256 && n <= MaxFrame else { fail "too long for a frame" }
+        @out.put_u32_be(n)
+        @out.put_u8(self.kind)
+        @out.put_u8(len(topic))
+        @out.put_bytes(topic)
+        @out.put_bytes(self.body)
+        out.data
+    }
+}
+
+/// The next frame, however the network cut it up, or fail.
++read_frame(@stream: TcpStream) : Frame! {
+    head = @stream.read_exact(4) or err { fail err }
+    n = u32_be(head[0], head[1], head[2], head[3])
+    ensure n >= 2 && n <= MaxFrame else { fail "a frame of {n} bytes" }
+    rest = @stream.read_exact(n) or err { fail err }
+    split = 2 + rest[1]
+    ensure split <= n else { fail "the topic is longer than the frame" }
+    Frame{kind: rest[0], topic: bytes_to_str(rest[2..split]), body: rest[split..n]}
+}
+
+/// One connection, as the router knows it.
+Client = {
+    id: i64
+    out: chan[Frame]
+}
+
+Order = {
+    Take(client: Client, frame: Frame)
+    Leave(client: Client)
+}
+
+/// The only task that touches the subscriptions: topic, then client, to queue. A full queue makes
+/// it wait, so nothing is lost and a slow subscriber slows the publishers down.
+route(orders: chan[Order]) {
+    topics = {}
+    for order in orders {
+        when order {
+            Order.Take { client, frame } => {
+                queues = topics[frame.topic] or {}
+                when frame.kind {
+                    Kind.Subscribe => { queues["{client.id}"] = client.out }
+                    Kind.Unsubscribe => { @queues.remove("{client.id}") }
+                    else => { for queues.values() { it.send(frame) } }
+                }
+                topics[frame.topic] = queues
+                if frame.kind != Kind.Publish { client.out.send(Frame{kind: Kind.Done, topic: frame.topic}) }
+            }
+            Order.Leave { client } => {
+                for topic in topics.keys() {
+                    queues = topics[topic]
+                    @queues.remove("{client.id}")
+                    topics[topic] = queues
+                }
+                client.out.close()
+            }
+        }
+    }
+}
+
+/// Read one client's frames until it leaves, breaks the rules or is cut off.
+attend(@stream: TcpStream, client: Client, orders: chan[Order]) {
+    // Reading may take for ever. A write that takes 10 seconds means the client is stuck.
+    stream.set_timeout(0, 10000) or false
+    writer = spawn deliver(@stream, client)
+    loop {
+        frame = @stream.read_frame() or err { break }
+        break if frame.kind > Kind.Publish
+        orders.send(Order.Take(client, frame))
+    }
+    orders.send(Order.Leave(client))
+    await writer
+    @stream.close()
+}
+
+deliver(@stream: TcpStream, client: Client) {
+    alive = true
+    // Goes on after a failed write: the router may be waiting for room in the queue.
+    for frame in client.out {
+        if alive && !send(@stream, frame) {
+            alive = false
+            // Ends the read that `attend` waits in.
+            socket_shutdown(stream.fd, 0) or false
+        }
+    }
+}
+
+send(@stream: TcpStream, frame: Frame) : bool {
+    data = frame.bytes() or err { return false }
+    @stream.write(data) or err { return false }
+    true
+}
+
+/// Accept clients until `listener` is closed, then wait for the last of them.
++serve(@listener: TcpListener) {
+    orders = chan[Order](256)
+    router = spawn route(orders)
+    scope {
+        id = 0
+        loop {
+            stream = @listener.accept() or err { break }
+            id += 1
+            client = Client{id, out: chan[Frame](64)}
+            spawn attend(@stream, client, orders)
+        }
+    }
+    orders.close()
+    await router
+}
+
+connect(addr: str) : TcpStream {
+    stream = TcpStream.connect(addr) or err { panic err }
+    stream.set_timeout(5000, 5000) or false
+    stream
+}
+
+/// Ask for `kind` and wait until it holds.
+ask(@stream: TcpStream, kind: Kind, topic: str) {
+    #assert(send(@stream, Frame{kind, topic}))
+    done = @stream.read_frame() or err { panic err }
+    assert_eq([done.kind, done.topic], [Kind.Done, topic])
+}
+
+/// The next message as "topic: text", or why there is none.
+heard(@stream: TcpStream) : str {
+    frame = @stream.read_frame() or err { return err }
+    "{frame.topic}: {bytes_to_str(frame.body)}"
+}
+
+/// Publish `text` on `topic`.
+say(@stream: TcpStream, topic: str, text: str) : bool {
+    send(@stream, Frame{kind: Kind.Publish, topic, body: str_to_bytes(text)})
+}
+
+/// A broker on a free local port while `visit` runs, given its address.
+with_broker(visit: _) {
+    listener = TcpListener.bind("127.0.0.1:0") or err { panic err }
+    broker = spawn serve(@listener)
+    visit(listener.addr)
+    @listener.close()
+    await broker
+}
+
+demo(addr: str) {
+    logs, all, source = connect(addr), connect(addr), connect(addr)
+    ask(@logs, Kind.Subscribe, "log")
+    ask(@all, Kind.Subscribe, "log")
+    ask(@all, Kind.Subscribe, "weather")
+    say(@source, "log", "disk almost full")
+    say(@source, "weather", "rain")
+    say(@source, "nobody", "hello?")
+    say(@source, "log", "disk full")
+    for 0..2 { print("logs heard {heard(@logs)}") }
+    for 0..3 { print("all heard  {heard(@all)}") }
+    for [logs, all, source] { @it.close() }
+}
+
++main() {
+    args = cli_args().skip(1)
+    if len(args) == 2 && args[0] == "--serve" {
+        listener = TcpListener.bind(args[1]) or err { return print(err) }
+        stop = Notify.graceful() or err { return print(err) }
+        print("listening on {listener.addr}")
+        spawn serve(@listener)
+        // The program ends with `main`, and its connections with it.
+        stop.recv() or 0
+    } else {
+        with_broker(|addr| { demo(addr) })
+    }
+}
+
+/// No frame comes any more. A read that waits gives up after 5 seconds, which does not count.
+ended(@stream: TcpStream) : bool {
+    @stream.read_frame() or err { return !err.contains("unavailable") }
+    false
+}
+
+test "a frame has this layout" {
+    frame = Frame{kind: Kind.Publish, topic: "ab", body: [0, 255]}
+    assert_eq(frame.bytes() or [], [0, 0, 0, 6, 2, 2, 97, 98, 0, 255])
+    #assert((Frame{kind: 0, topic: "x".repeat(256)}.bytes() or []) == [])
+}
+
+test "frames survive being cut into single bytes" {
+    listener = TcpListener.bind("127.0.0.1:0") or err { panic err }
+    frames = [
+        Frame{kind: Kind.Publish, topic: "a", body: (0..256).map(it)},
+        Frame{kind: Kind.Subscribe, topic: ""},
+        Frame{kind: Kind.Publish, topic: "ü", body: [1]}
+    ]
+    sender = spawn {
+        stream = connect(listener.addr)
+        for frames { for it.bytes() or [] { @stream.write([it]) or -1 } }
+        @stream.close()
+    }
+    stream = @listener.accept() or err { panic err }
+    for frames {
+        got = @stream.read_frame() or err { panic err }
+        assert_eq([got.kind, got.topic, got.bytes() or []], [it.kind, it.topic, it.bytes() or []])
+    }
+    #assert(ended(@stream))
+    await sender
+    @stream.close()
+    @listener.close()
+}
+
+/// Does reader `r` of the test subscribe to topic `t`?
+wants(r: i64, t: i64) : bool => (r >> t) % 2 == 1
+
+test "subscribers get their topics, complete and in order" {
+    with_broker(|addr| {
+        source = connect(addr)
+        readers = []
+        for r in 0..6 {
+            reader = connect(addr)
+            for t in 0..3 { if wants(r, t) { ask(@reader, Kind.Subscribe, "t{t}") } }
+            @readers.push(reader)
+        }
+        for 0..300 { say(@source, "t{it % 3}", "{it}") }
+        for r in 0..6 {
+            wanted = (0..300).keep(wants(r, it % 3)).map("t{it % 3}: {it}")
+            reader = readers[r]
+            assert_eq((0..len(wanted)).map(heard(@reader)), wanted)
+            @reader.close()
+        }
+        @source.close()
+    })
+}
+
+test "nothing comes after unsubscribing" {
+    with_broker(|addr| {
+        reader, source = connect(addr), connect(addr)
+        ask(@reader, Kind.Subscribe, "a")
+        ask(@reader, Kind.Subscribe, "b")
+        ask(@reader, Kind.Unsubscribe, "a")
+        say(@source, "a", "no")
+        say(@source, "b", "yes")
+        assert_eq(heard(@reader), "b: yes")
+        for [reader, source] { @it.close() }
+    })
+}
+
+test "who breaks the rules is cut off, and the others go on" {
+    with_broker(|addr| {
+        reader = connect(addr)
+        ask(@reader, Kind.Subscribe, "a")
+        for bad in [[255, 255, 255, 255], [0, 0, 0, 1, 2], [0, 0, 0, 2, 2, 9], [0, 0, 0, 2, 7, 0]] {
+            stream = connect(addr)
+            @stream.write(bad) or -1
+            #assert(ended(@stream))
+            @stream.close()
+        }
+        // Gone without a word, in the middle of a frame.
+        half = connect(addr)
+        @half.write([0, 0]) or -1
+        @half.close()
+        source = connect(addr)
+        say(@source, "a", "still here")
+        assert_eq(heard(@reader), "a: still here")
+        for [reader, source] { @it.close() }
+    })
+}

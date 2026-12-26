@@ -1,0 +1,200 @@
+//! Laws for `std.math.algebra`: error-free sums and products are exact, compensated sums beat the
+//! error of the plain one, and each type obeys the axioms of the trait it implements.
+
+/// A float with 53 random bits and an exponent between -40 and 40.
+law_wide(k: i64) : f64 {
+    m = host.sys_to_float((k >> 10) & 9007199254740991) + 1.0
+    v = m * host.sys_pow(2.0, host.sys_to_float((k & 127) % 81 - 92))
+    (k & 512) == 0 ? v : -v
+}
+
+law_near(a: f64, b: f64, tol: f64) : bool => host.sys_abs(a - b) <= tol
+
+/// The whole number `v` holds, for sums that must be exact.
+law_int(v: f64) : i64 => host.sys_to_int(v)
+
+#law("two_sum: rounded sum and error together are the exact sum")
+algebra_two_sum(i: i64, j: i64) {
+    // Whole numbers of up to 61 bits: the parts can be added up exactly as integers.
+    a = host.sys_to_float((i >> 10) << 8)
+    b = host.sys_to_float(j >> 24)
+    p = two_sum(a, b)
+    #assert(p.s == a + b && law_int(p.s) + law_int(p.e) == law_int(a) + law_int(b))
+    q = two_sum(b, a)
+    #assert(q.s == p.s && q.e == p.e)
+    big = host.sys_abs(a) >= host.sys_abs(b)
+    f = fast_two_sum(big ? a : b, big ? b : a)
+    #assert(f.s == p.s && f.e == p.e)
+}
+
+#law("two_prod: rounded product and error together are the exact product")
+algebra_two_prod(i: i64, j: i64) {
+    // The text sends the law to the fuzzer: the solver would spend its time on the products.
+    ensure host.sys_str_len("{i}") > 0 else { return }
+    // Factors of 31 and 32 bits have products of 63: exact as integers, not as floats.
+    a = i & 2147483647
+    b = j & 4294967295
+    p = two_prod(host.sys_to_float(a), host.sys_to_float(b))
+    #assert(law_int(p.s) + law_int(p.e) == a * b && p.s == host.sys_to_float(a) * host.sys_to_float(b))
+    x = law_wide(i)
+    y = law_wide(j)
+    q = two_prod(x, y)
+    #assert(q.s == x * y && q.s + q.e == q.s && fma(x, y, -q.s) == q.e)
+    // The same bits at the top of the range.
+    up = host.sys_pow(2.0, 980.0)
+    #assert(two_prod(x * up, y / up).e == q.e && two_prod(y / up, x * up).e == q.e)
+    h = alg_split(x)
+    #assert(h.s + h.e == x && host.sys_abs(h.e) <= host.sys_abs(h.s))
+}
+
+#law("fma of whole numbers is their exact value rounded once")
+algebra_fma(i: i64, j: i64, k: i64) {
+    a = (i & 1073741823) - 536870912
+    b = (j & 4294967295) - 2147483648
+    c = k >> 4
+    ensure host.sys_str_len("{a}") > 0 else { return }
+    got = fma(host.sys_to_float(a), host.sys_to_float(b), host.sys_to_float(c >> 8 << 8))
+    want = host.sys_to_float(a * b + (c >> 8 << 8))
+    #assert(law_near(got, want, host.sys_abs(want) * ALG_EPS))
+}
+
+#law("compensated sums find what the large terms hide")
+algebra_sums(ks: _) {
+    n = host.sys_arr_len(ks)
+    // Large terms that cancel, small ones between them.
+    xs = []
+    small = 0
+    size = 0.0
+    for ks {
+        big = host.sys_to_float((it >> 20) & 1048575) * 1.0e12
+        xs = host.sys_arr_push(xs, big)
+        xs = host.sys_arr_push(xs, host.sys_to_float(it & 1023))
+        small += it & 1023
+        // The error bound of the Kahan sum grows with the terms, not with their number.
+        size += 2.0 * big + host.sys_to_float(it & 1023)
+    }
+    for ks { xs = host.sys_arr_push(xs, -host.sys_to_float((it >> 20) & 1048575) * 1.0e12) }
+    #assert(law_near(neumaier_sum(xs), host.sys_to_float(small), 1.0e-9) && law_near(kahan_sum(xs), host.sys_to_float(small), 2.0 * ALG_EPS * size))
+    ones = host.sys_arr_new(alg_len(xs), 1.0)
+    #assert(law_near(dot2(xs, ones), host.sys_to_float(small), 1.0e-9))
+    // Sums of moderate whole numbers are exact with every method.
+    ms = []
+    want = 0
+    for ks {
+        ms = host.sys_arr_push(ms, host.sys_to_float(it % 1000003))
+        want += it % 1000003
+    }
+    w = host.sys_to_float(want)
+    #assert(naive_sum(ms) == w && kahan_sum(ms) == w && neumaier_sum(ms) == w && pairwise_sum(ms) == w && dot2(ms, [1.0]) == (n == 1 ? w : 0.0))
+    squares = 0
+    for ks { squares += (it % 1000003) * (it % 1000003) }
+    #assert(dot2(ms, ms) == host.sys_to_float(squares))
+    if n > 0 { #assert(alg_max(ms) >= ms[0] && alg_max(ms) >= w / host.sys_to_float(n) - 1.0e-6) }
+}
+
+#law("logsumexp and softmax follow a shift, and match the plain formula where that works")
+algebra_logsumexp(ks: _, shift: i64) {
+    n = host.sys_arr_len(ks)
+    ensure n > 0 && shift > -100000 && shift < 100000 else { return }
+    xs = []
+    moved = []
+    plain = 0.0
+    s = host.sys_to_float(shift)
+    for ks {
+        x = host.sys_to_float((it & 1023) - 512) / 64.0
+        xs = host.sys_arr_push(xs, x)
+        moved = host.sys_arr_push(moved, x + s)
+        plain += host.sys_exp(x)
+    }
+    l = logsumexp(xs)
+    #assert(law_near(l, host.sys_ln(plain), 1.0e-13) && law_near(logsumexp(moved), l + s, 1.0e-10))
+    p = softmax(xs)
+    q = softmax(moved)
+    wrong = 0
+    for 0..n {
+        if !law_near(p[it], host.sys_exp(xs[it]) / plain, 1.0e-14) || !law_near(q[it], p[it], 1.0e-10) { wrong += 1 }
+    }
+    #assert(wrong == 0 && law_near(p.sum(), 1.0, 1.0e-13))
+    #assert(law_near(logaddexp(xs[0], s), logsumexp([xs[0], s]), 1.0e-10) && logaddexp(-SP_INF, s) == s && logaddexp(s, -SP_INF) == s)
+}
+
+#law("ModP is a field, with a modulus of any size")
+algebra_field(i: i64, j: i64, k: i64, pick: i64) {
+    ensure host.sys_str_len("{i}") > 0 else { return }
+    primes = [2, 3, 7, 65537, 2147483647, 4294967291, 2305843009213693951, 9223372036854775783]
+    p = primes[pick & 7]
+    a = modp(i, p)
+    b = modp(j, p)
+    c = modp(k, p)
+    #assert(a.v >= 0 && a.v < p && (i - a.v) % p == 0 || i < 0 - p)
+    #assert(a.add(b) == b.add(a) && a.mul(b) == b.mul(a) && a.add(b).add(c) == a.add(b.add(c)) && a.mul(b).mul(c) == a.mul(b.mul(c)))
+    #assert(a.mul(b.add(c)) == a.mul(b).add(a.mul(c)) && a.sub(b).add(b) == a && a.add(a.neg()).is_zero() && a.mul(a.one()) == a && a.add(a.zero()) == a)
+    #assert(a.is_zero() ? a.inv().is_zero() : (a.mul(a.inv()) == a.one() && b.div(a).mul(a) == b))
+    #assert(a.pow(5) == a.mul(a).mul(a).mul(a).mul(a) && a.pow(0) == a.one() && a.pow(1) == a && (a.is_zero() || a.pow(p - 1) == a.one()))
+}
+
+#law("vectors: norm, inner product and distance obey the triangle and Cauchy-Schwarz inequalities")
+algebra_vectors(ks: _, js: _, i: i64) {
+    n = host.sys_arr_len(ks)
+    ensure n <= host.sys_arr_len(js) else { return }
+    a = []
+    b = []
+    for 0..n {
+        a = host.sys_arr_push(a, host.sys_to_float(ks[it] % 10007) / 16.0)
+        b = host.sys_arr_push(b, host.sys_to_float(js[it] % 10007) / 16.0)
+    }
+    u = vecn(a)
+    v = vecn(b)
+    k = host.sys_to_float(i % 1000)
+    #assert(law_near(u.norm() * u.norm(), u.dot(u), 1.0e-12 * u.dot(u)) && u.dot(v) == v.dot(u) && u.add(v).data == v.add(u).data)
+    #assert(u.add(v).norm() <= (u.norm() + v.norm()) * (1.0 + 1.0e-14) && host.sys_abs(u.dot(v)) <= u.norm() * v.norm() * (1.0 + 1.0e-14))
+    #assert(u.scale(k).dot(v) == k * u.dot(v) && law_near(u.scale(k).norm(), host.sys_abs(k) * u.norm(), 1.0e-9) && u.add(v).sub(v) == u && !(u == vecn(host.sys_arr_push(a, 1.0))))
+    // No overflow or underflow on the way to a norm that is in range.
+    #assert(law_near(u.scale(1.0e200).norm() / 1.0e200, u.norm(), 1.0e-10) && law_near(u.scale(1.0e-200).norm() * 1.0e200, u.norm(), 1.0e-10))
+}
+
+#law("distributions: quantile and cdf are inverse, the density is the slope, mean and variance are moments")
+algebra_distributions(k: i64, m: i64, w: i64) {
+    share = (host.sys_to_float(k & 1048575) + 0.5) / 1048576.0
+    mu = host.sys_to_float((m & 1023) - 512) / 16.0
+    size = host.sys_to_float((w & 255) + 1) / 32.0
+    g = Normal.{mu, sigma: size}
+    u = Uniform.{lo: mu, hi: mu + size}
+    e = Exponential.{rate: size}
+    #assert(law_near(g.cdf(g.quantile(share)), share, 1.0e-13) && law_near(u.cdf(u.quantile(share)), share, 1.0e-11) && law_near(e.cdf(e.quantile(share)), share, 1.0e-13))
+    h = 1.0e-4 * size
+    x = g.quantile(share)
+    #assert(law_near((g.cdf(x + h) - g.cdf(x - h)) / (2.0 * h) * size, g.pdf(x) * size, 1.0e-7) && law_near(g.cdf(mu + x) + g.cdf(mu - x), 1.0, 1.0e-14))
+    #assert(law_near(alg_normal_interval(g, x, x + size), g.cdf(x + size) - share, 1.0e-13))
+    y = e.quantile(share)
+    #assert(law_near((e.cdf(y + 1.0e-5 / size) - e.cdf(y)) / 1.0e-5, e.pdf(y) / size, 1.0e-4) && e.pdf(-1.0) == 0.0 && e.cdf(-1.0) == 0.0)
+    #assert(u.pdf(mu - 1.0) == 0.0 && u.pdf(mu + size + 1.0) == 0.0 && law_near(u.pdf(mu + 0.5 * size) * size, 1.0, 1.0e-12) && u.cdf(mu - 1.0) == 0.0 && u.cdf(mu + size + 1.0) == 1.0)
+    // Midpoint sums over the quantiles.
+    n = 200
+    first = 0.0
+    second = 0.0
+    for 0..n {
+        q = u.quantile((host.sys_to_float(it) + 0.5) / 200.0) - u.dist_mean()
+        first += q / 200.0
+        second += q * q / 200.0
+    }
+    #assert(law_near(first, 0.0, 1.0e-10) && law_near(second / u.dist_var(), 1.0, 1.0e-4) && g.dist_mean() == mu && g.dist_var() == size * size)
+    #assert(e.dist_mean() == 1.0 / size && law_near(e.dist_var(), e.dist_mean() * e.dist_mean(), 1.0e-9 * e.dist_var()))
+}
+
+#law("the tail of the normal distribution keeps its digits")
+algebra_normal_tail(power: i64) {
+    ensure power >= 1 && power <= 300 else { return }
+    n = Normal.{}
+    p = host.sys_pow(10.0, -host.sys_to_float(power))
+    #assert(law_near(n.cdf(n.quantile(p)) / p, 1.0, 1.0e-11))
+}
+
+#law("reals are a field with whole powers")
+algebra_reals(i: i64, j: i64) {
+    a = real(host.sys_to_float((i & 1023) - 512) / 16.0)
+    b = real(host.sys_to_float((j & 1023) - 512) / 16.0)
+    #assert(a.add(b).sub(b) == a && a.mul(b) == b.mul(a) && a.add(a.neg()).is_zero() && a.mul(a.one()) == a && a.add(a.zero()) == a)
+    #assert(a.is_zero() || (a.mul(a.inv()) == a.one() && b.div(a).mul(a) == b))
+    #assert(a.pow(3) == a.mul(a).mul(a) && a.pow(0) == a.one() && !(a == a.add(a.one())))
+}

@@ -1,0 +1,173 @@
+//! Laws for `std.math.integrate`: quadrature against antiderivatives known in closed form, and
+//! differential equations against their exact solutions, with the order each method promises.
+
+law_near(a: f64, b: f64, tol: f64) : bool => host.sys_abs(a - b) <= tol
+
+/// Coefficients between -4 and 4.
+law_poly(ks: _) : _ {
+    out = []
+    for ks { out = host.sys_arr_push(out, host.sys_to_float((it & 63) - 32) / 8.0) }
+    out
+}
+
+/// The integral of the polynomial `c` from `a` to `b`.
+law_area(c: _, a: f64, b: f64) : f64 {
+    sum = 0.0
+    pa = a
+    pb = b
+    for c {
+        sum += it * (pb - pa) / host.sys_to_float(index + 1)
+        pa = pa * a
+        pb = pb * b
+    }
+    sum
+}
+
+/// A number between -2 and 2.
+law_point(k: i64) : f64 => host.sys_to_float((k & 1023) - 512) / 256.0
+
+law_state(r: OdeResult) : f64 {
+    s = r.final()
+    s[0]
+}
+
+#law("polynomials are integrated exactly, with the sign of the orientation")
+quad_polynomials(ks: _, i: i64, j: i64) {
+    ensure host.sys_arr_len(ks) > 0 && host.sys_arr_len(ks) <= 9 else { return }
+    c = law_poly(ks)
+    f = tape_poly(c)
+    a = law_point(i)
+    b = law_point(j)
+    want = law_area(c, a, b)
+    r = quad_gk(f, a, b, 1.0e-11, 1.0e-11, 50)
+    back = quad_gk(f, b, a, 1.0e-11, 1.0e-11, 50)
+    #assert(r.converged && r.error >= 0.0 && law_near(r.value, want, 1.0e-10) && law_near(back.value, -want, 1.0e-10))
+    t = tanh_sinh(f, a, b, 1.0e-12)
+    #assert(law_near(t.value, want, 1.0e-9) && law_near(tanh_sinh(f, b, a, 1.0e-12).value, -want, 1.0e-9))
+}
+
+#law("the trapezoid rule is exact for lines and Simpson's for cubics; both add up samples only")
+quad_samples(ks: _, i: i64, n: i64) {
+    ensure host.sys_arr_len(ks) > 0 && n >= 1 && n <= 40 else { return }
+    c = law_poly(ks)
+    a = law_point(i)
+    h = 1.5 / host.sys_to_float(n)
+    line = c[0..(host.sys_arr_len(c) < 2 ? host.sys_arr_len(c) : 2)]
+    #assert(law_near(quad_trapz(quad_sample(tape_poly(line), a, a + 1.5, n), h), law_area(line, a, a + 1.5), 1.0e-11))
+    cubic = c[0..(host.sys_arr_len(c) < 4 ? host.sys_arr_len(c) : 4)]
+    ys = quad_sample(tape_poly(cubic), a, a + 1.5, n)
+    #assert(host.sys_arr_len(ys) == n + 1)
+    if n % 2 == 0 { #assert(law_near(quad_simpson(ys, h), law_area(cubic, a, a + 1.5), 1.0e-11)) }
+    if n % 2 == 1 { #assert(law_near(quad_simpson(quad_sample(tape_poly(line), a, a + 1.5, n), h), law_area(line, a, a + 1.5), 1.0e-11)) }
+}
+
+#law("the bell curve integrates to the square root of pi over the line, half of it from 0, and splits anywhere")
+quad_infinite(i: i64) {
+    f = quad_gaussian()
+    a = law_point(i)
+    root = 1.772453850905516
+    #assert(law_near(quad_gk_inf(f, 0.0, 2, 1.0e-11, 1.0e-11, 200).value, root, 1.0e-9))
+    right = quad_gk_inf(f, a, 1, 1.0e-11, 1.0e-11, 200)
+    left = quad_gk_inf(f, -a, 1, 1.0e-11, 1.0e-11, 200)
+    #assert(right.converged && law_near(right.value + left.value, root, 1.0e-9))
+    #assert(law_near(quad_gk(f, 0.0, a, 1.0e-12, 1.0e-12, 100).value + right.value, root / 2.0, 1.0e-9))
+}
+
+#law("singularities at the ends are integrated by tanh-sinh")
+quad_singular(k: i64) {
+    ensure k >= 1 && k <= 9 else { return }
+    // x^(-k/10) from 0 to 1 is 1 / (1 - k/10); up to k = 6 the ends are reached closely enough.
+    e = host.sys_to_float(k) / 10.0
+    f = ReverseTape.new()
+    x = @f.input()
+    y = @f.n_pow(x, -e)
+    @f.out(y)
+    if k <= 6 { #assert(law_near(tanh_sinh(f, 0.0, 1.0, 1.0e-10).value, 1.0 / (1.0 - e), 1.0e-5)) }
+    g = ReverseTape.new()
+    u = @g.input()
+    v = @g.n_ln(u)
+    @g.out(v)
+    b = host.sys_to_float(k)
+    #assert(law_near(tanh_sinh(g, 0.0, b, 1.0e-12).value, b * host.sys_ln(b) - b, 1.0e-10))
+}
+
+#law("exponential decay: every method meets its bound, forwards and backwards")
+ode_decay_exact(i: i64, j: i64) {
+    k = 0.25 + host.sys_to_float(i & 255) / 128.0
+    y0 = law_point(j)
+    f = ode_decay(k)
+    want = y0 * host.sys_exp(-k)
+    fine = rk4(f, 0.0, [y0], 1.0, 40)
+    #assert(fine.converged && fine.steps == 40 && fine.t_end() == 1.0 && law_near(law_state(fine), want, 1.0e-6))
+    // A fourth-order method gains a factor of about 16 from half the step.
+    coarse = host.sys_abs(law_state(rk4(f, 0.0, [y0], 1.0, 4)) - want)
+    half = host.sys_abs(law_state(rk4(f, 0.0, [y0], 1.0, 8)) - want)
+    #assert(half <= coarse / 12.0 + 1.0e-13)
+    d = dopri5(f, 0.0, [y0], 1.0, 1.0e-7, 1.0e-9, 0.0, 2000)
+    r = rosenbrock4(f, 0.0, [y0], 1.0, 1.0e-5, 1.0e-7, 0.0, 5000)
+    #assert(d.converged && law_near(law_state(d), want, 1.0e-6) && r.converged && law_near(law_state(r), want, 1.0e-4))
+    back = dopri5(f, 1.0, [want], 0.0, 1.0e-7, 1.0e-9, 0.0, 2000)
+    #assert(back.converged && back.t_end() == 0.0 && law_near(law_state(back), y0, 1.0e-5))
+    b1 = host.sys_abs(law_state(bdf2(f, 0.0, [y0], 1.0, 20)) - want)
+    b2 = host.sys_abs(law_state(bdf2(f, 0.0, [y0], 1.0, 40)) - want)
+    #assert(b1 < 0.02 && b2 <= b1 / 3.0 + 1.0e-10)
+}
+
+#law("oscillator, logistic growth and stiff relaxation follow their exact solutions")
+ode_exact(i: i64, j: i64) {
+    w = 0.5 + host.sys_to_float(i & 127) / 64.0
+    y0 = law_point(j)
+    s = dopri5(ode_oscillator(w), 0.0, [y0, 1.0], 2.0, 1.0e-7, 1.0e-9, 0.0, 5000)
+    end = s.final()
+    #assert(s.converged && law_near(end[0], y0 * host.sys_cos(2.0 * w) + host.sys_sin(2.0 * w) / w, 1.0e-5))
+    #assert(law_near(end[1] * end[1] + w * w * end[0] * end[0], 1.0 + w * w * y0 * y0, 2.0e-5) && s.state(0) == [y0, 1.0])
+    p = 0.1 + host.sys_abs(y0)
+    grown = 3.0 / (1.0 + (3.0 / p - 1.0) * host.sys_exp(-2.0 * w))
+    #assert(law_near(law_state(dopri5(ode_logistic(w, 3.0), 0.0, [p], 2.0, 1.0e-7, 1.0e-9, 0.0, 5000)), grown, 1.0e-5))
+    // Far too stiff for the step an explicit method could take in as many evaluations.
+    k = 1000.0 * w
+    want = ode_stiff_relax_exact(k, y0, 1.0)
+    stiff = rosenbrock4(ode_stiff_relax(k), 0.0, [y0], 1.0, 1.0e-4, 1.0e-6, 0.0, 5000)
+    #assert(stiff.converged && stiff.steps < 150 && law_near(law_state(stiff), want, 1.0e-3))
+    #assert(law_near(law_state(bdf2(ode_stiff_relax(k), 0.0, [y0], 1.0, 50)), want, 1.0e-3))
+}
+
+#law("a right side that depends on time is evaluated at the time of each stage")
+ode_driven(i: i64, j: i64) {
+    k = 0.5 + host.sys_to_float(i & 127) / 64.0
+    y0 = law_point(j)
+    f = ode_stiff_relax(k)
+    // y = (k^2 cos t + k sin t) / (k^2 + 1) + c exp(-k t)
+    want = (k * k * host.sys_cos(1.5) + k * host.sys_sin(1.5)) / (k * k + 1.0) + (y0 - k * k / (k * k + 1.0)) * host.sys_exp(-1.5 * k)
+    #assert(law_near(ode_stiff_relax_exact(k, y0, 1.5), want, 1.0e-13) && ode_rhs(f, 0.0, [1.0]) == [0.0])
+    // From 1/2 on, so that a sign error in the time shows.
+    y = ode_stiff_relax_exact(k, y0, 0.5)
+    #assert(law_near(law_state(rk4(f, 0.5, [y], 1.5, 20)), want, 2.0e-5))
+    #assert(law_near(law_state(dopri5(f, 0.5, [y], 1.5, 1.0e-7, 1.0e-8, 0.0, 5000)), want, 2.0e-6))
+    #assert(law_near(law_state(rosenbrock4(f, 0.5, [y], 1.5, 1.0e-5, 1.0e-6, 0.0, 5000)), want, 2.0e-4))
+    #assert(law_near(law_state(bdf2(f, 0.5, [y], 1.5, 25)), want, 8.0e-3))
+    // One step is the start value alone, of third order.
+    first = bdf2(f, 0.5, [y], 0.55, 1)
+    #assert(first.converged && law_near(law_state(first), ode_stiff_relax_exact(k, y0, 0.55), 1.0e-3))
+    #assert(law_near(law_state(bdf2(f, 0.5, [y], 0.505, 1)), ode_stiff_relax_exact(k, y0, 0.505), 1.0e-6))
+}
+
+#law("the linear solver returns the solution, or nothing for a singular matrix")
+ode_linear(ks: _, js: _) {
+    ensure host.sys_arr_len(ks) >= 9 && host.sys_arr_len(js) >= 3 else { return }
+    a = law_poly(ks[0..9])
+    // A dominant diagonal keeps the matrix regular.
+    for 0..3 { a[it * 4] = a[it * 4] < 0.0 ? a[it * 4] - 9.0 : a[it * 4] + 9.0 }
+    x = law_poly(js[0..3])
+    b = []
+    for 0..3 { b = host.sys_arr_push(b, a[it * 3] * x[0] + a[it * 3 + 1] * x[1] + a[it * 3 + 2] * x[2]) }
+    got = ode_lin_solve(a, b, 3)
+    #assert(host.sys_arr_len(got) == 3 && law_near(got[0], x[0], 1.0e-12) && law_near(got[1], x[1], 1.0e-12) && law_near(got[2], x[2], 1.0e-12))
+    // Rows in another order: every pivot has to be looked for.
+    turned_rows = []
+    for 0..9 { turned_rows = host.sys_arr_push(turned_rows, a[(it + 3) % 9]) }
+    turned = ode_lin_solve(turned_rows, [b[1], b[2], b[0]], 3)
+    #assert(host.sys_arr_len(turned) == 3 && law_near(turned[0], x[0], 1.0e-12) && law_near(turned[1], x[1], 1.0e-12) && law_near(turned[2], x[2], 1.0e-12))
+    for 0..3 { a[6 + it] = a[it] }
+    #assert(ode_lin_solve(a, b, 3) == [])
+}

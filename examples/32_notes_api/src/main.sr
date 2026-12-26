@@ -1,0 +1,138 @@
+// A notes API that keeps its notes: in a SQLite file, or in PostgreSQL when DATABASE_URL says so.
+//
+// Run:   super run examples/32_notes_api/
+//        DATABASE_URL=postgres://user:secret@localhost/notes super run examples/32_notes_api/
+// Test:  super test examples/32_notes_api/      (SUPER_TEST_PG_URL adds a PostgreSQL run)
+//
+//   curl -d '{"text":"Buy tea"}' localhost:3032/notes
+//   curl localhost:3032/notes?q=tea
+
+use std.core.str
+use std.db.migrate
+use std.db.postgres
+use std.db.sqlite
+use std.fmt.json
+use std.net.http
+use std.sys.env
+use std.sys.proc
+
+/// The tables, oldest change first. `id` is the one thing the two databases spell differently.
+steps(id: str) : _ => [
+    Migration.{version: 1, name: "notes", up: "CREATE TABLE notes (id {id}, body TEXT NOT NULL)", down: "DROP TABLE notes"},
+    Migration.{version: 2, name: "pinned", up: "ALTER TABLE notes ADD COLUMN pinned BOOLEAN NOT NULL DEFAULT FALSE", down: "ALTER TABLE notes DROP COLUMN pinned"},
+]
+
++open_sqlite(path: str) : Sqlite! {
+    db = Sqlite.open(path) or err { fail err }
+    migrate(db, steps("INTEGER PRIMARY KEY")) or err { fail err }
+    db
+}
+
++open_postgres(url: str) : Pg! {
+    db = Pg.open(url, 8) or err { fail err }
+    migrate(db, steps("BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY")) or err { fail err }
+    db
+}
+
+/// The database behind `url`, with its tables up to date. `Sqlite` and `Pg` take the same calls, and
+/// both read `$1`, so the handlers do not care which one they get.
++open_db(url: str) : _! {
+    if starts_with(url, "postgres") { return open_postgres(url) }
+    open_sqlite(url)
+}
+
+broken(why: str) : Response {
+    print("database: {why}")
+    unavailable({error: "the database did not answer"})
+}
+
+list_notes(db: _, req: Request) : Response {
+    like = "%" + (query_value(req.path, "q") or "") + "%"
+    notes = db.query("SELECT id, body, pinned FROM notes WHERE body LIKE $1 ORDER BY pinned DESC, id LIMIT 100", [like]) or err { return broken("{err}") }
+    ok({notes})
+}
+
+add_note(db: _, req: Request) : Response {
+    body = json_get_str(req.body, "text") or ""
+    ensure body != "" else { return bad_request({error: "text required"}) }
+    note = db.query_one("INSERT INTO notes (body) VALUES ($1) RETURNING id, body, pinned", [body]) or err { return broken("{err}") }
+    created(note)
+}
+
+/// Run `sql` for the note the path names.
+change_note(db: _, req: Request, sql: str) : Response {
+    n = db.run(sql, [req.param_int("id", 0)]) or err { return broken("{err}") }
+    n == 1 ? ok({changed: n}) : not_found({error: "no such note"})
+}
+
++build_app(db: _) : App {
+    #routes {
+        get "/notes" |req| { list_notes(db, req) }
+        post "/notes" |req| { add_note(db, req) }
+        post "/notes/:id/pin" |req| { change_note(db, req, "UPDATE notes SET pinned = NOT pinned WHERE id = $1") }
+        delete "/notes/:id" |req| { change_note(db, req, "DELETE FROM notes WHERE id = $1") }
+    }
+}
+
++main() {
+    db = open_db(env_get_or("DATABASE_URL", "notes.db")) or err {
+        print("cannot open the database: {err}")
+        return 1
+    }
+    addr = env_get_or("SUPER_ADDR", "127.0.0.1:3032")
+    print("listening on {addr}")
+    app = build_app(db)
+    @app.serve(addr) or err {
+        print("cannot serve on {addr}: {err}")
+        return 1
+    }
+    0
+}
+
+/// Every route, against either database.
+exercise(db: _) {
+    app = build_app(db)
+    web = TestClient.new(app)
+    assert_eq(@web.post("/notes", "{}").status, 400)
+    made = @web.post("/notes", json_encode({text: "Buy tea"}))
+    assert_eq(made.status, 201)
+    id = json_get_int(made.body, "id") or 0
+    evil = "x'); DROP TABLE notes; -- é"
+    made = @web.post("/notes", json_encode({text: evil}))
+    assert_eq(json_get_str(made.body, "body") or "", evil)
+    #assert(contains(@web.get("/notes").body, "Buy tea"))
+    found = @web.get("/notes?q=tea")
+    #assert(contains(found.body, "Buy tea"))
+    #assert(!contains(found.body, "DROP"))
+    assert_eq(@web.post("/notes/{id}/pin", "").status, 200)
+    #assert(contains(@web.get("/notes?q=tea").body, "\"pinned\":true"))
+    assert_eq(@web.delete("/notes/{id}").status, 200)
+    assert_eq(@web.delete("/notes/{id}").status, 404)
+}
+
+test "sqlite: every route, and the notes outlive a reopen" {
+    path = "{fs_temp_dir()}/super-notes-{proc_pid()}.db"
+    db = open_sqlite(path) or err { panic "{err}" }
+    exercise(db)
+    @db.close()
+    db = open_sqlite(path) or err { panic "{err}" }
+    assert_eq(db.value("SELECT count(*) FROM notes", []) or 0, 1)
+    @db.close()
+    app = build_app(db)
+    web = TestClient.new(app)
+    assert_eq(@web.get("/notes").status, 503)
+    fs_remove(path) or false
+}
+
+test "live: postgres serves the same routes" {
+    url = env_get_or("SUPER_TEST_PG_URL", "")
+    ensure url != "" else { return print("skipped (set SUPER_TEST_PG_URL): notes on postgres") }
+    // Its own schema, so that nothing else in the database is touched.
+    admin = Pg.open(url, 1) or err { panic "{err}" }
+    admin.exec("DROP SCHEMA IF EXISTS super_notes CASCADE; CREATE SCHEMA super_notes") or err { panic "{err}" }
+    db = open_postgres(url + (contains(url, "?") ? "&" : "?") + "options=-c%20search_path%3Dsuper_notes") or err { panic "{err}" }
+    exercise(db)
+    @db.close()
+    admin.exec("DROP SCHEMA super_notes CASCADE") or err { panic "{err}" }
+    @admin.close()
+}

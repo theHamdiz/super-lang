@@ -1,0 +1,124 @@
+//! Laws for `std.io.watch`: the changes between two snapshots lead from one to the other, nothing is
+//! said twice, and waiting for a quiet moment loses nothing.
+
+use std.core.str
+use std.sys.time
+
+/// `n` in 0 to `top`, excluded.
+law_pick(n: i64, top: i64) : i64 => (n & 1048575) % top
+
+/// A path in a small tree.
+law_path(n: i64) : str => ["r/a", "r/b", "r/d", "r/d/a", "r/d/e", "r/d/e/x", "r/f/x", "r/f"][law_pick(n, 8)]
+
+/// `tree` after some steps: files made, changed, renamed and removed.
+law_steps(from: MemTree, xs: _) : MemTree {
+    tree = from
+    for xs {
+        path, other = law_path(it), law_path(it >> 3)
+        when law_pick(it >> 6, 5) {
+            // Below a file nothing can be made.
+            0 => { if law_free(tree, path) { @tree.put(path, "{law_pick(it >> 9, 3)}", law_pick(it >> 11, 3)) } }
+            1 => { if law_free(tree, path) { @tree.make_dir(path) } }
+            2 => { @tree.remove(path) }
+            else => { if path != other && !starts_with(other, path + "/") && law_free(tree, other) && !law_there(tree, other) { @tree.rename(path, other) } }
+        }
+    }
+    tree
+}
+
+/// Is every directory above `path` a directory or missing, and `path` no directory?
+law_free(tree: MemTree, path: str) : bool {
+    parts = split(path, "/")
+    for 1..len(parts) {
+        above = parts.take(it).join("/")
+        if !(tree.look(above, false) or FileInfo{is_dir: true}).is_dir { return false }
+    }
+    !(tree.look(path, false) or FileInfo{}).is_dir
+}
+
+law_there(tree: MemTree, path: str) : bool {
+    _ = tree.look(path, false) or return false
+    true
+}
+
+law_start() : MemTree => MemTree.of({"r/a": "0", "r/b": "1", "r/d/a": "2", "r/d/e/x": "0"})
+
+law_snapshot(tree: MemTree, before: TreeSnapshot, now_s: i64) : TreeSnapshot => TreeSnapshot.take([Walker.new(tree, "r")], before, now_s)
+
+/// The paths and kinds of `from` after the changes, or a complaint about one that does not fit.
+law_apply(from: TreeSnapshot, changes: [Change]) : {str: bool} {
+    now: {str: bool} = {}
+    for path in from.files.keys() { now[path] = (from.files[path] or FileInfo{}).is_dir }
+    for change in changes {
+        path = change.path
+        when change.kind {
+            ChangeKind.Created => {
+                #assert(!now.has(path))
+                now[path] = change.is_dir
+            }
+            ChangeKind.Removed => {
+                #assert(now[path] == change.is_dir && !now.keys().any(|p| => starts_with(p, path + "/")))
+                _ = @now.remove(path)
+            }
+            ChangeKind.Modified => { #assert(now[path] == false) }
+            ChangeKind.Renamed => {
+                #assert(now[change.from] == change.is_dir && !now.has(path))
+                for old in now.keys() {
+                    continue if old != change.from && !starts_with(old, change.from + "/")
+                    now[path + strip_prefix(old, change.from)] = now[old] or false
+                    _ = @now.remove(old)
+                }
+            }
+        }
+    }
+    now
+}
+
+#law("the changes, done one after the other, make the later tree out of the earlier one")
+watch_changes_lead_there(xs: _, ys: _) {
+    start = law_steps(law_start(), xs)
+    a = law_snapshot(start, TreeSnapshot{}, 1)
+    b = law_snapshot(law_steps(start, ys), a, 2)
+    got = law_apply(a, a.changes_to(b))
+    #assert(got == law_apply(b, []))
+}
+
+#law("a tree has no changes to itself, and whatever differs is told")
+watch_no_change_no_news(xs: _, ys: _) {
+    start = law_steps(law_start(), xs)
+    a = law_snapshot(start, TreeSnapshot{}, 1)
+    #assert(a.changes_to(a) == [] && a.changes_to(law_snapshot(start, a, 2)) == [])
+    b = law_snapshot(law_steps(start, ys), a, 2)
+    changes = a.changes_to(b)
+    for path in b.files.keys() {
+        new = b.files[path] or FileInfo{}
+        continue if new.is_dir || a.files[path] == new && a.digests[path] == b.digests[path]
+        // Told by itself, or as a part of a directory that was renamed.
+        #assert(changes.any(|c| => c.path == path || (c.kind == ChangeKind.Renamed && starts_with(path, c.path + "/"))))
+    }
+}
+
+#law("what is told after quiet moments adds up to the whole way, however often the tree is looked at")
+watch_tells_everything(xs: _, times: _) {
+    tree = law_start()
+    first = law_snapshot(tree, TreeSnapshot{}, 1)
+    watcher = Watcher.fed(first)
+    watcher.quiet, watcher.max_wait = Duration.ns(5), Duration.ns(20)
+    known = law_apply(first, [])
+    now, last = 0, first
+    for x in xs {
+        tree = law_steps(tree, [x])
+        now += index < len(times) ? law_pick(times[index], 12) : 1
+        last = law_snapshot(tree, last, 2)
+        known = law_apply(law_only(known), @watcher.feed(last, now))
+    }
+    known = law_apply(law_only(known), @watcher.feed(last, now + 100))
+    #assert(known == law_apply(last, []) && @watcher.feed(last, now + 200) == [])
+}
+
+/// A snapshot of which only paths and kinds are known.
+law_only(paths: {str: bool}) : TreeSnapshot {
+    out = TreeSnapshot{}
+    for path in paths.keys() { out.files[path] = FileInfo{is_dir: paths[path] or false} }
+    out
+}

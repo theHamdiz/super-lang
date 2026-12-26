@@ -1,0 +1,1184 @@
+//! std.core.sketch — summaries of streams that are too long to keep
+//!
+//! Import with:
+//!   use std.core.sketch
+//!
+//!   visitors = HyperLogLog.new(12) or panic "a wrong precision"
+//!   for addresses { @visitors.add(it) }
+//!   print("about {visitors.count()} different visitors")
+//!
+//! Each summary reads a stream once, takes a fixed amount of memory and gives an answer with a known
+//! error:
+//!
+//! | type          | question                                | error                                   |
+//! |---------------|-----------------------------------------|-----------------------------------------|
+//! | `HyperLogLog` | how many different items?               | 1.04 / sqrt(2^precision), one deviation |
+//! | `CountMin`    | how often did this item come?           | too high by at most e / width of all    |
+//! | `TopK`        | which items came most often?            | too high by at most 1 / capacity of all |
+//! | `Quantiles`   | what is the median, the 99th percentile?| in rank, mostly below 2 / size          |
+//! | `Reservoir`   | what does a typical item look like?     | none: a uniform sample                  |
+//!
+//! `absorb` merges two summaries with the same settings; the result obeys the same bound for both
+//! streams together, so parts of a stream may be read on different machines. `to_bytes` and
+//! `from_bytes` carry a summary there. `from_bytes` checks what it is given and fails on data that no
+//! summary could have written, but it cannot tell whether the numbers are true.
+//!
+//! The bounds hold for items that were not chosen with the hash function in mind. Somebody who knows
+//! this module can construct items that spoil the answers of `HyperLogLog` and `CountMin`.
+
+use std.core.collections
+use std.core.str
+
+// --- random bits and hashes ------------------------------------------------------------------------
+
+/// Spreads the bits of a word over all 64 bits, one to one.
+mixed(word: i64) : i64 {
+    x = (word ^ (word >>> 30)) * -4658895280553007687
+    x = (x ^ (x >>> 27)) * -7723592293110705685
+    x ^ (x >>> 31)
+}
+
+/// The step between two states of the random numbers: 2^64 divided by the golden ratio.
+STEP = -7046029254386353131
+
+/// A 64-bit hash of a text. Saved summaries depend on it, so it must never change.
+hash_of(text: str) : i64 {
+    h = -3750763034362895579
+    for 0..len(text) { h = (h ^ host.sys_byte_at(text, it)) * 1099511628211 }
+    mixed(h)
+}
+
+/// A number from 0 to `n - 1`, from the random state `state`. All are equally likely.
+draw_below(@state: i64, n: i64) : i64 {
+    top = 0x7FFF_FFFF_FFFF_FFFF
+    loop {
+        state += STEP
+        r = mixed(state) & top
+        // The last numbers do not fill a whole round.
+        if r < top - top % n { return r % n }
+    }
+    0
+}
+
+// --- saving ---------------------------------------------------------------------------------------------
+
+/// Adds the lowest `size` bytes of `value`, the highest one first.
+put_word(@out: [i64], value: i64, size: i64) {
+    for 0..size { @out.push((value >>> (8 * (size - 1 - it))) & 255) }
+}
+
+put_text(@out: [i64], text: str) {
+    put_word(@out, len(text), 4)
+    for 0..len(text) { @out.push(host.sys_byte_at(text, it)) }
+}
+
+/// Reads saved bytes from front to back. What is missing is read as 0 and noted in `sound`.
+Saved = {
+    bytes: [i64]
+    at: i64 = 0
+    sound: bool = true
+
+    /// Checks the mark that begins every summary: two letters and the version of the format.
+    begin(bytes: [i64], mark: i64) : Saved {
+        r = Saved{bytes}
+        if @r.word(3) != mark { r.sound = false }
+        r
+    }
+
+    word(@self, size: i64) : i64 {
+        if size > len(self.bytes) - self.at {
+            self.sound = false
+            return 0
+        }
+        value = 0
+        for 0..size {
+            byte = self.bytes[self.at + it]
+            if byte < 0 || byte > 255 { self.sound = false }
+            value = value << 8 | (byte & 255)
+        }
+        self.at += size
+        value
+    }
+
+    text(@self) : str {
+        size = @self.word(4)
+        if size > len(self.bytes) - self.at {
+            self.sound = false
+            return ""
+        }
+        part = self.bytes[self.at..(self.at + size)]
+        self.at += size
+        for part { if it < 0 || it > 255 { self.sound = false } }
+        if !self.sound { return "" }
+        text = host.sys_bytes_to_str(part)
+        // Bytes that are no valid text do not come back the same.
+        if host.sys_str_to_bytes(text) != part { self.sound = false }
+        text
+    }
+
+    left(self) : i64 => len(self.bytes) - self.at
+}
+
+LARGEST = 1.7976931348623157e308
+
+/// The 64 bits of a float that is not NaN.
+bits_of(x: f64) : i64 {
+    sign = if x < 0.0 || (x == 0.0 && 1.0 / x < 0.0) { 1 << 63 } else { 0 }
+    size = host.sys_abs(x)
+    if size == 0.0 { return sign }
+    if size > LARGEST { return sign | 0x7FF << 52 }
+    exponent = 1075
+    // Each step is exact: it changes the exponent only, and small numbers just gain room.
+    while size < 4503599627370496.0 && exponent > 1 {
+        size = size * 2.0
+        exponent -= 1
+    }
+    while size >= 9007199254740992.0 {
+        size = size / 2.0
+        exponent += 1
+    }
+    whole = host.sys_to_int(size)
+    // Numbers below 2^-1022 have no hidden first bit, and the exponent 0.
+    if whole < 0x10_0000_0000_0000 { sign | whole } else { sign | exponent << 52 | (whole & 0xF_FFFF_FFFF_FFFF) }
+}
+
+float_of(bits: i64) : f64 {
+    exponent = (bits >>> 52) & 0x7FF
+    whole = bits & 0xF_FFFF_FFFF_FFFF
+    size = 0.0
+    if exponent == 0x7FF {
+        size = whole == 0 ? 1.0 / 0.0 : 0.0 / 0.0
+    } else {
+        size = host.sys_to_float(exponent == 0 ? whole : whole | 0x10_0000_0000_0000)
+        for (exponent == 0 ? 1 : exponent)..1075 { size = size / 2.0 }
+        for 1075..exponent { size = size * 2.0 }
+    }
+    bits < 0 ? -size : size
+}
+
+// --- how many different items ------------------------------------------------------------------------------
+
+/// Counts different items (HyperLogLog, with the estimator of Ertl, which is good for small and large
+/// numbers alike). With precision `p` it keeps `2^p` small numbers. The standard error is
+/// `1.04 / sqrt(2^p)`: 1.6 % for 12 and 0.8 % for 14, so the result is within twice that 95 % of the
+/// time. Below some hundred items the count is mostly exact or nearly so.
++HyperLogLog: Eq = {
+    -precision: i64
+    -registers: [i64]
+
+    /// An empty summary. Fails unless `precision` is between 4 and 16.
+    new(precision: i64) : HyperLogLog! {
+        ensure precision >= 4 && precision <= 16 else {
+            fail "sketch: the precision must be between 4 and 16"
+        }
+        HyperLogLog{precision, registers: [0; 1 << precision]}
+    }
+
+    /// Notes an item. Items that were there before change nothing.
+    add(@self, item: str) {
+        hash = hash_of(item)
+        place = hash >>> (64 - self.precision)
+        // The place of the first 1 behind the bits that were just used; the added one ends the search.
+        rest = hash << self.precision | 1 << (self.precision - 1)
+        rank = 1
+        while rest > 0 {
+            rest = rest << 1
+            rank += 1
+        }
+        if rank > self.registers[place] { self.registers[place] = rank }
+    }
+
+    /// The number of different items, as an estimate.
+    estimate(self) : f64 {
+        most = 64 - self.precision
+        counts = [0; most + 2]
+        for self.registers { counts[it] += 1 }
+        size = host.sys_to_float(len(self.registers))
+        if counts[0] == len(self.registers) { return 0.0 }
+        z = size * tau(1.0 - counts[most + 1] / size)
+        for 0..most { z = 0.5 * (z + counts[most - it]) }
+        z += size * sigma(counts[0] / size)
+        // The constant is 1 / (2 ln 2).
+        0.7213475204444817 * size * size / z
+    }
+
+    /// The estimate as a whole number.
+    count(self) : i64 => host.sys_to_int(self.estimate() + 0.5)
+
+    /// Adds what `other` has seen. The result is the same as if one summary had read both streams.
+    /// Fails if the precisions differ.
+    absorb(@self, other: HyperLogLog) : bool! {
+        ensure self.precision == other.precision else {
+            fail "sketch: the precisions differ"
+        }
+        for other.registers { if it > self.registers[index] { self.registers[index] = it } }
+        true
+    }
+
+    /// Do both hold the same? That is so after the same items, in any order.
+    eq(self, other: HyperLogLog) : bool => self.precision == other.precision && self.registers == other.registers
+
+    /// The summary as bytes: 4 and one for each register.
+    to_bytes(self) : [i64] {
+        out: [i64] = []
+        put_word(@out, 0x484C01, 3)
+        put_word(@out, self.precision, 1)
+        for self.registers { @out.push(it) }
+        out
+    }
+
+    /// Reads what `to_bytes` wrote. Fails if the bytes are damaged.
+    from_bytes(bytes: [i64]) : HyperLogLog! {
+        r = Saved.begin(bytes, 0x484C01)
+        precision = @r.word(1)
+        ensure r.sound && precision >= 4 && precision <= 16 && r.left() == 1 << precision else {
+            fail "sketch: these bytes hold no HyperLogLog"
+        }
+        registers = bytes[4..len(bytes)]
+        ensure registers.all(it >= 0 && it <= 65 - precision) else {
+            fail "sketch: these bytes hold no HyperLogLog"
+        }
+        HyperLogLog{precision, registers}
+    }
+}
+
+/// x + the sum of x^(2^k) * 2^(k-1) for k from 1 on: corrects for registers that are still 0.
+sigma(x: f64) : f64 {
+    power = x
+    factor = 1.0
+    sum = x
+    loop {
+        power = power * power
+        before = sum
+        sum += power * factor
+        factor = factor * 2.0
+        if sum == before { return sum }
+    }
+    sum
+}
+
+/// The same for registers that are at their upper end.
+tau(x: f64) : f64 {
+    if x == 0.0 || x == 1.0 { return 0.0 }
+    root = x
+    factor = 1.0
+    sum = 1.0 - x
+    loop {
+        root = host.sys_sqrt(root)
+        before = sum
+        factor = factor * 0.5
+        sum -= (1.0 - root) * (1.0 - root) * factor
+        if sum == before { return sum / 3.0 }
+    }
+    sum
+}
+
+// --- how often an item came ------------------------------------------------------------------------------------
+
+/// Counts how often each item came (Count-Min). An answer is never too low. It is too high by more than
+/// `e / width` of the total count with a probability of at most `e^-depth`, where e is 2.718.
++CountMin: Eq = {
+    -width: i64
+    -depth: i64
+    -total: i64 = 0
+    // One row behind the other.
+    -counts: [i64]
+
+    /// An empty summary with `depth` rows of `width` counters. Fails unless `width` is between 1 and
+    /// 2^24 and `depth` between 1 and 32.
+    new(width: i64, depth: i64) : CountMin! {
+        ensure width >= 1 && width <= 1 << 24 && depth >= 1 && depth <= 32 else {
+            fail "sketch: the width must be between 1 and 2^24, and the depth between 1 and 32"
+        }
+        CountMin{width, depth, counts: [0; width * depth]}
+    }
+
+    /// The smallest summary whose answers are too high by more than the share `error` of the total only
+    /// with the probability `risk`. Fails if that needs more than `new` allows, and unless both lie
+    /// between 0 and 1.
+    for_error(error: f64, risk: f64) : CountMin! {
+        ensure error > 0.0 && error < 1.0 && risk > 0.0 && risk < 1.0 else {
+            fail "sketch: the error and the risk must lie between 0 and 1"
+        }
+        ensure error > 1.0e-7 else {
+            fail "sketch: the width must be between 1 and 2^24, and the depth between 1 and 32"
+        }
+        width = -host.sys_to_int(host.sys_floor(-2.718281828459045 / error))
+        depth = 1
+        left = risk * 2.718281828459045
+        while left < 1.0 && depth <= 32 {
+            left = left * 2.718281828459045
+            depth += 1
+        }
+        CountMin.new(width, depth)
+    }
+
+    /// How many counters there are in a row.
+    width_of_rows(self) : i64 => self.width
+
+    /// How many rows there are.
+    row_count(self) : i64 => self.depth
+
+    /// The place of a hash in a row. Every row mixes the hash anew, so that two items which meet in one
+    /// row are not more likely to meet in the next.
+    -place(self, hash: i64, row: i64) : i64 => row * self.width + (mixed(hash + (row + 1) * STEP) >>> 1) % self.width
+
+    /// Counts an item once.
+    add(@self, item: str) {
+        hash = hash_of(item)
+        for row in 0..self.depth { self.counts[self.place(hash, row)] += 1 }
+        self.total += 1
+    }
+
+    /// Counts an item `count` times. Fails if `count` is negative, and if the total would exceed 2^62.
+    add_many(@self, item: str, count: i64) : bool! {
+        ensure count >= 0 && count <= (1 << 62) - self.total else {
+            fail "sketch: a count must not be negative, nor the total larger than 2^62"
+        }
+        hash = hash_of(item)
+        for row in 0..self.depth { self.counts[self.place(hash, row)] += count }
+        self.total += count
+        true
+    }
+
+    /// How often the item came, or somewhat more.
+    count(self, item: str) : i64 {
+        hash = hash_of(item)
+        least = self.total
+        for row in 0..self.depth {
+            found = self.counts[self.place(hash, row)]
+            if found < least { least = found }
+        }
+        least
+    }
+
+    /// How many items were counted in all.
+    total_count(self) : i64 => self.total
+
+    /// Adds the counts of `other`. The result is the same as if one summary had read both streams. Fails
+    /// if the widths or depths differ, and if the total would exceed 2^62.
+    absorb(@self, other: CountMin) : bool! {
+        ensure self.width == other.width && self.depth == other.depth else {
+            fail "sketch: the widths or depths differ"
+        }
+        ensure other.total <= (1 << 62) - self.total else {
+            fail "sketch: a count must not be negative, nor the total larger than 2^62"
+        }
+        for other.counts { self.counts[index] += it }
+        self.total += other.total
+        true
+    }
+
+    /// Do both hold the same? That is so after the same items, in any order.
+    eq(self, other: CountMin) : bool => self.width == other.width && self.total == other.total && self.counts == other.counts
+
+    /// The summary as bytes: 16 and eight for each counter.
+    to_bytes(self) : [i64] {
+        out: [i64] = []
+        put_word(@out, 0x434D01, 3)
+        put_word(@out, self.depth, 1)
+        put_word(@out, self.width, 4)
+        put_word(@out, self.total, 8)
+        for self.counts { put_word(@out, it, 8) }
+        out
+    }
+
+    /// Reads what `to_bytes` wrote. Fails if the bytes are damaged.
+    from_bytes(bytes: [i64]) : CountMin! {
+        r = Saved.begin(bytes, 0x434D01)
+        depth = @r.word(1)
+        width = @r.word(4)
+        total = @r.word(8)
+        ensure r.sound && total >= 0 && total <= 1 << 62 && r.left() == 8 * width * depth else {
+            fail "sketch: these bytes hold no CountMin"
+        }
+        s = CountMin.new(width, depth) or fail "sketch: these bytes hold no CountMin"
+        for row in 0..depth {
+            // Every item was counted once in every row.
+            missing = total
+            for i in 0..width {
+                count = @r.word(8)
+                ensure count >= 0 && count <= missing else {
+                    fail "sketch: these bytes hold no CountMin"
+                }
+                missing -= count
+                s.counts[row * width + i] = count
+            }
+            ensure missing == 0 && r.sound else {
+                fail "sketch: these bytes hold no CountMin"
+            }
+        }
+        s.total = total
+        s
+    }
+}
+
+// --- the most frequent items --------------------------------------------------------------------------------------
+
+/// An item of a `TopK`. It came at least `count - excess` times and at most `count` times.
++Frequent: Eq = {
+    item: str
+    count: i64
+    excess: i64 = 0
+
+    /// Are all three parts the same?
+    eq(self, other: Frequent) : bool => self.item == other.item && self.count == other.count && self.excess == other.excess
+}
+
+/// Finds the most frequent items (Space-Saving). It keeps `capacity` items. Of `n` items in all, each
+/// one that came more than `n / capacity` times is among them, and no count is too high by more than
+/// that, nor ever too low. As long as there are no more than `capacity` different items, all counts are
+/// exact. To name the first ten with confidence, use a capacity of some hundred.
++TopK = {
+    -capacity: i64
+    -total: i64 = 0
+    // A heap with the rarest item first, and where each item stands in it.
+    -heap: [Frequent] = []
+    -places: Dict[str, i64]
+
+    /// An empty summary for `capacity` items. Fails unless that is between 1 and 2^24.
+    new(capacity: i64) : TopK! {
+        ensure capacity >= 1 && capacity <= 1 << 24 else {
+            fail "sketch: the capacity must be between 1 and 2^24"
+        }
+        TopK{capacity, places: Dict[str, i64].new()}
+    }
+
+    /// How many items were counted in all.
+    total_count(self) : i64 => self.total
+
+    -place(@self, at: i64, entry: Frequent) {
+        self.heap[at] = entry
+        _ = @self.places.put(entry.item, at)
+    }
+
+    /// Moves an entry whose count has grown away from the top.
+    -sink(@self, start: i64) {
+        at = start
+        entry = self.heap[at]
+        loop {
+            below = 2 * at + 1
+            if below >= len(self.heap) { break }
+            if below + 1 < len(self.heap) && self.heap[below + 1].count < self.heap[below].count { below += 1 }
+            if self.heap[below].count >= entry.count { break }
+            @self.place(at, self.heap[below])
+            at = below
+        }
+        @self.place(at, entry)
+    }
+
+    -rise(@self, start: i64) {
+        at = start
+        entry = self.heap[at]
+        while at > 0 && self.heap[(at - 1) / 2].count > entry.count {
+            @self.place(at, self.heap[(at - 1) / 2])
+            at = (at - 1) / 2
+        }
+        @self.place(at, entry)
+    }
+
+    /// Counts an item once.
+    add(@self, item: str) { @self.count_in(item, 1) }
+
+    /// Counts an item `count` times. Fails if `count` is negative, and if the total would exceed 2^62.
+    add_many(@self, item: str, count: i64) : bool! {
+        ensure count >= 0 && count <= (1 << 62) - self.total else {
+            fail "sketch: a count must not be negative, nor the total larger than 2^62"
+        }
+        if count > 0 { @self.count_in(item, count) }
+        true
+    }
+
+    -count_in(@self, item: str, count: i64) {
+        self.total += count
+        at = self.places.get(item) or -1
+        if at >= 0 {
+            self.heap[at].count += count
+            @self.sink(at)
+            return
+        }
+        if len(self.heap) < self.capacity {
+            @self.heap.push(Frequent{item, count})
+            @self.rise(len(self.heap) - 1)
+            return
+        }
+        // The rarest item gives way. The new one may have come as often before without being noted.
+        gone = self.heap[0]
+        _ = @self.places.remove(gone.item)
+        self.heap[0] = Frequent{item, count: gone.count + count, excess: gone.count}
+        @self.sink(0)
+    }
+
+    /// The most that an item can have come which is not in the list.
+    -unseen(self) : i64 => if len(self.heap) < self.capacity { 0 } else { self.heap[0].count }
+
+    /// What is known about an item, whether it is kept or not.
+    count(self, item: str) : Frequent {
+        at = self.places.get(item) or -1
+        if at >= 0 { return self.heap[at] }
+        Frequent{item, count: self.unseen(), excess: self.unseen()}
+    }
+
+    /// The `n` most frequent items, the most frequent one first. Items with equal counts stand in the
+    /// order of their texts.
+    top(self, n: i64) : [Frequent] {
+        ranked = by_frequency(self.heap)
+        if n >= len(ranked) { ranked } else { ranked[0..(n < 0 ? 0 : n)] }
+    }
+
+    /// Adds the counts of `other`. The bounds hold for both streams together. Fails if the capacities
+    /// differ, and if the total would exceed 2^62.
+    absorb(@self, other: TopK) : bool! {
+        ensure self.capacity == other.capacity else {
+            fail "sketch: the capacities differ"
+        }
+        ensure other.total <= (1 << 62) - self.total else {
+            fail "sketch: a count must not be negative, nor the total larger than 2^62"
+        }
+        both: [Frequent] = []
+        for self.heap {
+            o = other.count(it.item)
+            @both.push(Frequent{item: it.item, count: it.count + o.count, excess: it.excess + o.excess})
+        }
+        for other.heap {
+            if self.places.has(it.item) { continue }
+            @both.push(Frequent{item: it.item, count: it.count + self.unseen(), excess: it.excess + self.unseen()})
+        }
+        kept = by_frequency(both)
+        if len(kept) > self.capacity { @kept.truncate(self.capacity) }
+        @self.fill(kept)
+        self.total += other.total
+        true
+    }
+
+    /// Takes entries in falling order of their counts as the new content.
+    -fill(@self, ranked: [Frequent]) {
+        // A list in rising order is a heap.
+        self.heap = ranked.reversed()
+        self.places = Dict[str, i64].new()
+        for self.heap { _ = @self.places.put(it.item, index) }
+    }
+
+    /// The summary as bytes: 16, and 20 with its text for each item.
+    to_bytes(self) : [i64] {
+        out: [i64] = []
+        put_word(@out, 0x544B01, 3)
+        put_word(@out, self.capacity, 4)
+        put_word(@out, self.total, 8)
+        put_word(@out, len(self.heap), 4)
+        for by_frequency(self.heap) {
+            put_text(@out, it.item)
+            put_word(@out, it.count, 8)
+            put_word(@out, it.excess, 8)
+        }
+        out
+    }
+
+    /// Reads what `to_bytes` wrote. Fails if the bytes are damaged.
+    from_bytes(bytes: [i64]) : TopK! {
+        r = Saved.begin(bytes, 0x544B01)
+        capacity = @r.word(4)
+        total = @r.word(8)
+        size = @r.word(4)
+        ensure r.sound && total >= 0 && total <= 1 << 62 && size <= capacity else {
+            fail "sketch: these bytes hold no TopK"
+        }
+        s = TopK.new(capacity) or fail "sketch: these bytes hold no TopK"
+        entries: [Frequent] = []
+        // What came for certain cannot be more than all.
+        missing = total
+        for 0..size {
+            item = @r.text()
+            count = @r.word(8)
+            excess = @r.word(8)
+            ensure r.sound && count > 0 && excess >= 0 && excess < count && count - excess <= missing else {
+                fail "sketch: these bytes hold no TopK"
+            }
+            missing -= count - excess
+            entry = Frequent{item, count, excess}
+            ensure index == 0 || comes_first(entries[index - 1], entry) else {
+                fail "sketch: these bytes hold no TopK"
+            }
+            @entries.push(entry)
+        }
+        @s.fill(entries)
+        // The rarest count is a bound for every excess, and not above the average. Without a full list,
+        // all counts are exact.
+        least = s.unseen()
+        ensure r.left() == 0 && s.places.len() == size && least <= total / capacity && entries.all(it.excess <= least) && (size == capacity || missing == 0) else {
+            fail "sketch: these bytes hold no TopK"
+        }
+        s.total = total
+        s
+    }
+}
+
+comes_first(a: Frequent, b: Frequent) : bool => a.count > b.count || (a.count == b.count && a.item < b.item)
+
+by_frequency(entries: [Frequent]) : [Frequent] => entries.sorted_by(|a, b| => comes_first(a, b))
+
+// --- quantiles ----------------------------------------------------------------------------------------------------------
+
+/// Answers questions about the order of numbers: the median, percentiles, the share below a bound (the
+/// algorithm KLL). It keeps about `3 * size` numbers, however many there were. The error is one of rank:
+/// the answer for the quantile 0.5 is a number whose true place is close to the middle. See `new` for how
+/// close.
++Quantiles = {
+    -size: i64
+    -total: i64 = 0
+    -least: f64 = 0.0
+    -most: f64 = 0.0
+    // Each number in level `i` stands for 2^i numbers of the stream.
+    -levels: [[f64]]
+    -kept: i64 = 0
+    -room: i64
+    -coins: i64
+
+    /// An empty summary. The rank of a single answer has a standard error of about `0.6 / size`, and
+    /// is off by more than `2 / size` in fewer than 1 % of all cases: that is 1 % of all ranks for a size
+    /// of 200. `seed` chooses the random
+    /// decisions; summaries that are to be merged should have different seeds. Fails unless `size` is
+    /// between 8 and 65536.
+    new(size: i64, seed: i64) : Quantiles! {
+        ensure size >= 8 && size <= 65536 else {
+            fail "sketch: the size must be between 8 and 65536"
+        }
+        Quantiles{size, levels: [[]], room: level_room(size, 1, 0), coins: mixed(seed)}
+    }
+
+    /// Notes a number. NaN has no place in an order: it is left out, and the result is false.
+    add(@self, x: f64) : bool {
+        if x != x { return false }
+        if self.total == 0 || x < self.least { self.least = x }
+        if self.total == 0 || x > self.most { self.most = x }
+        self.total += 1
+        self.kept += 1
+        @self.levels[0].push(x)
+        if self.kept >= self.room { @self.shrink() }
+        true
+    }
+
+    /// How many numbers were noted.
+    count(self) : i64 => self.total
+
+    /// The smallest number, exactly, or `none` if there was none.
+    smallest(self) : f64? => if self.total == 0 { none } else { self.least }
+
+    /// The largest number, exactly, or `none` if there was none.
+    largest(self) : f64? => if self.total == 0 { none } else { self.most }
+
+    -measure(@self) {
+        height = len(self.levels)
+        self.room = 0
+        for 0..height { self.room += level_room(self.size, height, it) }
+    }
+
+    /// Halves full levels, the lowest one first, until there is room.
+    -shrink(@self) {
+        while self.kept >= self.room {
+            level = 0
+            while len(self.levels[level]) < level_room(self.size, len(self.levels), level) { level += 1 }
+            if level + 1 == len(self.levels) {
+                @self.levels.push([])
+                @self.measure()
+            }
+            items = self.levels[level].sorted()
+            flips = draw_below(@self.coins, 4)
+            // Every second number goes up and stands for its neighbour, too. One that has no neighbour
+            // stays: the smallest or the largest one, by chance, as is the choice of the half.
+            first = len(items) % 2 == 1 && flips >= 2 ? 1 : 0
+            pairs = len(items) / 2
+            for 0..pairs { @self.levels[level + 1].push(items[first + 2 * it + flips % 2]) }
+            self.levels[level] = if len(items) % 2 == 0 { items[0..0] } else { [items[first == 1 ? 0 : len(items) - 1]] }
+            self.kept -= pairs
+        }
+    }
+
+    /// The number below or at which the share `q` of all numbers lies: 0.5 asks for the median. For 0 and
+    /// 1 the result is exact. `none` if there are no numbers, or if `q` is not between 0 and 1.
+    quantile(self, q: f64) : f64? {
+        found = self.quantiles([q])
+        if len(found) == 0 { none } else { found[0] }
+    }
+
+    /// The same for several shares at once, which is faster than one by one. Empty if there are no
+    /// numbers, or if one of the shares is not between 0 and 1.
+    quantiles(self, shares: [f64]) : [f64] {
+        out: [f64] = []
+        if self.total == 0 || !shares.all(it >= 0.0 && it <= 1.0) { return out }
+        values: [f64] = []
+        weights: [i64] = []
+        for level in self.levels {
+            weight = 1 << index
+            for level {
+                @values.push(it)
+                @weights.push(weight)
+            }
+        }
+        order = (0..len(values)).sorted_by(|a, b| => values[a] < values[b])
+        for q in shares {
+            if q == 0.0 {
+                @out.push(self.least)
+                continue
+            }
+            wanted = q * self.total
+            before = 0
+            found = self.most
+            if q < 1.0 {
+                for order {
+                    before += weights[it]
+                    if before >= wanted {
+                        found = values[it]
+                        break
+                    }
+                }
+            }
+            @out.push(found)
+        }
+        out
+    }
+
+    /// The share of the numbers that are at most `x`, from 0 to 1. 0 if there are no numbers.
+    rank(self, x: f64) : f64 {
+        if self.total == 0 || x < self.least { return 0.0 }
+        if x >= self.most { return 1.0 }
+        below = 0
+        for level in self.levels {
+            weight = 1 << index
+            for level { if it <= x { below += weight } }
+        }
+        host.sys_to_float(below) / self.total
+    }
+
+    /// Adds the numbers that `other` has seen. The error stays the same for both streams together. Fails
+    /// if the sizes differ.
+    absorb(@self, other: Quantiles) : bool! {
+        ensure self.size == other.size else {
+            fail "sketch: the sizes differ"
+        }
+        if other.total == 0 { return true }
+        if self.total == 0 || other.least < self.least { self.least = other.least }
+        if self.total == 0 || other.most > self.most { self.most = other.most }
+        self.total += other.total
+        while len(self.levels) < len(other.levels) { @self.levels.push([]) }
+        for other.levels { self.levels[index] = self.levels[index] + it }
+        self.kept += other.kept
+        @self.measure()
+        @self.shrink()
+        true
+    }
+
+    /// The summary as bytes: 40, 4 for each level and 8 for each number that is kept.
+    to_bytes(self) : [i64] {
+        out: [i64] = []
+        put_word(@out, 0x4B4C01, 3)
+        put_word(@out, self.size, 4)
+        put_word(@out, self.coins, 8)
+        put_word(@out, self.total, 8)
+        put_word(@out, bits_of(self.least), 8)
+        put_word(@out, bits_of(self.most), 8)
+        put_word(@out, len(self.levels), 1)
+        for self.levels {
+            put_word(@out, len(it), 4)
+            for it { put_word(@out, bits_of(it), 8) }
+        }
+        out
+    }
+
+    /// Reads what `to_bytes` wrote. Fails if the bytes are damaged.
+    from_bytes(bytes: [i64]) : Quantiles! {
+        r = Saved.begin(bytes, 0x4B4C01)
+        size = @r.word(4)
+        state = @r.word(8)
+        total = @r.word(8)
+        least = float_of(@r.word(8))
+        most = float_of(@r.word(8))
+        height = @r.word(1)
+        s = Quantiles.new(size, 0) or fail "sketch: these bytes hold no Quantiles"
+        ensure r.sound && total >= 0 && height >= 1 && height <= 56 && (least <= most) else {
+            fail "sketch: these bytes hold no Quantiles"
+        }
+        missing = total
+        for level in 0..height {
+            count = @r.word(4)
+            ensure r.sound && 8 * count <= r.left() && count <= missing >> level else {
+                fail "sketch: these bytes hold no Quantiles"
+            }
+            missing -= count << level
+            numbers = [0.0; count]
+            for i in 0..count {
+                numbers[i] = float_of(@r.word(8))
+                ensure numbers[i] >= least && numbers[i] <= most else {
+                    fail "sketch: these bytes hold no Quantiles"
+                }
+            }
+            if level > 0 { @s.levels.push([]) }
+            s.levels[level] = numbers
+            s.kept += count
+        }
+        @s.measure()
+        ensure r.sound && r.left() == 0 && missing == 0 && s.kept < s.room && (total > 0 || (least == 0.0 && most == 0.0)) else {
+            fail "sketch: these bytes hold no Quantiles"
+        }
+        s.coins = state
+        s.total = total
+        s.least = least
+        s.most = most
+        s
+    }
+}
+
+/// How many numbers level `level` of `height` holds: `size` in the highest one, two thirds of that in the
+/// next, and so on.
+level_room(size: i64, height: i64, level: i64) : i64 {
+    room = host.sys_to_float(size)
+    for (level + 1)..height { room = room * 2.0 / 3.0 }
+    if room < 8.0 { 8 } else { host.sys_to_int(room) }
+}
+
+// --- a sample ---------------------------------------------------------------------------------------------------------------
+
+/// Keeps a random sample of a stream: after any number of items, every set of `capacity` of them is the
+/// sample with the same probability.
++Reservoir[T] = {
+    -capacity: i64
+    -total: i64 = 0
+    -kept: [T] = []
+    -coins: i64
+
+    /// An empty sample of at most `capacity` items. `seed` chooses the random decisions; samples that are
+    /// to be merged need different seeds. Fails unless `capacity` is between 1 and 2^24.
+    new(capacity: i64, seed: i64) : Reservoir[T]! {
+        ensure capacity >= 1 && capacity <= 1 << 24 else {
+            fail "sketch: the capacity must be between 1 and 2^24"
+        }
+        Reservoir[T]{capacity, coins: mixed(seed)}
+    }
+
+    /// Offers an item to the sample.
+    add(@self, item: T) {
+        self.total += 1
+        if len(self.kept) < self.capacity {
+            @self.kept.push(item)
+            return
+        }
+        at = draw_below(@self.coins, self.total)
+        if at < self.capacity { self.kept[at] = item }
+    }
+
+    /// The sample, in no particular order.
+    items(self) : [T] => self.kept
+
+    /// How many items were offered.
+    count(self) : i64 => self.total
+
+    /// Makes this the sample of both streams together. Fails if the capacities differ.
+    absorb(@self, other: Reservoir[T]) : bool! {
+        ensure self.capacity == other.capacity else {
+            fail "sketch: the capacities differ"
+        }
+        // Draws items from both streams without putting them back. An item of a stream that is drawn is any
+        // of those that are left in its sample.
+        a, b = self.kept, other.kept
+        from_a, from_b = self.total, other.total
+        kept: [T] = []
+        while len(kept) < self.capacity && from_a + from_b > 0 {
+            if draw_below(@self.coins, from_a + from_b) < from_a {
+                @kept.push(@a.remove(draw_below(@self.coins, len(a))))
+                from_a -= 1
+            } else {
+                @kept.push(@b.remove(draw_below(@self.coins, len(b))))
+                from_b -= 1
+            }
+        }
+        self.kept = kept
+        self.total += other.total
+        true
+    }
+
+    /// The sample as bytes. `write` gives the text for an item.
+    to_bytes(self, write: Fn[T, str]) : [i64] {
+        out: [i64] = []
+        put_word(@out, 0x525301, 3)
+        put_word(@out, self.capacity, 4)
+        put_word(@out, self.coins, 8)
+        put_word(@out, self.total, 8)
+        for self.kept { put_text(@out, write(it)) }
+        out
+    }
+
+    /// Reads what `to_bytes` wrote. `read` gives the item for a text, or `none` if there is none. Fails if
+    /// the bytes are damaged.
+    from_bytes(bytes: [i64], read: Fn[str, T?]) : Reservoir[T]! {
+        r = Saved.begin(bytes, 0x525301)
+        capacity = @r.word(4)
+        state = @r.word(8)
+        total = @r.word(8)
+        s = Reservoir[T].new(capacity, 0) or fail "sketch: these bytes hold no Reservoir"
+        ensure r.sound && total >= 0 else {
+            fail "sketch: these bytes hold no Reservoir"
+        }
+        for 0..(total < capacity ? total : capacity) {
+            text = @r.text()
+            ensure r.sound else {
+                fail "sketch: these bytes hold no Reservoir"
+            }
+            @s.kept.push(read(text) or fail "sketch: these bytes hold no Reservoir")
+        }
+        ensure r.left() == 0 else {
+            fail "sketch: these bytes hold no Reservoir"
+        }
+        s.coins = state
+        s.total = total
+        s
+    }
+}
+
+// --- tests -----------------------------------------------------------------------------------------------------------------------
+
+/// A copy of `bytes` with another value at `at`.
+damaged(bytes: [i64], at: i64, value: i64) : [i64] {
+    out = bytes
+    out[at] = value
+    out
+}
+
+/// Is `a` within `error` of `b`, as a share of `b`?
+near(a: f64, b: f64, error: f64) : bool => host.sys_abs(a - b) <= error * b
+
+test "bits of floats" {
+    for [0.0, 1.0, -1.0, 0.1, 1.5e300, -3.0e-310, 5.0e-324, 2.2250738585072014e-308, LARGEST, 1.0 / 0.0, -1.0 / 0.0] {
+        assert_eq(float_of(bits_of(it)), it)
+    }
+    assert_eq(bits_of(1.0), 0x3FF0_0000_0000_0000)
+    assert_eq(bits_of(-0.0), 1 << 63)
+    assert_eq(bits_of(5.0e-324), 1)
+    #assert(1.0 / float_of(1 << 63) < 0.0)
+}
+
+test "different items are counted within the error" {
+    #assert_err(HyperLogLog.new(3), "sketch: the precision must be between 4 and 16")
+    #assert_err(HyperLogLog.new(17))
+    h = HyperLogLog.new(11) or panic "a valid precision"
+    assert_eq(h.count(), 0)
+    done = 0
+    for wanted in [1, 10, 100, 1000, 5000, 20000] {
+        for done..wanted { @h.add("item {it}") }
+        done = wanted
+        // Three standard errors.
+        #assert(near(h.estimate(), wanted, 0.07))
+    }
+    before = h.registers
+    @h.add("item 77")
+    assert_eq(h.registers, before)
+}
+
+test "summaries of different items are absorbed and saved" {
+    a = HyperLogLog.new(8) or panic "a valid precision"
+    b = a
+    both = a
+    for 0..300 { @a.add("{it}") }
+    for 200..500 { @b.add("{it}") }
+    for 0..500 { @both.add("{it}") }
+    #assert(a != both)
+    #assert(@a.absorb(b) or false)
+    #assert(a == both)
+    #assert_err(@a.absorb(HyperLogLog.new(9) or a), "sketch: the precisions differ")
+    bytes = a.to_bytes()
+    assert_eq(len(bytes), 260)
+    #assert((HyperLogLog.from_bytes(bytes) or b) == a)
+    #assert_err(HyperLogLog.from_bytes([]), "sketch: these bytes hold no HyperLogLog")
+    #assert_err(HyperLogLog.from_bytes(bytes[0..259]))
+    #assert_err(HyperLogLog.from_bytes(damaged(bytes, 2, 2)))
+    #assert_err(HyperLogLog.from_bytes(damaged(bytes, 3, 9)))
+    #assert_err(HyperLogLog.from_bytes(damaged(bytes, 100, 58)))
+    #assert_err(HyperLogLog.from_bytes(damaged(bytes, 100, -1)))
+}
+
+test "counts are never too low" {
+    #assert_err(CountMin.new(0, 1))
+    #assert_err(CountMin.new(1, 33))
+    #assert_err(CountMin.for_error(0.0, 0.1), "sketch: the error and the risk must lie between 0 and 1")
+    #assert_err(CountMin.for_error(1.0e-9, 0.1), "sketch: the width must be between 1 and 2^24, and the depth between 1 and 32")
+    #assert_err(CountMin.for_error(0.1, 1.0e-20))
+    s = CountMin.for_error(0.01, 0.01) or panic "valid bounds"
+    assert_eq("{s.width_of_rows()} {s.row_count()}", "272 5")
+    for 1..300 { #assert(@s.add_many("item {it}", it) or false) }
+    @s.add("item 7")
+    assert_eq(s.total_count(), 299 * 150 + 1)
+    far = 0
+    for 1..300 {
+        found = s.count("item {it}")
+        #assert(found >= it)
+        if found > it + 449 { far += 1 }
+    }
+    #assert(far < 9)
+    #assert_err(@s.add_many("x", -1), "sketch: a count must not be negative, nor the total larger than 2^62")
+    #assert_err(@s.add_many("x", 1 << 62))
+}
+
+test "counts are absorbed and saved" {
+    a = CountMin.new(20, 3) or panic "a valid size"
+    b = a
+    both = a
+    for 0..100 {
+        @a.add("{it % 7}")
+        @b.add("{it % 5}")
+        @both.add("{it % 7}")
+        @both.add("{it % 5}")
+    }
+    #assert(@a.absorb(b) or false)
+    #assert(a == both && a != b)
+    #assert_err(@a.absorb(CountMin.new(20, 4) or b), "sketch: the widths or depths differ")
+    #assert_err(@a.absorb(CountMin.new(30, 2) or b))
+    bytes = a.to_bytes()
+    assert_eq(len(bytes), 16 + 8 * 60)
+    #assert((CountMin.from_bytes(bytes) or b) == a)
+    // Another count, total or size, a missing byte, and one that is no byte.
+    for [damaged(bytes, 23, bytes[23] + 1), damaged(bytes, 15, bytes[15] + 1), damaged(bytes, 7, 21), damaged(bytes, 3, 0), bytes[1..len(bytes)], bytes[0..90], damaged(bytes, 40, 256), damaged(bytes, 16, 128), [0; 0]] {
+        #assert_err(CountMin.from_bytes(it), "sketch: these bytes hold no CountMin")
+    }
+}
+
+test "frequent items are found" {
+    #assert_err(TopK.new(0), "sketch: the capacity must be between 1 and 2^24")
+    s = TopK.new(10) or panic "a valid capacity"
+    #assert(s.top(5) == [])
+    // Item i comes about 1000 / i times, in a mixed order.
+    for round in 1..1001 {
+        for 1..101 { if round % it == 0 { @s.add("item {it}") } }
+    }
+    n = s.total_count()
+    for s.top(100) {
+        real = 1000 / (to_i64(it.item[5..len(it.item)]) or 1)
+        #assert(it.count >= real && it.count - it.excess <= real && it.excess <= n / 10)
+    }
+    assert_eq(s.top(1).map(it.item), ["item 1"])
+    assert_eq(len(s.top(100)), 10)
+    assert_eq(len(s.top(-1)), 0)
+    #assert(s.count("never").count <= n / 10)
+}
+
+test "few different items are counted exactly" {
+    s = TopK.new(4) or panic "a valid capacity"
+    for ["b", "a", "c", "a", "b", "a"] { @s.add(it) }
+    #assert(@s.add_many("c", 5) or false)
+    #assert(@s.add_many("d", 0) or false)
+    assert_eq(s.top(9), [Frequent{item: "c", count: 6}, Frequent{item: "a", count: 3}, Frequent{item: "b", count: 2}])
+    assert_eq(s.count("d"), Frequent{item: "d", count: 0})
+    #assert_err(@s.add_many("c", -1), "sketch: a count must not be negative, nor the total larger than 2^62")
+}
+
+test "frequent items are absorbed and saved" {
+    a = TopK.new(3) or panic "a valid capacity"
+    b = a
+    for ["x", "x", "x", "y", "y", "z", "ü"] { @a.add(it) }
+    for ["y", "y", "w"] { @b.add(it) }
+    #assert(@a.absorb(b) or false)
+    assert_eq(a.total_count(), 10)
+    assert_eq(a.top(1), [Frequent{item: "y", count: 4}])
+    #assert_err(@a.absorb(TopK.new(4) or b), "sketch: the capacities differ")
+    bytes = a.to_bytes()
+    back = TopK.from_bytes(bytes) or b
+    #assert(back.top(9) == a.top(9) && back.total_count() == 10 && back.to_bytes() == bytes)
+    // Capacity, total, number of items, length of a text, a count, an excess, a missing byte.
+    for [damaged(bytes, 6, 2), damaged(bytes, 14, 5), damaged(bytes, 18, 2), damaged(bytes, 22, 9), damaged(bytes, 31, 1), damaged(bytes, 39, 4), bytes[0..(len(bytes) - 1)], damaged(bytes, 23, 0xFF), [0; 0]] {
+        #assert_err(TopK.from_bytes(it), "sketch: these bytes hold no TopK")
+    }
+}
+
+test "quantiles of few numbers are exact" {
+    #assert_err(Quantiles.new(7, 1), "sketch: the size must be between 8 and 65536")
+    s = Quantiles.new(100, 1) or panic "a valid size"
+    #assert(s.quantile(0.5) == none && s.smallest() == none && s.largest() == none && s.rank(1.0) == 0.0)
+    for [5.0, 1.0, 4.0, 2.0, 3.0] { #assert(@s.add(it)) }
+    #assert(!@s.add(0.0 / 0.0) && s.count() == 5)
+    assert_eq(s.quantiles([0.0, 0.2, 0.21, 0.5, 0.99, 1.0]), [1.0, 1.0, 2.0, 3.0, 5.0, 5.0])
+    #assert(s.quantile(1.1) == none && s.quantile(-0.1) == none && s.quantile(0.0 / 0.0) == none)
+    assert_eq(s.rank(3.0), 0.6)
+    assert_eq(s.rank(0.9), 0.0)
+    assert_eq(s.rank(5.0), 1.0)
+}
+
+test "quantiles of many numbers are close" {
+    a = Quantiles.new(200, 1) or panic "a valid size"
+    b = Quantiles.new(200, 2) or panic "a valid size"
+    // All numbers from 0 to 19996 once, half of them in each summary, in a mixed order.
+    for 0..19997 {
+        x = host.sys_to_float(it * 7919 % 19997)
+        if it % 2 == 0 { _ = @a.add(x) } else { _ = @b.add(x) }
+    }
+    #assert(@a.absorb(b) or false)
+    #assert(a.count() == 19997 && len(a.to_bytes()) < 6000)
+    for 1..20 {
+        q = it / 20.0
+        #assert(host.sys_abs((a.quantile(q) or 0.0) / 19997.0 - q) < 0.015)
+        #assert(host.sys_abs(a.rank(q * 19997.0) - q) < 0.015)
+    }
+    #assert((a.smallest() or -1.0) == 0.0 && (a.largest() or -1.0) == 19996.0)
+    #assert_err(@a.absorb(Quantiles.new(100, 1) or b), "sketch: the sizes differ")
+}
+
+test "quantiles are saved" {
+    s = Quantiles.new(8, 3) or panic "a valid size"
+    empty = s
+    #assert((Quantiles.from_bytes(s.to_bytes()) or panic "just written").count() == 0)
+    for 0..500 { _ = @s.add(it * -0.1) }
+    bytes = s.to_bytes()
+    back = Quantiles.from_bytes(bytes) or empty
+    #assert(back.to_bytes() == bytes)
+    // Both go on in the same way.
+    for 0..500 {
+        _ = @s.add(it * 0.3)
+        _ = @back.add(it * 0.3)
+    }
+    #assert(back.to_bytes() == s.to_bytes())
+    // Size, count, smallest number, number of levels, a number, a missing byte.
+    for [damaged(bytes, 6, 7), damaged(bytes, 22, 0), damaged(bytes, 23, 0), damaged(bytes, 39, 1), damaged(bytes, 44, 0x7F), bytes[0..(len(bytes) - 1)], bytes[0..20], [0; 0]] {
+        #assert_err(Quantiles.from_bytes(it), "sketch: these bytes hold no Quantiles")
+    }
+}
+
+test "a sample is uniform" {
+    #assert_err(Reservoir[i64].new(0, 1), "sketch: the capacity must be between 1 and 2^24")
+    counts = [0; 10]
+    joined = [0; 10]
+    for seed in 0..2000 {
+        s = Reservoir[i64].new(3, seed) or panic "a valid capacity"
+        a = s
+        b = Reservoir[i64].new(3, seed + 5000) or s
+        for 0..10 {
+            @s.add(it)
+            if it < 7 { @a.add(it) } else { @b.add(it) }
+        }
+        for s.items() { counts[it] += 1 }
+        #assert(@a.absorb(b) or false)
+        #assert(a.count() == 10 && len(a.items().unique()) == 3)
+        for a.items() { joined[it] += 1 }
+    }
+    // Each number is expected 600 times, with a standard deviation of 20.
+    for counts { #assert(it > 510 && it < 690) }
+    for joined { #assert(it > 510 && it < 690) }
+}
+
+read_number(text: str) : i64? {
+    n = to_i64(text) or return none
+    n
+}
+
+test "a sample is saved" {
+    s = Reservoir[i64].new(4, 9) or panic "a valid capacity"
+    for 0..3 { @s.add(it) }
+    assert_eq(s.items(), [0, 1, 2])
+    for 3..50 { @s.add(it) }
+    bytes = s.to_bytes(|x| => "{x}")
+    back = Reservoir[i64].from_bytes(bytes, |text| => read_number(text)) or panic "just written"
+    #assert(back.items() == s.items() && back.count() == 50)
+    @s.add(50)
+    @back.add(50)
+    assert_eq(back.items(), s.items())
+    for [damaged(bytes, 6, 3), damaged(bytes, 26, 200), damaged(bytes, 27, 65), bytes[0..(len(bytes) - 1)], [0; 0]] {
+        #assert_err(Reservoir[i64].from_bytes(it, |text| => read_number(text)), "sketch: these bytes hold no Reservoir")
+    }
+    #assert_err(@s.absorb(Reservoir[i64].new(5, 1) or s), "sketch: the capacities differ")
+}
