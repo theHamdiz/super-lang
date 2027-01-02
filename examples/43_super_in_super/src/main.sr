@@ -1,0 +1,761 @@
+//! A compiler for Super, written in Super.
+//!
+//! super_in_super parse FILE…          check the syntax of files
+//! super_in_super tree FILE…           print their syntax trees
+//! super_in_super check PATH           look for mistakes in a program, and in the tests of the file
+//! super_in_super emit PATH            print the program as C
+//! super_in_super build PATH [OUTPUT]  make an executable with the C compiler of `$CC`, or `cc`
+//! super_in_super run PATH [ARGS…]     make it and run it
+//! super_in_super test PATH [TEXT]     run the tests of a file, or those whose names have TEXT in them
+//! super_in_super fmt [--check] PATH…  lay out files, or all in a directory; `-` is the input
+//! super_in_super lint [--fix] PATH…   give advice about files; `--rules` lists what it looks for
+//! super_in_super doc PATH…            print the documentation of files as Markdown
+//! super_in_super uses PATH            say what each function can touch: files, net, clock, …
+//! super_in_super pod pack|extract|verify  pack a project into one file, and look into such a file
+//! super_in_super install [PATH]       put the program of a project on `PATH`; also `uninstall`, `list`, `which`
+//! super_in_super bindgen FILE         write a header for C with what the file exports
+//! super_in_super lsp                  tell an editor about the code in it
+//! super_in_super mcp                  answer the questions of coding agents about the language
+//!
+//! `PATH` is a file or the directory of a project, and the current one if there is none. For projects there are
+//! also `new NAME`, `init`, `add PLACE`, `remove NAME`, `fetch`, `update`, `vendor`, `publish` and `clean`, which do
+//! what those of `super` do. `pods.sr` tells how dependencies are found.
+//!
+//! What is in `$CFLAGS` is passed on: `-O3 -march=native` makes faster programs, but takes longer and
+//! makes them for processors like this one.
+//!
+//! The C of a large program is compiled in parts, up to ten at once. They stay in `OUTPUT.parts`, so
+//! that the next `build` compiles only the ones that changed.
+//!
+//! `test` makes one executable and starts it once for each test, so a test that fails ends no other one.
+//!
+//! The standard library is in the compiler. Another one is used if `$SUPER_STD` names it, or if the current directory
+//! is in a copy of the repository.
+//!
+//! `parse` and `tree` take the whole language. `check` infers types as `super check` does, and is
+//! silent where a type is only known when the program runs. `emit` and `build` check first. They
+//! take the whole language. A generic type has a copy for each use, and so has a function that asks
+//! its type parameters for something. Values own their memory. Numbers, `bool`s and structs of them
+//! are C values, and lists of them lie in memory without tags. All tasks run on one thread: one goes
+//! on when another one waits. The rounds of a `par` loop run on several threads if they work with
+//! numbers, and share only sums of whole numbers and different elements. Else they run in order.
+//!
+//! The functions of the host are in C in the files beside this one, or in Super in `host/`: databases,
+//! TLS, signatures and ciphers among them. SQLite is the library `libsqlite3` of the system, which a
+//! program loads when it opens the first database. The compiler and its programs run on Linux,
+//! macOS, FreeBSD and Windows. Only Linux has `io_uring`; elsewhere the same calls work without it. On
+//! macOS the rounds of a `par` loop run in order. The number in the text of a function (`fn#3`) is one that this compiler
+//! gives.
+
+use std.core.str.{char_count, contains, pad_right, split, starts_with}
+use std.io.stdio.{eprint, eprintln, stdin, stdout}
+use std.sys.cli.{cli_args}
+use std.sys.env.{env_get}
+use std.sys.fs.{fs_cwd, fs_exists, fs_is_dir, fs_is_file, fs_list_dir, fs_mkdir_all, fs_read_str, fs_remove_all, fs_temp_dir, fs_write_str}
+use std.sys.path.{path_basename, path_dirname, path_join, path_slashes, path_stem, path_trim_end}
+use std.sys.proc.{proc_ok, proc_run, ProcCommand}
+use agents
+use archives
+use builder
+use captures
+use cases
+use checker
+use copies
+use decoders
+use describe
+use dump
+use editor
+use emitter
+use format
+use header
+use installed
+use installs
+use lexer
+use lint
+use macros
+use parser
+use pods
+use program
+use replaced
+use routes
+use services
+use stage
+use token
+
+HELP = "usage: super_in_super parse|tree FILE… | check|emit|uses [PATH] | build [PATH [OUTPUT]] | run [PATH [ARGUMENTS…]] | test [PATH [TEXT]] | fmt [--check] PATH… | lint [--fix] [--config FILE] PATH… | lint --rules | doc PATH… | new NAME [--lib|--macro] | init [--lib|--macro] | add PLACE | remove NAME | fetch | update | vendor | publish | clean [-d|-r] [PATH] | pod pack [PATH] [-o FILE] [--skip-gate] | pod extract FILE -d DIR | pod verify FILE [--hash HASH] | install [PATH] [--bin-dir DIR] [--force] | uninstall [NAME] | list | which [NAME] | bindgen FILE [-o FILE] | lsp | mcp"
+RUNTIME = Runtime{
+    header: embed "runtime.h"
+    code: [
+        embed "on_windows.c", embed "runtime.c", embed "host.c", embed "host_process.c", embed "host_socket.c", embed "host_text.c",
+        embed "host_memory.c", embed "host_service.c", embed "host_server.c", embed "host_uring.c",
+    ].join("\n")
+    threads: [
+        // The rounds that are shared never fail.
+        "#define SUP_LINK LOCAL\n#define sup_stop(text, more) abort()\nstatic _Thread_local int sup_sharing;",
+        embed "../../../crates/super-runtime/src/c_emit/share.c",
+    ].join("\n")
+    windows: [
+        "#define SUP_WINDOWS 1\n#define SUPER_GUI_SPLIT 1\n#define SUPER_PROVIDER_API static\n#define SUPER_GUI_PASTED 1",
+        // macOS has a type of that name.
+        "#pragma push_macro(\"BOOL\")\n#undef BOOL",
+        embed "../../../crates/super-runtime/src/gui_provider.h", embed "../../../crates/super-runtime/src/gui_doc.h",
+        embed "../../../crates/super-runtime/src/gtk_provider.c", embed "../../../crates/super-runtime/src/win32_provider.c",
+        embed "../../../crates/super-runtime/src/cocoa_provider.c", embed "../../../crates/super-runtime/src/gui_dispatch.c",
+        "#pragma pop_macro(\"BOOL\")", embed "host_window.c",
+    ].join("\n")
+}
+C_FLAGS = [
+    "-std=gnu23", "-O2", "-fexceptions", "-fno-strict-aliasing", "-ffp-contract=off", "-fno-math-errno", "-fno-trapping-math",
+    "-fno-optimize-sibling-calls", "-w",
+]
+
++main() : i64 {
+    args = cli_args().skip(1)
+    command = args.first() or ""
+    // Only the text of `test` is no path.
+    args = args.map(command == "test" && index == 2 ? it : path_slashes(it))
+    if command == "fmt" { return lay_out(args.skip(1).keep(it != "--check"), args.any(it == "--check")) }
+    if command == "doc" { return document(args.skip(1)) }
+    if command == "mcp" && len(args) == 1 { return serve_agents() }
+    if command == "lsp" && len(args) == 1 { return serve_editor() }
+    if command == "lint" { return advise(args.skip(1)) }
+    if ["new", "init", "add", "remove", "fetch", "update", "vendor", "publish", "clean"].contains(command) { return manage(command, args.skip(1)) }
+    if command == "pod" { return pod_archives(args.skip(1)) }
+    if ["install", "uninstall", "list", "which"].contains(command) { return installs(command, args.skip(1)) }
+    if command == "bindgen" { return bindgen(args.skip(1)) }
+    if command == "run" { return run(first_of(args.skip(1), "."), args.skip(2)) }
+    if command == "test" && len(args) < 4 { return test_all(first_of(args.skip(1), "."), first_of(args.skip(2), "")) }
+    if command == "build" && len(args) < 4 { return build(first_of(args.skip(1), "."), first_of(args.skip(2), "")) }
+    if ["check", "uses", "emit"].contains(command) && len(args) < 3 {
+        path = entry_at(first_of(args.skip(1), ".")) or return 1
+        if command == "check" { return check(path) }
+        if command == "uses" { return tell_uses(path) }
+        program = compiled(path, none, false) or return 1
+        stdout.write_str(program.files[0].text) or return 1
+        return 0
+    }
+    if len(args) < 2 || command != "parse" && command != "tree" {
+        complain(HELP)
+        return 2
+    }
+    status = 0
+    for path in args.skip(1) {
+        source = fs_read_str(path) or err {
+            complain("error: {err}")
+            status = 1
+            continue
+        }
+        parsed = parse(source)
+        for problem in parsed.problems { complain(described(path, source, problem)) }
+        if len(parsed.problems) > 0 { status = 1 }
+        if command == "tree" {
+            print("File {path}")
+            print(dump(parsed.module))
+        } else if len(parsed.problems) == 0 {
+            print("ok {path}")
+        }
+    }
+    status
+}
+
+/// Copies of patterns that need more rounds than this never end.
+MOST_ROUNDS = 100
+
+/// The program that begins in the file `path`, whose number is 0, with all macros replaced. Its mistakes go to
+/// standard error. With `wanted` it is the one that runs tests.
+loaded(path: str, wanted: str?, with_laws: bool) : Program? {
+    program = Program{library: library_root(), wanted}
+    root = package_of(path_dirname(path))
+    if root != none {
+        program.packages = packages_of(root, false) or err {
+            complain("error: package resolution failed: {err}")
+            return none
+        }
+    }
+    if @program.load(path) < 0 {
+        complain("error: cannot read `{path}`")
+        return none
+    }
+    if with_laws { @program.load_laws(0) }
+    if @program.load(path_join(program.library, LISTS)) < 0 {
+        complain("error: there is no standard library in `{program.library}`")
+        return none
+    }
+    if program.has_cases() { _ = @program.load(path_join(program.library, CASES)) }
+    if len(program.troubles) == 0 { @program.resolve() }
+    if complained(program, program.troubles) { return none }
+    of_tests = with_laws ? tested(program) : []
+    program = with_routes(expanded(program, of_tests))
+    if len(program.troubles) == 0 { program = with_cases(with_replacements(program, of_tests), of_tests) }
+    complained(program, program.troubles) ? none : program
+}
+
+/// `program` without its compile-time code, and what the checker says about it. `of_tests` are the units whose
+/// tests are checked as well.
+looked_at(program: Program, of_tests: _) : Checked? {
+    ready = staged(program, of_tests)
+    if complained(ready, ready.troubles) { return none }
+    if len(of_tests) == 0 { ready = with_decoders(ready) }
+    found = checked(ready, of_tests)
+    @found.program.troubles.extend(lost_changes(ready, of_tests))
+    complained(found.program, found.program.troubles) ? none : found
+}
+
+/// The same with a copy of every generic type and function for each use. What a call needs may only show in the
+/// copy that it is in, or in code that is made while compiling, so this goes on until nothing is new.
+with_copies(program: Program) : Checked? {
+    ready = settled(program)
+    for 0..MOST_ROUNDS {
+        if complained(ready, ready.troubles) { return none }
+        notes = checked(ready, []).notes
+        told = notes.told.any(len(it) > 0) ? notes.told : notes.late
+        if told.any(len(it) > 0) {
+            ready = settled_calls(ready, told, notes.nodes.keys())
+        } else if len(ready.staged) > 0 {
+            ready = worked_out(ready, [])
+        } else {
+            found = checked(with_decoders(without_helpers(ready)), [])
+            return complained(found.program, found.program.troubles) ? none : found
+        }
+    }
+    complain("error: a generic function needs itself with ever larger types")
+    none
+}
+
+/// Tells what is wrong, in the order of the files. Is there anything?
+complained(program: Program, troubles: _) : bool {
+    ordered = troubles.sorted_by(|a, b| {
+        a.unit < b.unit || a.unit == b.unit && place_in(a.problem.lo) < place_in(b.problem.lo)
+    })
+    // What is wrong in a macro is so in every use of a fragment.
+    said = {}
+    for trouble in ordered {
+        unit = program.units[trouble.unit]
+        text = described(unit.path, unit.source, trouble.problem)
+        if !said.has(text) { complain(text) }
+        said[text] = true
+    }
+    len(ordered) > 0
+}
+
+/// The units whose tests belong to the first file.
+tested(program: Program) : _ => program.units.map(it.home == 0 ? index : -1).keep(it >= 0)
+
+check(path: str) : i64 {
+    // A file with laws or proofs is about another one, and they are checked together.
+    program = loaded(subject_of(path), none, true) or return 1
+    if looked_at(program, tested(program)) == none { return 1 }
+    print("ok {path}")
+    0
+}
+
+Compiled = {
+    files: _
+    needs_system: bool
+    /// The names of the tests that it runs.
+    tests: [str]
+}
+
+/// The program as C: one file, or several if it `may_divide`.
+compiled(path: str, wanted: str?, may_divide: bool) : Compiled? {
+    program = loaded(path, wanted, false) or return none
+    if complained(program, program.refused) { return none }
+    found = looked_at(program, []) or return none
+    if needs_copies(program) { found = with_copies(program) or return none }
+    program = found.program
+    if complained(program, program.refused) { return none }
+    unsure = {}
+    while true {
+        found = refined(program, unsure)
+        emitted = emit(found.program, found.notes, 0, RUNTIME, may_divide)
+        if complained(emitted.program, emitted.program.troubles) { return none }
+        if len(emitted.surprises) == 0 { return Compiled{files: emitted.files, needs_system: emitted.needs_system, tests: program.tests} }
+        for emitted.surprises { unsure[it] = true }
+    }
+    none
+}
+
+first_of(args: [str], otherwise: str) : str => len(args) > 0 ? args[0] : otherwise
+
+/// The file `path`, or the one that the Pod in the directory `path` begins with.
+entry_at(path: str) : str? {
+    if !fs_is_dir(path) { return path }
+    found = entry_in(path)
+    if found == none { complain("error: nothing to look at in {path}") }
+    found
+}
+
+/// Without `output`, the executable is in `target`, with the name of the Pod or of the file.
+build(path: str, output: str) : i64 {
+    file = entry_at(path) or return 1
+    if output == "" {
+        root = package_of(path_dirname(file)) or "."
+        pod = pod_in(root) or none
+        name = pod == none ? "" : pod.name
+        dir = path_join(root, "target/release")
+        fs_mkdir_all(dir) or err { return failed("{err}") }
+        output = path_join(dir, name != "" ? name : path_stem(file)) + (host.sys_os_name() == "windows" ? ".exe" : "")
+    }
+    made(compiled(file, none, true) or return 1, output)
+}
+
+/// Runs a program with these arguments. It ends with what the program ends with.
+run(path: str, args: [str]) : i64 {
+    file = entry_at(path) or return 1
+    program = compiled(file, none, true) or return 1
+    dir = own_dir("super-run") or err { return failed("{err}") }
+    binary = path_join(dir, path_stem(file) + (host.sys_os_name() == "windows" ? ".exe" : ""))
+    code = made(program, binary)
+    if code == 0 { code = ended(binary, args) or err { failed("{err}") } }
+    fs_remove_all(dir) or false
+    code
+}
+
+ended(binary: str, args: [str]) : i64! {
+    child = ProcCommand{program: binary, args}.start() or err { fail err }
+    (child.wait() or err { fail err }).shell_code()
+}
+
+own_dir(name: str) : str! {
+    dir = path_join(fs_temp_dir(), "{name}-{host.sys_hex_encode(host.sys_rand_bytes(8))}")
+    fs_mkdir_all(dir) or err { fail err }
+    dir
+}
+
+/// Runs the tests of a file, or those of all files in a directory that have some.
+test_all(path: str, wanted: str) : i64 {
+    if !fs_is_dir(path) { return test_file(path, wanted) }
+    status = 0
+    for file in sources_in(path) {
+        if file.ends_with(".law.sr") || file.ends_with(".proof.sr") { continue }
+        parsed = parse(fs_read_str(file) or err { return failed("{file}: {err}") })
+        has_tests = parsed.module.items.any(|item| => when item {
+            Item.Test { item: case } => contains(case.name, wanted)
+            else => false
+        })
+        if (has_tests || len(parsed.problems) > 0) && test_file(file, wanted) != 0 { status = 1 }
+    }
+    status
+}
+
+/// Makes a Pod, or changes the one that the current directory belongs to.
+manage(command: str, args: [str]) : i64 {
+    if command == "clean" { return clean(args) }
+    done = managed(command, args) or err { return failed("{err}") }
+    print("Finished  {done}")
+    0
+}
+
+clean(args: [str]) : i64 {
+    parts = {"-d": "debug", "--debug": "debug", "-r": "release", "--release": "release", "-a": "all", "--all": "all"}
+    chosen = args.keep(parts.has(it))
+    places = args.keep(!parts.has(it))
+    if len(chosen) > 1 || len(places) > 1 || places.any(starts_with(it, "-")) { return failed("write `clean [-d|-r|-a] [PATH]`") }
+    root = package_of(first_of(places, path_slashes(fs_cwd() or "."))) or return failed("could not find Pod.toml")
+    print(cleaned(root, parts[first_of(chosen, "-a")] or "all") or err { return failed("{err}") })
+    0
+}
+
+managed(command: str, args: [str]) : str! {
+    here = path_slashes(fs_cwd() or err { fail err })
+    if command == "new" || command == "init" {
+        kind = args.contains("--lib") ? "lib" : args.contains("--macro") ? "macro" : "bin"
+        names = args.keep(!starts_with(it, "--"))
+        ensure len(names) == (command == "new" ? 1 : 0) else { fail "write `{command}" + (command == "new" ? " NAME" : "") + " [--lib|--macro]`" }
+        root = command == "new" ? names[0] : "."
+        ensure command == "init" || !fs_exists(root) else { fail "destination `{root}` already exists" }
+        name = path_basename(command == "new" ? path_trim_end(root) : here)
+        _ = founded(root, name, kind) or err { fail err }
+        return (command == "new" ? "created" : "initialized") + " {kind} pod `{name}`"
+    }
+    root = package_of(here) or ""
+    ensure root != "" else { fail "could not find Pod.toml" }
+    if command == "add" || command == "remove" {
+        ensure len(args) == 1 else { fail "write `{command}` and one package" }
+        if command == "remove" {
+            _ = removed(root, args[0]) or err { fail err }
+            return "removed `{args[0]}`"
+        }
+        name = added(root, args[0]) or err { fail err }
+        services = used_below(root, name) or err { fail err }
+        if len(services) == 0 { return "added `{name}`, which uses nothing outside of the program" }
+        _ = granted(root, name, services) or err { fail err }
+        return "added `{name}`, which may use: " + services.join(", ") + " (`uses` in Pod.toml)"
+    }
+    ensure len(args) == 0 else { fail "`{command}` takes nothing more" }
+    when command {
+        "fetch" => "fetched {fetched(root, false) or err { fail err }} package(s)"
+        "update" => "updated {fetched(root, true) or err { fail err }} package(s)"
+        "vendor" => "vendored {vendored(root) or err { fail err }} package(s)"
+        else => published(root) or err { fail err }
+    }
+}
+
+/// The services that the package `name` of the Pod in `root` uses.
+used_below(root: str, name: str) : [str]! {
+    found = {}
+    for package in packages_of(root, false) or err { fail err } {
+        if package.name != name { continue }
+        for file in sources_in(package.root) {
+            if file.ends_with(".law.sr") || file.ends_with(".proof.sr") { continue }
+            rows = services_in(file)
+            ensure rows != none else { fail "{file} has errors" }
+            for rows or [] { for split(it[1], ", ") { if it != "" { found[it] = true } } }
+        }
+    }
+    SERVICES.keep(found.has(it))
+}
+
+/// Makes an executable of it.
+made(program: Compiled, output: str) : i64 {
+    files = program.files
+    own_flags = (env_get("CFLAGS") or "").split(" ").keep(it != "")
+    flags = C_FLAGS + own_flags
+    compiler = env_get("CC") or (host.sys_os_name() == "windows" ? "gcc" : "cc")
+    // GCC moves AVX values on the stack of Windows as if it were aligned to 32 bytes.
+    if host.sys_os_name() == "windows" && !contains(compiler, "clang") { @flags.push("-Wa,-muse-unaligned-vector-move") }
+    // The network needs the libraries of the system.
+    alone = !program.needs_system && has_static_library(compiler)
+    if alone { @flags.push("-fPIE") }
+    built(files, output, compiler, flags, alone) or err {
+        complain("error: {err}")
+        1
+    }
+}
+
+/// Runs the tests of a file whose names have `wanted` in them, each in a process of its own.
+test_file(path: str, wanted: str) : i64 {
+    program = compiled(path, wanted, true) or return 1
+    dir = own_dir("super-tests") or err { return failed("{err}") }
+    binary = path_join(dir, "tests")
+    code = made(program, binary)
+    if code == 0 { code = run_tests(path, program.tests, binary) or err {
+        complain("error: {err}")
+        1
+    } }
+    fs_remove_all(dir) or false
+    code
+}
+
+run_tests(path: str, names: [str], binary: str) : i64! {
+    failed = 0
+    for name in names {
+        done = proc_run(binary, ["{index}"]) or err { fail err }
+        stdout.write_str(done.stdout) or 0
+        if proc_ok(done) { continue }
+        failed += 1
+        // A fault of the processor ends a program without a word.
+        why = done.stderr != "" ? done.stderr : "error: it ended with the code {done.code}\n"
+        complain(why + "  in test \"{name}\" of {path}")
+    }
+    print("{path}: {len(names) - failed} test(s) passed, {failed} failed")
+    failed == 0 ? 0 : 1
+}
+
+/// Lays out the files in `paths`. With `only_looks` it tells which ones are not laid out yet.
+lay_out(paths: [str], only_looks: bool) : i64 {
+    if len(paths) == 0 { paths = ["."] }
+    if paths == ["-"] {
+        source = stdin.read_all() or err { return failed("{err}") }
+        out = formatted(source) or err { return failed("{err}") }
+        if only_looks && out != source { return failed("the input is not formatted") }
+        if !only_looks { stdout.write_str(out) or err { return failed("{err}") } }
+        return 0
+    }
+    files, changed = [], 0
+    for paths { files = files + sources_in(it) }
+    for path in files {
+        source = fs_read_str(path) or err { return failed("{path}: {err}") }
+        out = formatted(source) or err { return failed("{path}: {err}") }
+        if out == source { continue }
+        changed += 1
+        if only_looks { print(path) } else { fs_write_str(path, out) or err { return failed("{path}: {err}") } }
+    }
+    if !only_looks { print("formatted {changed} of {len(files)} file(s)") }
+    if only_looks && changed > 0 { return failed("{changed} of {len(files)} file(s) need `fmt`") }
+    0
+}
+
+/// Gives advice about the files in `args`, which can begin with options.
+advise(args: [str]) : i64 {
+    paths: [str] = []
+    common: Policy? = none
+    fixes, wants_config = false, false
+    for args {
+        if wants_config {
+            common = policy_in(it) or err { return failed("{err}") }
+            wants_config = false
+            continue
+        }
+        when it {
+            "--rules" => {
+                print(rules_text())
+                return 0
+            }
+            "--fix" => { fixes = true }
+            "--config" => { wants_config = true }
+            else => { @paths.push(it) }
+        }
+    }
+    if len(paths) == 0 { paths = ["."] }
+    files, fixed, counts = 0, 0, {error: 0, warning: 0, info: 0}
+    for path in paths {
+        for file in sources_in(path) {
+            if file.ends_with(".law.sr") || file.ends_with(".proof.sr") { continue }
+            policy = common or policy_for(file) or err { return failed("{err}") }
+            files += 1
+            for linted(file, policy, fixes, @fixed) or err { return failed("{err}") } {
+                print(it.shown(file))
+                counts[it.level()] += 1
+            }
+        }
+    }
+    summary = "{files} file(s): {counts.error} error(s), {counts.warning} warning(s), {counts.info} info, {fixed} fixed"
+    if counts.error + counts.warning > 0 {
+        complain(summary)
+        return 1
+    }
+    print("Finished  " + summary)
+    0
+}
+
+document(paths: [str]) : i64 {
+    if len(paths) == 0 { paths = ["."] }
+    print("# API documentation\n")
+    for path in paths {
+        for file in sources_in(path) {
+            stdout.write_str(described_file(file, fs_read_str(file) or err { return failed("{file}: {err}") })) or 0
+        }
+    }
+    0
+}
+
+/// Says which services each function of a program uses that is not in the library.
+tell_uses(path: str) : i64 {
+    rows = services_in(path) or return 1
+    width = 0
+    for rows { if char_count(it[0]) > width { width = char_count(it[0]) } }
+    for rows { print(pad_right(it[0], width, " ") + "  " + (it[1] == "" ? "nothing" : it[1])) }
+    0
+}
+
+/// The names of the functions in a program and the services that each of them uses. None if it has mistakes.
+services_in(path: str) : _? {
+    program = loaded(path, none, false) or return none
+    // What is granted is not asked here.
+    for 0..len(program.packages) { program.packages[it].uses = none }
+    ready = staged(program, [])
+    if complained(ready, ready.troubles) || looked_at(program, []) == none { return none }
+    uses_in(with_decoders(ready))
+}
+
+/// The source files in `path`, or `path` itself if it is a file. What was built or came with a dependency
+/// does not count.
+sources_in(path: str) : [str] {
+    if !fs_is_dir(path) { return [path] }
+    found = []
+    for name in fs_list_dir(path).sorted() {
+        inner = path_join(path, name)
+        if fs_is_dir(inner) {
+            if name != ".git" && name != "target" && name != "vendor" { found = found + sources_in(inner) }
+        } else if name.ends_with(".sr") { @found.push(inner) }
+    }
+    found
+}
+
+/// `args` without the options `names`, and what follows each of them. Fails for an option that is not known or has
+/// nothing after it. Options in `flags` stand alone.
+Options = {
+    places: [str]
+    values: {str: str}
+}
+
+options_in(args: [str], names: {str: str}, flags: {str: str}) : Options! {
+    found = Options{places: [], values: {}}
+    at = 0
+    while at < len(args) {
+        arg = args[at]
+        at += 1
+        if flags.has(arg) { found.values[flags[arg]] = "yes" } else if names.has(arg) {
+            ensure at < len(args) else { fail "`{arg}` needs a value" }
+            found.values[names[arg]] = args[at]
+            at += 1
+        } else {
+            ensure !starts_with(arg, "-") else { fail "unknown option `{arg}`" }
+            @found.places.push(arg)
+        }
+    }
+    found
+}
+
+/// Pods in one file.
+pod_archives(args: [str]) : i64 {
+    command = first_of(args, "")
+    done = when command {
+        "pack" => pod_pack(args.skip(1))
+        "extract" => pod_extract(args.skip(1))
+        "verify" => pod_verify(args.skip(1))
+        else => {
+            complain("error: write `pod pack [PATH] [-o FILE] [--skip-gate]`, `pod extract FILE -d DIR` or `pod verify FILE [--hash HASH]`")
+            return 2
+        }
+    }
+    done or err { return failed("{err}") }
+    0
+}
+
+pod_pack(args: [str]) : bool! {
+    asked = options_in(args, {"-o": "out", "--out": "out"}, {"--skip-gate": "skip"}) or err { fail err }
+    ensure len(asked.places) < 2 else { fail "`pod pack` takes one Pod" }
+    place = first_of(asked.places, ".")
+    root = package_of(place) or ""
+    ensure root != "" else { fail "could not find Pod.toml from {place}" }
+    pod = pod_in(root) or err { fail err }
+    file = asked.values["out"] or path_join(root, "target/{pod.name}-{pod.version}.pod")
+    done = packed(root, file) or err { fail err }
+    _ = noted(root, done.hash) or err { fail err }
+    print("packed {done.path} ({done.bytes} bytes, {done.hash})")
+    if asked.values.has("skip") { return true }
+    // What others will get is unpacked and tested.
+    dir = own_dir("super-pod") or err { fail err }
+    fine = gate(file, done.hash, path_join(dir, "pod"))
+    fs_remove_all(dir) or false
+    _ = fine or err { fail err }
+    print("pod pack gate: tests green")
+    true
+}
+
+/// Tests the archive `file` as somebody who got it would, unpacked in `dir`.
+gate(file: str, hash: str, dir: str) : bool! {
+    _ = unpacked(file, dir) or err { fail "gate extract failed: {err}" }
+    found = hash_of(fs_read_bytes(file) or err { fail err })
+    ensure found == hash else { fail "gate hash failed: expected {hash}, got {found}" }
+    entry = entry_at(dir) or ""
+    ensure entry != "" else { fail "could not resolve Pod entry under {dir}" }
+    print("gate: testing {entry}")
+    ensure test_file(entry, "") == 0 else { fail "gate tests failed" }
+    true
+}
+
+pod_extract(args: [str]) : bool! {
+    asked = options_in(args, {"-d": "dir", "--dir": "dir"}, {}) or err { fail err }
+    dir = asked.values["dir"] or ""
+    ensure len(asked.places) == 1 && dir != "" else { fail "write `pod extract FILE -d DIR`" }
+    found = unpacked(asked.places[0], dir) or err { fail err }
+    print("extracted {found.name} {found.version} (format {found.format}) → {dir}")
+    true
+}
+
+pod_verify(args: [str]) : bool! {
+    asked = options_in(args, {"--hash": "hash"}, {}) or err { fail err }
+    ensure len(asked.places) == 1 else { fail "write `pod verify FILE [--hash HASH]`" }
+    file = asked.places[0]
+    found = contents_of(file) or err { fail err }
+    print("verify structure: {found.name} {found.version} format={found.format} ok")
+    hash = hash_of(fs_read_bytes(file) or err { fail err })
+    wanted = asked.values["hash"] or noted_in(package_of(".") or "") or ""
+    if wanted == "" {
+        print("verify hash (computed): {hash}")
+        return true
+    }
+    ensure wanted == hash else { fail "content_hash mismatch: expected {wanted}, got {hash}" }
+    print("verify hash: {hash}")
+    true
+}
+
+/// Programs in a directory of `PATH`.
+installs(command: str, args: [str]) : i64 {
+    done = when command {
+        "install" => install(args)
+        "list" => list(args)
+        else => one_installed(command, args)
+    }
+    done or err { return failed("{err}") }
+    0
+}
+
+install(args: [str]) : bool! {
+    asked = options_in(args, {"--bin-dir": "dir"}, {"--force": "force"}) or err { fail err }
+    ensure len(asked.places) < 2 else { fail "`install` takes one Pod" }
+    place = first_of(asked.places, ".")
+    root = package_of(place) or ""
+    ensure root != "" else { fail "could not find Pod.toml from {place}" }
+    programs: [str] = []
+    names = {}
+    for pod_root in member_folders(root) or err { fail err } {
+        pod = pod_in(pod_root) or err { fail err }
+        file = entry_in(pod_root) or ""
+        if path_basename(file) != "main.sr" {
+            complain("warning: skipped `{pod.name}` (only pods with a program install)")
+            continue
+        }
+        ensure !names.has(pod.name) else { fail "two pods are named `{pod.name}`; install them separately" }
+        names[pod.name] = true
+        @programs.push(pod_root)
+    }
+    ensure len(programs) > 0 else { fail "nothing to install: no bin pod with src/main.sr" }
+    goal = destination(asked.values["dir"] or "") or err { fail err }
+    for programs {
+        pod = pod_in(it) or err { fail err }
+        built = path_join(it, "target/release/{pod.name}" + (host.sys_os_name() == "windows" ? ".exe" : ""))
+        ensure build(it, built) == 0 else { fail "`{pod.name}` was not built" }
+        target = put_in(path_normalize(path_join(fs_cwd() or "", it)), built, goal.dir, asked.values.has("force")) or err { fail err }
+        print("Finished  installed {pod.name} {pod.version} → {target}")
+    }
+    if goal.note != "" { complain("warning: {goal.note}") }
+    true
+}
+
+list(args: [str]) : bool! {
+    ensure len(args) == 0 else { fail "`list` takes nothing more" }
+    rows = installed() or err { fail err }
+    if len(rows) == 0 { print("no programs installed") }
+    for rows { print("{it.name} {it.version} {it.bin} {it.root}" + (fs_is_file(it.bin) ? "" : " (missing)")) }
+    true
+}
+
+/// `uninstall` and `which`, for a name or for the Pod around here.
+one_installed(command: str, args: [str]) : bool! {
+    ensure len(args) < 2 else { fail "`{command}` takes one name" }
+    name = first_of(args, "")
+    if name == "" {
+        root = package_of(".") or ""
+        ensure root != "" else { fail "could not find Pod.toml" }
+        name = (pod_in(root) or err { fail err }).name
+    }
+    if command == "which" {
+        print(found_at(name) or err { fail err })
+        return true
+    }
+    path = taken_out(name) or err { fail err }
+    print("Finished  uninstalled {name} ({path})")
+    true
+}
+
+/// Writes the header for C of a file next to it, or to where it is asked for.
+bindgen(args: [str]) : i64 {
+    asked = options_in(args, {"-o": "out", "--out": "out"}, {}) or err { return failed("{err}") }
+    if len(asked.places) != 1 { return failed("write `bindgen FILE [-o FILE]`") }
+    file = asked.places[0]
+    out = asked.values["out"] or path_with_ext(file, "h")
+    program = loaded(file, none, false) or return 1
+    if looked_at(program, []) == none { return 1 }
+    fs_mkdir_all(path_dirname(out)) or err { return failed("{err}") }
+    fs_write_str(out, declarations(program, path_stem(file))) or err { return failed("{err}") }
+    print("wrote {out}")
+    0
+}
+
+failed(why: str) : i64 {
+    complain("error: {why}")
+    1
+}
+
+/// Nothing is left to do when even this fails.
+complain(text: str) { _ = eprintln(text) }
+
+/// `file.sr:3:14: error: …`, as editors like it.
+described(path: str, source: str, problem: Problem) : str {
+    at = place_in(problem.lo)
+    "{path}:{line_at(source, at)}:{column_at(source, at)}: error: {unmarked_text(problem.message)}"
+}

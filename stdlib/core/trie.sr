@@ -1,0 +1,762 @@
+//! std.core.trie — maps ordered by text, and routing tables for addresses
+//!
+//! Import with:
+//!   use std.core.trie
+//!
+//!   pages = Trie[i64].new()
+//!   _ = @pages.put("/docs", 1)
+//!   _ = @pages.put("/docs/install", 2)
+//!   print(pages.keys_with("/docs/"))           // ["/docs/install"]
+//!   found = pages.longest_prefix("/docs/faq")        // the entry of /docs
+//!
+//!   routes = RouteTable[str].new()
+//!   _ = @routes.put("10.0.0.0/8", "inside") or panic "a malformed network"
+//!   _ = @routes.put("::/0", "outside") or panic "a malformed network"
+//!   where = routes.lookup("10.1.2.3") or "nowhere"    // inside
+//!
+//! `Trie` finds what lies under a prefix, or above a text, without a look at the other keys. For
+//! plain lookups `Dict` is faster. `RouteTable` answers with the most specific network that holds an
+//! address, for IPv4 and IPv6.
+
+use std.net.ip
+
+/// A key and its value.
++Keyed[V] = {
+    key: str
+    value: V
+}
+
+/// A map from text to values that keeps its keys in the order of their bytes. Keys that begin alike
+/// share the nodes for the common part. All operations take time proportional to the length of the
+/// key, plus at most 256 comparisons where keys part.
++Trie[V]: Eq, Display = {
+    // Node 0 is the root and stands for the empty text. A node stands for the first `ends` bytes of
+    // its text; its edge holds those from `starts` on. Keeping places instead of pieces of text
+    // means that no character is ever cut in two.
+    -texts: [str] = [""]
+    -starts: [i64] = [0]
+    -ends: [i64] = [0]
+    -filled: [bool] = [false]
+    -values: [V?] = [none]
+    // Children are chained in the order of the first bytes of their edges.
+    -child: [i64] = [-1]
+    -sibling: [i64] = [-1]
+    -free: [i64] = []
+    -size: i64 = 0
+
+    /// An empty map.
+    new() : Trie[V] => Trie[V]{}
+
+    /// The number of keys.
+    len(self) : i64 => self.size
+
+    /// Is there no key?
+    is_empty(self) : bool => self.size == 0
+
+    /// Removes all keys.
+    clear(@self) { self = Trie[V]{} }
+
+    -add_node(@self, text: str, start: i64, end: i64) : i64 {
+        node = @self.free.pop() or len(self.texts)
+        if node == len(self.texts) {
+            @self.texts.push(text)
+            @self.starts.push(start)
+            @self.ends.push(end)
+            @self.filled.push(false)
+            @self.values.push(none)
+            @self.child.push(-1)
+            @self.sibling.push(-1)
+        } else {
+            self.texts[node] = text
+            self.starts[node] = start
+            self.ends[node] = end
+            self.child[node] = -1
+            self.sibling[node] = -1
+        }
+        node
+    }
+
+    -drop_node(@self, node: i64) {
+        self.texts[node] = ""
+        @self.free.push(node)
+    }
+
+    /// The child of `node` whose edge begins with `byte`, or -1.
+    -child_at(self, node: i64, byte: i64) : i64 {
+        at = self.child[node]
+        while at >= 0 {
+            first = host.sys_byte_at(self.texts[at], self.starts[at])
+            if first == byte { return at }
+            if first > byte { return -1 }
+            at = self.sibling[at]
+        }
+        -1
+    }
+
+    /// The first place at which the edge to `node` and `key` differ, or the end of one of them.
+    -agreement(self, node: i64, key: str) : i64 {
+        text = self.texts[node]
+        at = self.starts[node]
+        end = self.ends[node] < len(key) ? self.ends[node] : len(key)
+        while at < end && host.sys_byte_at(text, at) == host.sys_byte_at(key, at) { at += 1 }
+        at
+    }
+
+    /// Puts `node` among the children of `above`, in order.
+    -attach(@self, above: i64, node: i64) {
+        byte = host.sys_byte_at(self.texts[node], self.starts[node])
+        before = -1
+        at = self.child[above]
+        while at >= 0 && host.sys_byte_at(self.texts[at], self.starts[at]) < byte {
+            before = at
+            at = self.sibling[at]
+        }
+        self.sibling[node] = at
+        if before < 0 { self.child[above] = node } else { self.sibling[before] = node }
+    }
+
+    /// Puts `new` into the place of `old` among the children of `above`; -1 leaves the place out.
+    -exchange(@self, above: i64, old: i64, new: i64) {
+        rest = self.sibling[old]
+        if new >= 0 { self.sibling[new] = rest }
+        next = new >= 0 ? new : rest
+        if self.child[above] == old {
+            self.child[above] = next
+            return
+        }
+        at = self.child[above]
+        while self.sibling[at] != old { at = self.sibling[at] }
+        self.sibling[at] = next
+    }
+
+    /// Sets the value for `key`, which may be empty. Gives the value it had, or `none`.
+    put(@self, key: str, value: V) : V? {
+        node = 0
+        while self.ends[node] < len(key) {
+            end = self.ends[node]
+            next = self.child_at(node, host.sys_byte_at(key, end))
+            if next < 0 {
+                next = @self.add_node(key, end, len(key))
+                @self.attach(node, next)
+            }
+            same = self.agreement(next, key)
+            if same < self.ends[next] {
+                // The key leaves this edge halfway, so a node is needed there.
+                middle = @self.add_node(key, end, same)
+                @self.exchange(node, next, middle)
+                self.starts[next] = same
+                self.sibling[next] = -1
+                self.child[middle] = next
+                next = middle
+            }
+            node = next
+        }
+        old = self.values[node]
+        self.values[node] = value
+        // Entries are read off the nodes, so this one must hold the key itself.
+        self.texts[node] = key
+        if !self.filled[node] {
+            self.filled[node] = true
+            self.size += 1
+        }
+        old
+    }
+
+    /// The node of `key`, or -1.
+    -find(self, key: str) : i64 {
+        node = 0
+        while self.ends[node] < len(key) {
+            node = self.child_at(node, host.sys_byte_at(key, self.ends[node]))
+            if node < 0 || self.agreement(node, key) < self.ends[node] { return -1 }
+        }
+        if self.filled[node] { node } else { -1 }
+    }
+
+    /// Is there a value for `key`?
+    has(self, key: str) : bool => self.find(key) >= 0
+
+    /// The value for `key`, or `none`.
+    get(self, key: str) : V? {
+        node = self.find(key)
+        if node < 0 { return none }
+        self.values[node]
+    }
+
+    /// Removes `key`. Gives its value, or `none` if there was none.
+    remove(@self, key: str) : V? {
+        above = 0
+        parent = 0
+        node = 0
+        while self.ends[node] < len(key) {
+            above = parent
+            parent = node
+            node = self.child_at(node, host.sys_byte_at(key, self.ends[node]))
+            if node < 0 || self.agreement(node, key) < self.ends[node] { return none }
+        }
+        if !self.filled[node] { return none }
+        old = self.values[node]
+        self.values[node] = none
+        self.filled[node] = false
+        self.size -= 1
+        if node == 0 { return old }
+        if self.child[node] < 0 {
+            @self.exchange(parent, node, -1)
+            @self.drop_node(node)
+            // The node above may have been there only to part two keys.
+            @self.shorten(above, parent)
+        } else {
+            @self.shorten(parent, node)
+        }
+        old
+    }
+
+    /// Joins `node` with its child if it has only one and holds no value.
+    -shorten(@self, parent: i64, node: i64) {
+        only = self.child[node]
+        if node == 0 || self.filled[node] || only < 0 || self.sibling[only] >= 0 { return }
+        self.starts[only] = self.starts[node]
+        @self.exchange(parent, node, only)
+        @self.drop_node(node)
+    }
+
+    -entry(self, node: i64) : Keyed[V]? {
+        value = self.values[node] or return none
+        Keyed[V]{key: self.texts[node], value}
+    }
+
+    /// The entry with the longest key with which `text` begins, or `none`.
+    longest_prefix(self, text: str) : Keyed[V]? {
+        best = -1
+        node = 0
+        loop {
+            if self.filled[node] { best = node }
+            if self.ends[node] >= len(text) { break }
+            node = self.child_at(node, host.sys_byte_at(text, self.ends[node]))
+            if node < 0 || self.agreement(node, text) < self.ends[node] { break }
+        }
+        if best < 0 { return none }
+        self.entry(best)
+    }
+
+    /// The entries of all keys with which `text` begins, the shortest key first.
+    prefixes_of(self, text: str) : [Keyed[V]] {
+        out: [Keyed[V]] = []
+        node = 0
+        loop {
+            if self.filled[node] { @out.push(self.entry(node) or break) }
+            if self.ends[node] >= len(text) { break }
+            node = self.child_at(node, host.sys_byte_at(text, self.ends[node]))
+            if node < 0 || self.agreement(node, text) < self.ends[node] { break }
+        }
+        out
+    }
+
+    /// The nodes with a value whose keys begin with `prefix`, in order.
+    -nodes_with(self, prefix: str) : [i64] {
+        out: [i64] = []
+        top = 0
+        while self.ends[top] < len(prefix) {
+            top = self.child_at(top, host.sys_byte_at(prefix, self.ends[top]))
+            // The prefix may end within an edge.
+            if top < 0 || (self.agreement(top, prefix) < self.ends[top] && self.agreement(top, prefix) < len(prefix)) { return out }
+        }
+        stack = [top]
+        while len(stack) > 0 {
+            node = stack[len(stack) - 1]
+            @stack.truncate(len(stack) - 1)
+            if self.filled[node] { @out.push(node) }
+            if node != top && self.sibling[node] >= 0 { @stack.push(self.sibling[node]) }
+            if self.child[node] >= 0 { @stack.push(self.child[node]) }
+        }
+        out
+    }
+
+    /// The entries of all keys that begin with `prefix`, in the order of the keys. The time depends on
+    /// the length of the prefix and on what is found, not on the size of the map.
+    with_prefix(self, prefix: str) : [Keyed[V]] {
+        out: [Keyed[V]] = []
+        for self.nodes_with(prefix) { @out.push(self.entry(it) or continue) }
+        out
+    }
+
+    /// The keys that begin with `prefix`, in order.
+    keys_with(self, prefix: str) : [str] => self.nodes_with(prefix).map(self.texts[it])
+
+    /// All entries in the order of the keys.
+    entries(self) : [Keyed[V]] => self.with_prefix("")
+
+    /// All keys in order.
+    keys(self) : [str] => self.keys_with("")
+
+    /// Do both maps hold the same keys and values?
+    eq(self, other: Trie[V]) : bool => self.size == other.size && self.entries() == other.entries()
+
+    /// The entries, as in `{a: 1, b: 2}`.
+    display(self) : str => "\{" + self.entries().map("{it.key}: {it.value}").join(", ") + "}"
+}
+
+// --- addresses -------------------------------------------------------------------------------------
+
+/// The first `length` bits of an address of 128 bits, in two words. The other bits are 0. An IPv4
+/// address stands in the first 32 bits.
+Bits = {
+    high: i64 = 0
+    low: i64 = 0
+    length: i64 = 0
+
+    bit(self, at: i64) : i64 => (at < 64 ? self.high >>> (63 - at) : self.low >>> (127 - at)) & 1
+
+    /// The first `length` bits only.
+    cut(self, length: i64) : Bits {
+        // A shift by 64 or more is not a shift to zero, so whole words are handled apart.
+        high = length >= 64 ? self.high : (length == 0 ? 0 : self.high >>> (64 - length) << (64 - length))
+        low = length >= 128 ? self.low : (length <= 64 ? 0 : self.low >>> (128 - length) << (128 - length))
+        Bits{high, low, length}
+    }
+
+    same(self, other: Bits) : bool => self.high == other.high && self.low == other.low && self.length == other.length
+
+    /// How many bits both begin with alike, at most the length of the shorter one.
+    common(self, other: Bits) : i64 {
+        most = self.length < other.length ? self.length : other.length
+        count = if self.high != other.high { zeros_before(self.high ^ other.high) } else { 64 + zeros_before(self.low ^ other.low) }
+        count < most ? count : most
+    }
+}
+
+/// The number of 0 bits above the highest 1 of a word.
+zeros_before(word: i64) : i64 {
+    if word == 0 { return 64 }
+    count = 0
+    rest = word
+    step = 32
+    while step > 0 {
+        if rest >>> (64 - step) == 0 {
+            count += step
+            rest = rest << step
+        }
+        step = step >> 1
+    }
+    count
+}
+
+/// Networks of one kind of address: a tree in which each node tests the first bit after its prefix.
+/// Nodes without a value stand only where two networks part.
+BitTree[V] = {
+    prefixes: [Bits] = [Bits{}]
+    filled: [bool] = [false]
+    values: [V?] = [none]
+    /// The child for a 0 at `2 * node` and for a 1 behind it, or -1.
+    children: [i64] = [-1, -1]
+    free: [i64] = []
+    size: i64 = 0
+
+    add_node(@self, prefix: Bits) : i64 {
+        node = @self.free.pop() or len(self.prefixes)
+        if node == len(self.prefixes) {
+            @self.prefixes.push(prefix)
+            @self.filled.push(false)
+            @self.values.push(none)
+            @self.children.push(-1)
+            @self.children.push(-1)
+        } else {
+            self.prefixes[node] = prefix
+            self.children[2 * node] = -1
+            self.children[2 * node + 1] = -1
+        }
+        node
+    }
+
+    put(@self, prefix: Bits, value: V) : bool {
+        node = 0
+        while self.prefixes[node].length < prefix.length {
+            place = 2 * node + prefix.bit(self.prefixes[node].length)
+            next = self.children[place]
+            if next < 0 {
+                next = @self.add_node(prefix)
+                self.children[place] = next
+            }
+            same = prefix.common(self.prefixes[next])
+            if same < self.prefixes[next].length {
+                middle = @self.add_node(prefix.cut(same))
+                self.children[place] = middle
+                self.children[2 * middle + self.prefixes[next].bit(same)] = next
+                next = middle
+            }
+            node = next
+        }
+        self.values[node] = value
+        if self.filled[node] { return false }
+        self.filled[node] = true
+        self.size += 1
+        true
+    }
+
+    /// The node of exactly this network, or -1.
+    find(self, prefix: Bits) : i64 {
+        node = 0
+        while self.prefixes[node].length < prefix.length {
+            node = self.children[2 * node + prefix.bit(self.prefixes[node].length)]
+            if node < 0 { return -1 }
+        }
+        if self.filled[node] && self.prefixes[node].same(prefix) { node } else { -1 }
+    }
+
+    /// The nodes with a value whose networks hold `address`, the widest network first.
+    holders(self, address: Bits) : [i64] {
+        out: [i64] = []
+        node = 0
+        while node >= 0 && address.common(self.prefixes[node]) == self.prefixes[node].length {
+            if self.filled[node] { @out.push(node) }
+            if self.prefixes[node].length == address.length { break }
+            node = self.children[2 * node + address.bit(self.prefixes[node].length)]
+        }
+        out
+    }
+
+    lookup(self, address: Bits) : V? {
+        best = -1
+        node = 0
+        while node >= 0 && address.common(self.prefixes[node]) == self.prefixes[node].length {
+            if self.filled[node] { best = node }
+            if self.prefixes[node].length == address.length { break }
+            node = self.children[2 * node + address.bit(self.prefixes[node].length)]
+        }
+        if best < 0 { return none }
+        self.values[best]
+    }
+
+    remove(@self, prefix: Bits) : bool {
+        if self.find(prefix) < 0 { return false }
+        above = 0
+        parent = 0
+        node = 0
+        while self.prefixes[node].length < prefix.length {
+            above = parent
+            parent = node
+            node = self.children[2 * node + prefix.bit(self.prefixes[node].length)]
+        }
+        self.filled[node] = false
+        self.values[node] = none
+        self.size -= 1
+        @self.shorten(parent, node)
+        @self.shorten(above, parent)
+        true
+    }
+
+    /// Takes `node` out if it holds no value and has fewer than two children.
+    shorten(@self, parent: i64, node: i64) {
+        zero = self.children[2 * node]
+        one = self.children[2 * node + 1]
+        if node == 0 || self.filled[node] || (zero >= 0 && one >= 0) { return }
+        place = if self.children[2 * parent] == node { 2 * parent } else { 2 * parent + 1 }
+        self.children[place] = zero >= 0 ? zero : one
+        @self.free.push(node)
+    }
+
+    /// The nodes with a value: by address, and of networks that begin alike the widest first.
+    ordered(self) : [i64] {
+        out: [i64] = []
+        stack = [0]
+        while len(stack) > 0 {
+            node = stack[len(stack) - 1]
+            @stack.truncate(len(stack) - 1)
+            if self.filled[node] { @out.push(node) }
+            if self.children[2 * node + 1] >= 0 { @stack.push(self.children[2 * node + 1]) }
+            if self.children[2 * node] >= 0 { @stack.push(self.children[2 * node]) }
+        }
+        out
+    }
+}
+
+/// A network of a `RouteTable` and what was stored for it.
++Route[V] = {
+    /// The network as text, as in `10.0.0.0/8`. IPv6 is written in full.
+    network: str
+    value: V
+}
+
+/// A map from networks to values that finds the most specific network around an address. IPv4 and
+/// IPv6 are kept apart: `0.0.0.0/0` holds no IPv6 address. A lookup takes at most 33 steps for IPv4
+/// and 129 for IPv6, and mostly far fewer, however many networks there are.
++RouteTable[V] = {
+    -four: BitTree[V]
+    -six: BitTree[V]
+
+    /// An empty table.
+    new() : RouteTable[V] => RouteTable[V]{four: BitTree[V]{}, six: BitTree[V]{}}
+
+    /// The number of networks.
+    len(self) : i64 => self.four.size + self.six.size
+
+    /// Sets the value for a network such as `10.0.0.0/8` or `2001:db8::/32`; an address without a
+    /// length is a network of its own. True if the network is new, false if its value was replaced.
+    /// Fails if the text is malformed, and if the address has a 1 behind the prefix, as `10.0.0.1/8`
+    /// does: that is more often a slip than a network.
+    put(@self, network: str, value: V) : bool! {
+        prefix = network_bits(network) or err { fail err }
+        if is_six(network) { @self.six.put(prefix, value) } else { @self.four.put(prefix, value) }
+    }
+
+    /// The value for exactly this network. Fails if there is none, or if the text is malformed.
+    get(self, network: str) : V! {
+        prefix = network_bits(network) or err { fail err }
+        node = if is_six(network) { self.six.find(prefix) } else { self.four.find(prefix) }
+        ensure node >= 0 else {
+            fail "trie: there is no such network"
+        }
+        value = (if is_six(network) { self.six.values[node] } else { self.four.values[node] }) or fail "trie: there is no such network"
+        value
+    }
+
+    /// Removes a network. False if it was not there. Fails if the text is malformed.
+    remove(@self, network: str) : bool! {
+        prefix = network_bits(network) or err { fail err }
+        if is_six(network) { @self.six.remove(prefix) } else { @self.four.remove(prefix) }
+    }
+
+    /// The value of the most specific network that holds the address. Fails if no network does, or if
+    /// the text is malformed. For addresses that are already parsed, see `lookup_v4` and `lookup_v6`.
+    lookup(self, address: str) : V! {
+        bits = address_bits(address) or err { fail err }
+        value = (if is_six(address) { self.six.lookup(bits) } else { self.four.lookup(bits) }) or fail "trie: no network holds this address"
+        value
+    }
+
+    /// The value of the most specific network that holds `address`, or `none`.
+    lookup_v4(self, address: Ipv4) : V? => self.four.lookup(bits_of_four(address))
+
+    /// The value of the most specific network that holds `address`, or `none`.
+    lookup_v6(self, address: Ipv6) : V? => self.six.lookup(bits_of_six(address))
+
+    /// All networks that hold the address, the widest one first. Fails if the text is malformed.
+    matches(self, address: str) : [Route[V]]! {
+        bits = address_bits(address) or err { fail err }
+        if is_six(address) { routes_at[V](self.six, self.six.holders(bits), true) } else { routes_at[V](self.four, self.four.holders(bits), false) }
+    }
+
+    /// All networks in the order of their addresses, IPv4 first. Of networks that begin at the same
+    /// address, the widest comes first.
+    routes(self) : [Route[V]] {
+        out = routes_at[V](self.four, self.four.ordered(), false)
+        for routes_at[V](self.six, self.six.ordered(), true) { @out.push(it) }
+        out
+    }
+}
+
+routes_at[V](tree: BitTree[V], nodes: [i64], six: bool) : [Route[V]] {
+    out: [Route[V]] = []
+    for nodes {
+        value = tree.values[it] or continue
+        prefix = tree.prefixes[it]
+        text = if six { ipv6_text(six_of_bits(prefix)) } else { ipv4_text(Ipv4.from_bits(prefix.high >>> 32)) }
+        @out.push(Route[V]{network: "{text}/{prefix.length}", value})
+    }
+    out
+}
+
+/// Only IPv6 is written with colons.
+is_six(text: str) : bool => host.sys_byte_find(text, ":", 0) >= 0
+
+bits_of_four(address: Ipv4) : Bits => Bits{high: address.bits << 32, length: 32}
+
+bits_of_six(a: Ipv6) : Bits => Bits{
+    high: a.h0 << 48 | a.h1 << 32 | a.h2 << 16 | a.h3,
+    low: a.h4 << 48 | a.h5 << 32 | a.h6 << 16 | a.h7,
+    length: 128,
+}
+
+six_of_bits(bits: Bits) : Ipv6 => Ipv6{
+    h0: bits.high >>> 48,
+    h1: bits.high >>> 32 & 0xFFFF,
+    h2: bits.high >>> 16 & 0xFFFF,
+    h3: bits.high & 0xFFFF,
+    h4: bits.low >>> 48,
+    h5: bits.low >>> 32 & 0xFFFF,
+    h6: bits.low >>> 16 & 0xFFFF,
+    h7: bits.low & 0xFFFF,
+}
+
+address_bits(text: str) : Bits! {
+    if is_six(text) {
+        six = Ipv6.parse(text) or fail "trie: a malformed IPv6 address"
+        return bits_of_six(six)
+    }
+    four = Ipv4.parse(text) or fail "trie: a malformed IPv4 address"
+    bits_of_four(four)
+}
+
+network_bits(text: str) : Bits! {
+    slash = host.sys_byte_find(text, "/", 0)
+    address = address_bits(slash < 0 ? text : text[0..slash]) or err { fail err }
+    if slash < 0 { return address }
+    length = 0
+    digits = len(text) - slash - 1
+    for (slash + 1)..len(text) {
+        digit = host.sys_byte_at(text, it) - 48
+        ensure digit >= 0 && digit <= 9 && digits <= 3 else {
+            fail "trie: a malformed prefix length"
+        }
+        length = length * 10 + digit
+    }
+    // Like an octet, a length with a leading zero could be read in two ways.
+    ensure digits > 0 && length <= address.length && (digits == 1 || host.sys_byte_at(text, slash + 1) != 48) else {
+        fail "trie: a malformed prefix length"
+    }
+    prefix = address.cut(length)
+    ensure prefix.high == address.high && prefix.low == address.low else {
+        fail "trie: the address has bits behind the prefix"
+    }
+    prefix
+}
+
+// --- tests -----------------------------------------------------------------------------------------
+
+filled_with(keys: [str]) : Trie[i64] {
+    t = Trie[i64].new()
+    for keys { _ = @t.put(it, index) }
+    t
+}
+
+/// Holds when no node could be left out: each has a value or two children, except for the root.
+is_compact(t: Trie[i64]) : bool {
+    for 1..len(t.texts) {
+        if t.free.contains(it) || t.filled[it] { continue }
+        if t.child[it] < 0 || t.sibling[t.child[it]] < 0 { return false }
+    }
+    true
+}
+
+test "values are put, replaced and removed" {
+    t = Trie[i64].new()
+    #assert(t.is_empty() && @t.put("tea", 1) == none && @t.put("ten", 2) == none && @t.put("te", 3) == none)
+    assert_eq(@t.put("tea", 4) or -1, 1)
+    assert_eq(t.len(), 3)
+    assert_eq(t.get("tea") or -1, 4)
+    #assert(t.has("te") && !t.has("t") && !t.has("") && !t.has("teas") && !t.has("tee"))
+    #assert(@t.put("", 9) == none && t.has(""))
+    assert_eq("{t}", "\{: 9, te: 3, tea: 4, ten: 2}")
+    assert_eq(@t.remove("te") or -1, 3)
+    #assert(@t.remove("te") == none && @t.remove("x") == none && @t.remove("tea time") == none)
+    #assert(t.has("tea") && t.has("ten") && is_compact(t))
+    assert_eq(@t.remove("tea") or -1, 4)
+    #assert(is_compact(t))
+    assert_eq(@t.remove("") or -1, 9)
+    assert_eq(t.keys(), ["ten"])
+    @t.clear()
+    #assert(t.is_empty() && t.keys() == [])
+}
+
+test "an optional value may be absent" {
+    t = Trie[str].new()
+    _ = @t.put("a", "")
+    assert_eq(t.get("a") or "none", "")
+    assert_eq(t.get("b") or "none", "none")
+}
+
+test "searches by prefix" {
+    t = filled_with(["/", "/docs", "/docs/install", "/docs/index", "/blog", "/docks"])
+    assert_eq(t.keys_with("/doc"), ["/docks", "/docs", "/docs/index", "/docs/install"])
+    assert_eq(t.keys_with("/docs/in"), ["/docs/index", "/docs/install"])
+    assert_eq(t.keys_with("/docs/installer"), [])
+    assert_eq(t.keys_with("/x"), [])
+    assert_eq(t.keys_with("").len, 6)
+    assert_eq(t.with_prefix("/b").map(it.value), [4])
+    assert_eq((t.longest_prefix("/docs/faq") or Keyed[i64]{key: "", value: -1}).key, "/docs")
+    assert_eq((t.longest_prefix("/doc") or Keyed[i64]{key: "", value: -1}).key, "/")
+    #assert(t.longest_prefix("docs") == none && t.longest_prefix("") == none)
+    assert_eq(t.prefixes_of("/docs/index.html").map(it.key), ["/", "/docs", "/docs/index"])
+}
+
+test "keys that part within a character" {
+    // These letters are written with two bytes, of which the first is the same.
+    t = filled_with(["né", "nè", "n", "日本", "日"])
+    assert_eq(t.keys(), ["n", "nè", "né", "日", "日本"])
+    assert_eq(t.keys_with("日"), ["日", "日本"])
+    assert_eq(@t.remove("nè") or -1, 1)
+    #assert(t.has("né") && is_compact(t))
+}
+
+test "equality does not depend on the order of the changes" {
+    a = filled_with(["x", "xy", "xyz"])
+    b = Trie[i64].new()
+    for ["xyz", "q", "xy", "x"] { _ = @b.put(it, len(it) - 1) }
+    #assert(a != b)
+    _ = @b.remove("q")
+    #assert(a == b)
+    _ = @b.put("x", 7)
+    #assert(a != b)
+}
+
+test "places of removed nodes are used again" {
+    t = Trie[i64].new()
+    for 0..200 {
+        _ = @t.put("key {it}", it)
+        if it >= 10 { _ = @t.remove("key {it - 10}") }
+    }
+    #assert(t.len() == 10 && len(t.texts) < 40 && is_compact(t))
+}
+
+test "a long chain of keys" {
+    t = Trie[i64].new()
+    key = ""
+    for 0..2000 {
+        _ = @t.put(key, it)
+        key += "a"
+    }
+    assert_eq(t.keys().len, 2000)
+    assert_eq((t.longest_prefix(key) or Keyed[i64]{key: "", value: -1}).value, 1999)
+}
+
+test "the most specific network wins" {
+    t = RouteTable[str].new()
+    #assert(@t.put("10.0.0.0/8", "a") or false)
+    #assert(@t.put("10.1.0.0/16", "b") or false)
+    #assert(@t.put("10.1.2.3", "c") or false)
+    #assert(@t.put("2001:db8::/32", "d") or false)
+    #assert(@t.put("2001:db8:0:0:1::/80", "e") or false)
+    assert_eq(t.lookup("10.1.2.3") or "-", "c")
+    assert_eq(t.lookup("10.1.2.4") or "-", "b")
+    assert_eq(t.lookup("10.2.0.0") or "-", "a")
+    assert_eq(t.lookup("2001:db8::1:0:0:5") or "-", "e")
+    assert_eq(t.lookup("2001:db8::5") or "-", "d")
+    #assert_err(t.lookup("11.0.0.0"), "trie: no network holds this address")
+    #assert_err(t.lookup("::"), "trie: no network holds this address")
+    #assert(t.lookup_v4(Ipv4.new(11, 0, 0, 0)) == none && t.lookup_v6(Ipv6.loopback()) == none)
+    assert_eq(t.lookup_v4(Ipv4.new(10, 200, 0, 1)) or "-", "a")
+    #assert(@t.put("0.0.0.0/0", "z") or false)
+    #assert(!(@t.put("10.0.0.0/8", "A") or true))
+    assert_eq((t.matches("10.1.9.9") or []).map("{it.network} {it.value}"), ["0.0.0.0/0 z", "10.0.0.0/8 A", "10.1.0.0/16 b"])
+    assert_eq(t.len(), 6)
+    assert_eq(t.routes().map(it.value).join(""), "zAbcde")
+    assert_eq(t.routes()[4].network, "2001:0db8:0000:0000:0000:0000:0000:0000/32")
+    assert_eq(t.get("10.1.0.0/16") or "-", "b")
+    #assert_err(t.get("10.1.0.0/17"), "trie: there is no such network")
+    #assert(@t.remove("10.1.0.0/16") or false)
+    #assert(!(@t.remove("10.1.0.0/16") or true))
+    assert_eq(t.lookup("10.1.2.4") or "-", "A")
+    assert_eq(t.lookup("10.1.2.3") or "-", "c")
+}
+
+test "short forms of IPv6" {
+    short = ["::", "::1", "1::", "1:2::7:8", "::ffff:1.2.3.4", "1:2:3:4:5:6:1.2.3.4", "1:2:3:4:5:6:7::"]
+    full = ["0:0:0:0:0:0:0:0", "0:0:0:0:0:0:0:1", "1:0:0:0:0:0:0:0", "1:2:0:0:0:0:7:8", "0:0:0:0:0:ffff:0102:0304", "1:2:3:4:5:6:0102:0304", "1:2:3:4:5:6:7:0"]
+    for short { assert_eq(ipv6_text(Ipv6.parse(it) or panic "refused {it}"), ipv6_text(Ipv6.parse_full(full[index]) or panic "refused")) }
+}
+
+test "malformed networks are refused" {
+    t = RouteTable[i64].new()
+    for ["", "/", "10.0.0.0/", "10.0.0.0/33", "10.0.0.0/08", "10.0.0.0/+8", "10.0.0.0/8/8", "10.0.0/8", "010.0.0.0/8", "10.0.0.0/18446744073709551624"] {
+        #assert_err(@t.put(it, 1))
+    }
+    for [":", ":::", "1::2::3", "1:2:3:4:5:6:7", "1:2:3:4:5:6:7:8:9", "1:2:3:4::5:6:7:8", "::/129", "::12345", "::g", "1.2.3.4::", "::1.2.3", ":1:2:3:4:5:6:7"] {
+        #assert_err(@t.put(it, 1))
+    }
+    #assert_err(@t.put("10.0.0.1/8", 1), "trie: the address has bits behind the prefix")
+    #assert_err(@t.put("::1/64", 1), "trie: the address has bits behind the prefix")
+    #assert_err(t.lookup("10.0.0.0/8"), "trie: a malformed IPv4 address")
+    #assert_err(t.matches("::1/128"), "trie: a malformed IPv6 address")
+    #assert_err(t.get("x"))
+    #assert_err(@t.remove("x"))
+    assert_eq(t.len(), 0)
+}

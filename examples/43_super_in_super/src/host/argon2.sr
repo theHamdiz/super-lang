@@ -1,0 +1,286 @@
+//! Argon2 (RFC 9106), which makes keys from passwords and needs much memory for it.
+
+use blake.{blake2b}
+use words.{between, data_of, from_letters, in_letters, is_same, LETTERS, low_first, low_word, MASK, split, turned}
+
+/// What a hash costs and how it is made.
+Costs = {
+    // KiB of memory, passes over it, and lanes that could be filled at the same time.
+    memory: i64
+    passes: i64
+    lanes: i64
+    // 0 for "d", 1 for "i", 2 for "id".
+    kind: i64
+    version: i64
+    about: _
+}
+
+KINDS = ["argon2d", "argon2i", "argon2id"]
+VERSION = 0x13
+/// Words of 64 bits in a block, and how many parts every lane has.
+WORDS = 128
+PARTS = 4
+
+/// The words that are mixed with each other: rows of 16, then columns that are two words wide.
+PLACES = places()
+
+places() : [i64] {
+    found = []
+    corners = [[0, 4, 8, 12], [1, 5, 9, 13], [2, 6, 10, 14], [3, 7, 11, 15], [0, 5, 10, 15], [1, 6, 11, 12], [2, 7, 8, 13], [3, 4, 9, 14]]
+    for row in 0..8 {
+        for four in corners { found = found + four.map(16 * row + it) }
+    }
+    for column in 0..8 {
+        for four in corners { found = found + four.map(2 * column + it / 2 * 16 + it % 2) }
+    }
+    found
+}
+
+mix(@v: [i64], a: i64, b: i64, c: i64, d: i64) {
+    va, vb, vc, vd = v[a], v[b], v[c], v[d]
+    va += vb + 2 * (va & MASK) * (vb & MASK)
+    vd = turned(vd ^ va, 32)
+    vc += vd + 2 * (vc & MASK) * (vd & MASK)
+    vb = turned(vb ^ vc, 24)
+    va += vb + 2 * (va & MASK) * (vb & MASK)
+    vd = turned(vd ^ va, 16)
+    vc += vd + 2 * (vc & MASK) * (vd & MASK)
+    v[a] = va
+    v[b] = turned(vb ^ vc, 63)
+    v[c] = vc
+    v[d] = vd
+}
+
+/// One block from two.
+pressed(x: [i64], y: [i64]) : [i64] {
+    both = x
+    for 0..WORDS { both[it] = both[it] ^ y[it] }
+    v = both
+    at = 0
+    while at < 4 * WORDS {
+        @mix(@v, PLACES[at], PLACES[at + 1], PLACES[at + 2], PLACES[at + 3])
+        at += 4
+    }
+    for 0..WORDS { v[it] = v[it] ^ both[it] }
+    v
+}
+
+word(n: i64) : _ => low_first([n], 4)
+
+joined(parts: [_]) : _ {
+    all = host.sys_bytes_new(0)
+    for parts { all = host.sys_bytes_concat(all, it) }
+    all
+}
+
+/// A hash of any size.
+long_hash(data: _, size: i64) : _ {
+    message = host.sys_bytes_concat(word(size), data)
+    if size <= 64 { return blake2b(message, size) }
+    hash = blake2b(message, 64)
+    out = host.sys_bytes_slice(hash, 0, 32)
+    while size - len(out) > 64 {
+        hash = blake2b(hash, 64)
+        out = host.sys_bytes_concat(out, host.sys_bytes_slice(hash, 0, 32))
+    }
+    host.sys_bytes_concat(out, blake2b(hash, size - len(out)))
+}
+
+/// Places that do not depend on the password: whoever watches the memory learns nothing from them.
+Addresses = {
+    input: [i64]
+    words: [i64]
+
+    refill(@self) {
+        self.input[6] += 1
+        zeros = [0; WORDS]
+        self.words = pressed(zeros, pressed(zeros, self.input))
+    }
+}
+
+/// What is being filled: the memory, block after block, and the size of a lane and of its parts.
+Filling = {
+    costs: Costs
+    memory: [[i64]]
+    lane_size: i64
+    part_size: i64
+
+    /// The block that the one at `at` is made with, besides the one before it.
+    partner(self, pass: i64, part: i64, lane: i64, at: i64, random: i64) : i64 {
+        from = pass == 0 && part == 0 ? lane : (random >>> 32) % self.costs.lanes
+        ready = (pass == 0 ? part : PARTS - 1) * self.part_size
+        // In its own lane a block may take all before the last one, in others all that are ready.
+        reach = from == lane ? ready + at - 1 : at == 0 ? ready - 1 : ready
+        low = random & MASK
+        back = reach * (low * low >>> 32) >>> 32
+        start = pass == 0 || part == PARTS - 1 ? 0 : (part + 1) * self.part_size
+        from * self.lane_size + (start + reach - 1 - back) % self.lane_size
+    }
+
+    fill(@self, pass: i64, part: i64, lane: i64) {
+        kind = self.costs.kind
+        is_blind = kind == 1 || kind == 2 && pass == 0 && part < PARTS / 2
+        start = [pass, lane, part, len(self.memory), self.costs.passes, kind]
+        addresses = Addresses{input: start + [0; WORDS - 6], words: []}
+        first = pass == 0 && part == 0 ? 2 : 0
+        if is_blind && first > 0 { @addresses.refill() }
+        for at in first..self.part_size {
+            place = lane * self.lane_size + part * self.part_size + at
+            before = part == 0 && at == 0 ? place + self.lane_size - 1 : place - 1
+            if is_blind && at % WORDS == 0 { @addresses.refill() }
+            random = is_blind ? addresses.words[at % WORDS] : self.memory[before][0]
+            block = pressed(self.memory[before], self.memory[self.partner(pass, part, lane, at, random)])
+            if pass > 0 && self.costs.version == VERSION {
+                old = self.memory[place]
+                for 0..WORDS { block[it] = block[it] ^ old[it] }
+            }
+            self.memory[place] = block
+        }
+    }
+}
+
+/// The hash with these costs; `trouble` has found nothing to say about them.
+hashed(password: _, salt: _, costs: Costs, size: i64) : _ {
+    c = costs
+    numbers = [c.lanes, size, c.memory, c.passes, c.version, c.kind, len(password)]
+    parts = numbers.map(word(it)) + [password, word(len(salt)), salt, word(0), word(len(c.about)), c.about]
+    start = blake2b(joined(parts), 64)
+    part_size = c.memory / (PARTS * c.lanes)
+    lane_size = PARTS * part_size
+    f = Filling{costs, memory: [[]; lane_size * c.lanes], lane_size, part_size}
+    for lane in 0..c.lanes {
+        for at in 0..2 {
+            block = long_hash(joined([start, word(at), word(lane)]), 8 * WORDS)
+            f.memory[lane * lane_size + at] = (0..WORDS).map(low_word(block, 8 * it, 8))
+        }
+    }
+    for pass in 0..c.passes {
+        for part in 0..PARTS {
+            for lane in 0..c.lanes { @f.fill(pass, part, lane) }
+        }
+    }
+    last = [0; WORDS]
+    for lane in 0..c.lanes {
+        block = f.memory[(lane + 1) * lane_size - 1]
+        for 0..WORDS { last[it] = last[it] ^ block[it] }
+    }
+    long_hash(low_first(last, 8), size)
+}
+
+/// Why there is no such hash, or "".
+trouble(costs: Costs, salt: _, size: i64) : str {
+    lanes = costs.lanes
+    if costs.memory < 8 || lanes > 0 && lanes < 1 << 24 && costs.memory < 8 * lanes { return "memory cost is too small" }
+    if lanes < 1 { return "not enough threads" }
+    if lanes >= 1 << 24 { return "too many threads" }
+    if costs.passes < 1 { return "time cost is too small" }
+    if size < 4 { return "output is too short" }
+    room = host.sys_mem_new(costs.memory * 1024) or err { return "out of memory" }
+    host.sys_mem_free(room)
+    if len(salt) < 8 { return "salt is too short" }
+    ""
+}
+
+usual(memory: i64, passes: i64, lanes: i64) : Costs {
+    Costs{memory, passes, lanes, kind: 2, version: VERSION, about: host.sys_bytes_new(0)}
+}
+
++sys_argon2id(password: _, salt: _, memory: _, passes: _, lanes: _, size: _) : _! {
+    wanted = size or 0
+    ensure wanted >= 0 else { fail "argon2: a length is out of range" }
+    ensure wanted <= 1 << 20 else { fail "argon2: a hash of more than 1 MiB" }
+    costs = usual(memory or 0, passes or 0, lanes or 0)
+    for [costs.memory, costs.passes, costs.lanes] {
+        ensure it >= 0 && it <= MASK else { fail "argon2: a cost is out of range" }
+    }
+    why = trouble(costs, data_of(salt), wanted)
+    ensure why == "" else { fail "argon2: {why}" }
+    hashed(data_of(password), data_of(salt), costs, wanted)
+}
+
++sys_argon2id_hash(password: _, salt: _) : _! {
+    data = data_of("{salt}")
+    if len(data) == 0 { data = host.sys_rand_bytes(16) }
+    if len(data) < 8 { data = host.sys_bytes_concat(data, host.sys_bytes_new(8 - len(data))) }
+    ensure len(data) <= 48 else { fail "invalid salt" }
+    hash = hashed(data_of("{password}"), data, usual(19456, 2, 1), 32)
+    ["", "argon2id", "v=19", "m=19456,t=2,p=1", in_letters(data, LETTERS), in_letters(hash, LETTERS)].join("$")
+}
+
+/// A number as it stands in the text of a hash, without zeros in front of it.
+decimal(text: str) : i64? {
+    if len(text) == 0 || len(text) > 10 || len(text) > 1 && text[0..1] == "0" { return none }
+    n = 0
+    for 0..len(text) {
+        digit = host.sys_byte_at(text, it) - 48
+        if digit < 0 || digit > 9 { return none }
+        n = 10 * n + digit
+    }
+    n > MASK ? none : n
+}
+
+/// Is `text` as long as names and values may be, and made of their characters?
+is_plain(text: str, longest: i64, is_name: bool) : bool {
+    if len(text) > longest || is_name && len(text) == 0 { return false }
+    for 0..len(text) {
+        c = host.sys_byte_at(text, it)
+        is_sign = c == 45 || !is_name && (c == 43 || c == 46 || c == 47 || c >= 65 && c <= 90)
+        if !(is_sign || c >= 48 && c <= 57 || c >= 97 && c <= 122) { return false }
+    }
+    true
+}
+
+/// The costs in the third part of the text of a hash, or none.
+read_costs(text: str, kind: i64, version: i64) : Costs? {
+    costs = usual(19456, 2, 1)
+    costs.kind = kind
+    costs.version = version
+    if len(text) > 127 { return none }
+    for part in text == "" ? [] : split(text, ",") {
+        pair = split(part, "=")
+        if len(pair) != 2 || !is_plain(pair[0], 32, true) || !is_plain(pair[1], 64, false) { return none }
+        when pair[0] {
+            "m" => costs.memory = decimal(pair[1]) or return none
+            "t" => costs.passes = decimal(pair[1]) or return none
+            "p" => costs.lanes = decimal(pair[1]) or return none
+            "data" => costs.about = from_letters(pair[1], LETTERS) or return none
+            "keyid" => {
+                name = from_letters(pair[1], LETTERS) or return none
+                if len(name) > 8 { return none }
+            }
+            else => return none
+        }
+    }
+    len(costs.about) > 32 ? none : costs
+}
+
+/// Does the password have the hash `encoded`, a text with all costs in it?
+is_right(password: _, encoded: str) : bool? {
+    fields = split(encoded, "$")
+    if len(fields) < 4 || fields[0] != "" { return none }
+    kind = -1
+    for KINDS {
+        if it == fields[1] { kind = index }
+    }
+    if kind < 0 { return none }
+    at = 2
+    version = VERSION
+    if host.sys_str_find(fields[at], "v=", 0) == 0 && host.sys_str_find(fields[at], ",", 0) < 0 {
+        version = decimal(fields[at][2..len(fields[at])]) or return none
+        if version != VERSION && version != 0x10 { return none }
+        at += 1
+    }
+    text = ""
+    if host.sys_str_find(fields[at], "=", 0) >= 0 {
+        text = fields[at]
+        at += 1
+    }
+    if len(fields) != at + 2 || between(len(fields[at]), 11, 48) != len(fields[at]) { return none }
+    costs = read_costs(text, kind, version) or return none
+    salt = from_letters(fields[at], LETTERS) or return none
+    hash = from_letters(fields[at + 1], LETTERS) or return none
+    if between(len(hash), 10, 64) != len(hash) || trouble(costs, salt, len(hash)) != "" { return none }
+    is_same(hashed(password, salt, costs, len(hash)), hash)
+}
+
++sys_argon2id_verify(password: _, encoded: _) => is_right(data_of("{password}"), "{encoded}") or false

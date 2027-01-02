@@ -1,0 +1,133 @@
+//! What `std.sec.pq` needs of the host: ML-KEM, ML-DSA, the exchange that is as safe as the better one of two, and
+//! signatures that rest on a hash alone.
+
+use der.{joined}
+use mldsa.{is_signed_pq, Signer}
+use mlkem.{is_kem_key, kem_received, kem_sent, new_kem}
+use sha3.{sha3_256}
+use words.{data_of, is_same}
+use x25519.{x25519, public_part}
+
+hex(data: _) : str => host.sys_hex_encode(data)
+/// The bytes for hexadecimal digits, or none if they are something else.
+bytes(text: _) : _? => host.sys_hex_decode("{text}") or none
+
+// --- ML-KEM-768 ---
+
++sys_mlkem768_keygen() => new_kem().map(hex(it)).join(":")
+
++sys_mlkem768_encaps(key: _) : _! {
+    k = bytes(key) or { fail "bad ek hex" }
+    ensure len(k) == 1184 else { fail "bad ek length" }
+    ensure is_kem_key(k) else { fail "invalid ek" }
+    kem_sent(k).map(hex(it)).join(":")
+}
+
++sys_mlkem768_decaps(seed: _, sent: _) : _! {
+    s = bytes(seed) or { fail "bad seed hex" }
+    ensure len(s) == 64 else { fail "seed must be 64 bytes" }
+    c = bytes(sent) or { fail "bad ct hex" }
+    hex(kem_received(s, c) or { fail "bad ct length" })
+}
+
+// --- X25519 and ML-KEM together ---
+
+/// The hash has everything in it that was sent, because X25519 gives one result for several ways to write a public key:
+/// a changed message must change the secret.
+both(a: _, b: _, public: _, key: _, sent: _) : str {
+    hex(sha3_256(joined([data_of("super-hybrid-v2"), a, b, public, key, sent])))
+}
+
++sys_hybrid_kem_keygen() {
+    secret = host.sys_rand_bytes(32)
+    ([secret, public_part(secret)] + new_kem()).map(hex(it)).join(":")
+}
+
++sys_hybrid_kem_encaps(public: _, key: _) : _! {
+    p = bytes(public) or { fail "bad x25519 pk" }
+    ensure len(p) == 32 else { fail "x25519 pk must be 32 bytes" }
+    k = bytes(key) or { fail "bad pq ek" }
+    ensure len(k) == 1184 else { fail "bad pq ek length" }
+    ensure is_kem_key(k) else { fail "invalid pq ek" }
+    secret = host.sys_rand_bytes(32)
+    mine = public_part(secret)
+    sent = kem_sent(k)
+    [hex(mine), hex(sent[0]), both(x25519(secret, p), sent[1], mine, p, sent[0])].join(":")
+}
+
++sys_hybrid_kem_decaps(secret: _, seed: _, public: _, sent: _) : _! {
+    x = bytes(secret) or { fail "bad x sk" }
+    s = bytes(seed) or { fail "bad pq seed" }
+    p = bytes(public) or { fail "bad eph pk" }
+    c = bytes(sent) or { fail "bad pq ct" }
+    ensure len(x) == 32 && len(s) == 64 && len(p) == 32 else { fail "bad hybrid key sizes" }
+    found = kem_received(s, c) or { fail "bad ct" }
+    both(x25519(x, p), found, p, public_part(x), c)
+}
+
+// --- ML-DSA-65 ---
+
+/// The keys stay here, for all tasks and as long as the program runs.
++sys_mldsa65_keygen() {
+    s = Signer.of(host.sys_rand_bytes(32))
+    id = (host.__kept("mldsa last") or 0) + 1
+    host.__keep("mldsa last", id)
+    host.__keep("mldsa {id}", s)
+    "{id}:{hex(s.public)}"
+}
+
++sys_mldsa65_sign(id: _, message: _) : _! {
+    s: Signer = host.__kept("mldsa {id}") or { fail "unknown mldsa key id" }
+    hex(s.signed(data_of("{message}")))
+}
+
++sys_mldsa65_verify(public: _, message: _, signature: _) : bool {
+    is_signed_pq(bytes(public) or return false, data_of("{message}"), bytes(signature) or return false)
+}
+
+// --- signatures of a hash, each key for one message ---
+
+/// One chain of hashes for each hexadecimal digit of the hash of the message, and three for the sum of what is left.
+CHAINS = 67
+
+/// How far each chain goes for a message. The sum falls when a digit rises, so nobody can walk the chains of one
+/// signature on to those of another message.
+steps(message: _) : [i64] {
+    out = []
+    left = 0
+    for sha3_256(data_of("{message}")) {
+        @out.push(it >>> 4)
+        @out.push(it & 15)
+        left += 30 - (it >>> 4) - (it & 15)
+    }
+    out + [left >>> 8 & 15, left >>> 4 & 15, left & 15]
+}
+
+walked(node: _, count: i64) : _ {
+    n = node
+    for 0..count { n = sha3_256(n) }
+    n
+}
+
+first(secret: _, chain: i64) : _ => sha3_256(joined([secret, host.sys_io_array_to_bytes([chain])]))
+
++sys_hbs_keygen() {
+    secret = host.sys_rand_bytes(32)
+    "{hex(secret)}:{hex(sha3_256(joined((0..CHAINS).map(walked(first(secret, it), 15)))))}"
+}
+
++sys_hbs_sign(secret: _, message: _) : _! {
+    s = bytes(secret) or { fail "hbs: secret key must be 64 hex digits" }
+    ensure len(s) == 32 else { fail "hbs: secret key must be 64 hex digits" }
+    all = steps(message)
+    hex(joined((0..CHAINS).map(walked(first(s, it), all[it]))))
+}
+
++sys_hbs_verify(public: _, message: _, signature: _) : bool {
+    p = bytes(public) or return false
+    s = bytes(signature) or return false
+    if len(s) != 32 * CHAINS { return false }
+    all = steps(message)
+    ends = (0..CHAINS).map(walked(host.sys_bytes_slice(s, 32 * it, 32 * it + 32), 15 - all[it]))
+    is_same(sha3_256(joined(ends)), p)
+}

@@ -1,0 +1,173 @@
+//! ChaCha20-Poly1305 (RFC 8439). Keys, nonces and what is sealed are texts of hexadecimal digits.
+
+use der.{joined}
+use words.{data_of, is_same, low_first, low_word, MASK, turned_32}
+
+/// "expand 32-byte k"
+START = [0x61707865, 0x3320646E, 0x79622D32, 0x6B206574]
+Four = {
+    a: i64
+    b: i64
+    c: i64
+    d: i64
+}
+
+mixed(a: i64, b: i64, c: i64, d: i64) : Four {
+    a = a + b & MASK
+    d = turned_32(d ^ a, 16)
+    c = c + d & MASK
+    b = turned_32(b ^ c, 20)
+    a = a + b & MASK
+    d = turned_32(d ^ a, 24)
+    c = c + d & MASK
+    Four{a, b: turned_32(b ^ c, 25), c, d}
+}
+
+/// The words of `data`, whose length is a multiple of 4.
+words_in(data: _) : [i64] => (0..len(data) / 4).map(low_word(data, it * 4, 4))
+
+/// The block with this number of the stream of a key and a nonce, both in words: eight of twice the size.
+stream_words(k: [i64], n: [i64], number: i64) : [i64] {
+    p = Four{a: START[0], b: k[0], c: k[4], d: number}
+    q = Four{a: START[1], b: k[1], c: k[5], d: n[0]}
+    r = Four{a: START[2], b: k[2], c: k[6], d: n[1]}
+    s = Four{a: START[3], b: k[3], c: k[7], d: n[2]}
+    for 0..10 {
+        p, q, r, s = mixed(p.a, p.b, p.c, p.d), mixed(q.a, q.b, q.c, q.d), mixed(r.a, r.b, r.c, r.d), mixed(s.a, s.b, s.c, s.d)
+        t, u, v, w = mixed(p.a, q.b, r.c, s.d), mixed(q.a, r.b, s.c, p.d), mixed(r.a, s.b, p.c, q.d), mixed(s.a, p.b, q.c, r.d)
+        p, q = Four{a: t.a, b: w.b, c: v.c, d: u.d}, Four{a: u.a, b: t.b, c: w.c, d: v.d}
+        r, s = Four{a: v.a, b: u.b, c: t.c, d: w.d}, Four{a: w.a, b: v.b, c: u.c, d: t.d}
+    }
+    [
+        both(p.a + START[0], q.a + START[1]), both(r.a + START[2], s.a + START[3]), both(p.b + k[0], q.b + k[1]),
+        both(r.b + k[2], s.b + k[3]), both(p.c + k[4], q.c + k[5]), both(r.c + k[6], s.c + k[7]), both(p.d + number, q.d + n[0]),
+        both(r.d + n[1], s.d + n[2]),
+    ]
+}
+
+both(low: i64, high: i64) : i64 => low & MASK | high << 32
+
+stream_block(key: [i64], nonce: [i64], number: i64) : _ => low_first(stream_words(key, nonce, number), 8)
+
+/// Hides or shows `data`.
+crossed(key: [i64], nonce: [i64], data: _) : _ {
+    out = data
+    for number in 0..(len(data) + 63) / 64 {
+        words = stream_words(key, nonce, number + 1)
+        from = number * 64
+        for 0..(len(data) - from < 64 ? len(data) - from : 64) {
+            out[from + it] = out[from + it] ^ words[it >>> 3] >>> 8 * (it & 7) & 255
+        }
+    }
+    out
+}
+
+/// A part of a number of 130 bits.
+PART = 0x3FF_FFFF
+
+/// Zeros up to a multiple of 16 bytes.
+gap(size: i64) : _ => host.sys_bytes_new(-size & 15)
+
+/// The mark of `extra` and the sealed `data` with a one-time key: a polynomial modulo 2^130 - 5.
+mark_of(once: _, extra: _, data: _) : _ {
+    message = joined([extra, gap(len(extra)), data, gap(len(data)), low_first([len(extra), len(data)], 8)])
+    r0 = low_word(once, 0, 4) & PART
+    r1 = low_word(once, 3, 4) >>> 2 & 0x3FF_FF03
+    r2 = low_word(once, 6, 4) >>> 4 & 0x3FF_C0FF
+    r3 = low_word(once, 9, 4) >>> 6 & 0x3F0_3FFF
+    r4 = low_word(once, 12, 4) >>> 8 & 0xF_FFFF
+    h0, h1, h2, h3, h4 = 0, 0, 0, 0, 0
+    for block in 0..len(message) / 16 {
+        at = block * 16
+        h0 += low_word(message, at, 4) & PART
+        h1 += low_word(message, at + 3, 4) >>> 2 & PART
+        h2 += low_word(message, at + 6, 4) >>> 4 & PART
+        h3 += low_word(message, at + 9, 4) >>> 6
+        h4 += low_word(message, at + 12, 4) >>> 8 | 1 << 24
+        d0 = h0 * r0 + 5 * (h1 * r4 + h2 * r3 + h3 * r2 + h4 * r1)
+        d1 = h0 * r1 + h1 * r0 + 5 * (h2 * r4 + h3 * r3 + h4 * r2)
+        d2 = h0 * r2 + h1 * r1 + h2 * r0 + 5 * (h3 * r4 + h4 * r3)
+        d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + 5 * h4 * r4
+        d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0
+        d1 += d0 >>> 26
+        d2 += d1 >>> 26
+        d3 += d2 >>> 26
+        d4 += d3 >>> 26
+        h0 = (d0 & PART) + 5 * (d4 >>> 26)
+        h1 = (d1 & PART) + (h0 >>> 26)
+        h0 = h0 & PART
+        h2, h3, h4 = d2 & PART, d3 & PART, d4 & PART
+    }
+    finished_mark([h0, h1, h2, h3, h4], once)
+}
+
+/// Every part gives to the next what is too much for it.
+carried(parts: [i64]) : [i64] {
+    out = parts
+    for 0..4 {
+        out[it + 1] += out[it] >>> 26
+        out[it] = out[it] & PART
+    }
+    out
+}
+
+finished_mark(parts: [i64], once: _) : _ {
+    h = carried(parts)
+    h[0] += 5 * (h[4] >>> 26)
+    h[4] = h[4] & PART
+    h = carried(h)
+    // Is it 2^130 - 5 or more? Then adding 5 reaches 2^130.
+    more = h
+    more[0] += 5
+    more = carried(more)
+    keeps = (more[4] >>> 26) - 1
+    for 0..5 { h[it] = h[it] & keeps | more[it] & ~keeps & PART }
+    words = [h[0] | h[1] << 26, h[1] >>> 6 | h[2] << 20, h[2] >>> 12 | h[3] << 14, h[3] >>> 18 | h[4] << 8]
+    sum = 0
+    for 0..4 {
+        sum = (sum >>> 32) + (words[it] & MASK) + low_word(once, 16 + 4 * it, 4)
+        words[it] = sum & MASK
+    }
+    low_first(words, 4)
+}
+
+/// `size` bytes from a text of hexadecimal digits.
++exactly(text: _, size: i64, what: str) : _! {
+    data = host.sys_hex_decode(text) or host.sys_bytes_new(0)
+    ensure len(data) == size else { fail "{what} must be {2 * size} hex digits" }
+    data
+}
+
+/// `data` hidden, with its mark behind it. The mark also covers `extra`.
++chacha_sealed(key: _, nonce: _, extra: _, data: _) : _ {
+    secret, once = words_in(key), words_in(nonce)
+    hidden = crossed(secret, once, data)
+    mark = mark_of(stream_block(secret, once, 0), extra, hidden)
+    host.sys_bytes_concat(hidden, mark)
+}
+
+/// What was sealed, or none if something about it is wrong.
++chacha_opened(key: _, nonce: _, extra: _, sealed: _) : _? {
+    size = len(sealed) - 16
+    if size < 0 { return none }
+    secret, once = words_in(key), words_in(nonce)
+    hidden = host.sys_bytes_slice(sealed, 0, size)
+    mark = mark_of(stream_block(secret, once, 0), extra, hidden)
+    is_same(mark, host.sys_bytes_slice(sealed, size, size + 16)) ? crossed(secret, once, hidden) : none
+}
+
++sys_aead_encrypt(key: _, nonce: _, text: _) : _! {
+    secret = exactly(key, 32, "aead: key") or err { fail err }
+    once = exactly(nonce, 12, "aead: nonce") or err { fail err }
+    host.sys_hex_encode(chacha_sealed(secret, once, host.sys_bytes_new(0), data_of("{text}")))
+}
+
++sys_aead_decrypt(key: _, nonce: _, text: _) : _! {
+    secret = exactly(key, 32, "aead: key") or err { fail err }
+    once = exactly(nonce, 12, "aead: nonce") or err { fail err }
+    sealed = host.sys_hex_decode(text) or err { fail "aead: ciphertext is not hex" }
+    plain = chacha_opened(secret, once, host.sys_bytes_new(0), sealed) or { fail "aead: wrong key or nonce, or changed ciphertext" }
+    text = host.sys_bytes_to_str(plain)
+    ensure data_of(text) == plain else { fail "aead: not text" }
+    text
+}

@@ -1,0 +1,112 @@
+//! More laws for `std.fmt.protobuf`, next to the locked ones in `protobuf.law.sr`.
+//!
+//! Varints, zigzag, tags, and messages of mixed fields.
+
+law_bytes(xs: _) : _ {
+    out = []
+    for xs { out = host.sys_arr_push(out, it & 255) }
+    out
+}
+
+/// A legal field number.
+law_number(v: i64) : i64 {
+    n = (v & 262143) + 1
+    if n >= 19000 && n <= 19999 { n += 1000 }
+    n
+}
+
+law_fixed(number: i64, wire: i64, v: i64, bytes: i64) : _ {
+    out = pb_tag(number, wire) or []
+    for 0..bytes { out = host.sys_arr_push(out, (v >>> (8 * it)) & 255) }
+    out
+}
+
+#law("zigzag alternates between the signs and is undone by its inverse")
+full_zigzag_inverse(n: i64) {
+    #assert(pb_unzigzag(pb_zigzag(n)) == n && pb_zigzag(pb_unzigzag(n)) == n)
+    #assert(pb_zigzag(n) == ((n << 1) ^ (n >> 63)))
+}
+
+#law("a varint reads back from any position, with the position behind it")
+protobuf_varint(n: i64, before: _) {
+    head = law_bytes(before)
+    code = pb_varint(n)
+    size = host.sys_arr_len(code)
+    at = host.sys_arr_len(head)
+    got = pb_read_varint(pb_cat(pb_cat(head, code), [1]), at) or PbVar.{next: -1}
+    #assert(got.value == n && got.next == at + size && size >= 1 && size <= 10)
+    if size > 1 { #assert(code[size - 1] > 0 && code[size - 1] < 128 && code[0] >= 128) }
+    #assert_err(pb_read_varint(host.sys_arr_truncate(code, size - 1), 0))
+}
+
+#law("the examples of the encoding guide")
+protobuf_vectors() {
+    #assert(pb_varint(150) == [150, 1] && pb_varint(1) == [1])
+    #assert(pb_varint(-2) == [254, 255, 255, 255, 255, 255, 255, 255, 255, 1])
+    #assert(pb_varint_field(1, 150) == [8, 150, 1])
+    #assert(pb_string_field(2, "testing") == [18, 7, 116, 101, 115, 116, 105, 110, 103])
+    #assert(pb_zigzag(-1) == 1 && pb_zigzag(1) == 2 && pb_zigzag(-2) == 3 && pb_zigzag(2147483647) == 4294967294)
+}
+
+#law("a tag holds the number and the wire type, and illegal numbers are refused")
+protobuf_tags(number: i64, wire: i64) {
+    ensure wire >= 0 && wire <= 5 else { return }
+    legal = number >= 1 && number <= 536870911 && (number < 19000 || number > 19999)
+    tag = pb_tag(number, wire) or []
+    #assert((tag == []) == !legal)
+    if legal {
+        key = pb_read_varint(tag, 0) or PbVar.{}
+        #assert(key.value >>> 3 == number && (key.value & 7) == wire)
+    }
+}
+
+#law("a message gives back every field in order, and lookups take the last one with the number")
+protobuf_message(a: i64, b: i64, v: i64, w: i64, s: str) {
+    x = law_number(a)
+    y = law_number(b)
+    m = pb_varint_field(x, v) or []
+    m = pb_cat(m, pb_string_field(y, s) or [])
+    m = pb_cat(m, law_fixed(y, WT_I32, w, 4))
+    m = pb_cat(m, law_fixed(x, WT_I64, w, 8))
+    m = pb_cat(m, pb_varint_field(x, w) or [])
+    f = pb_parse(m) or []
+    #assert(host.sys_arr_len(f) == 5)
+    text = host.sys_str_to_bytes(s)
+    #assert(f[0].number == x && f[0].wire == WT_VARINT && f[0].value == v)
+    #assert(f[1].number == y && f[1].wire == WT_LEN && f[1].bytes == text)
+    #assert(f[2].number == y && f[2].wire == WT_I32 && f[2].value == (w & 4294967295))
+    #assert(f[3].number == x && f[3].wire == WT_I64 && f[3].value == w && f[4].value == w)
+    #assert(pb_get_varint(f, x, 5) == w && pb_get_varint(f, 262146, 5) == 5)
+    #assert(pb_get_bytes(f, y) == text && pb_get_bytes(f, 262146) == [])
+}
+
+#law("a message cut inside its last field is refused")
+protobuf_truncation(a: i64, xs: _, cut: i64) {
+    m = pb_bytes_field(law_number(a), law_bytes(xs)) or []
+    n = host.sys_arr_len(m)
+    ensure cut >= 1 && cut < n else { return }
+    #assert_err(pb_parse(host.sys_arr_truncate(m, cut)))
+    #assert_err(pb_parse(host.sys_arr_truncate(law_fixed(1, WT_I32, a, 4), 4)))
+    #assert_err(pb_parse(host.sys_arr_truncate(law_fixed(1, WT_I64, a, 8), 8)))
+}
+
+#law("a length beyond the data is refused, whatever it is, and so are bad tags")
+protobuf_bad_input(length: i64) {
+    ensure length < 0 || length > 3 else { return }
+    #assert_err(pb_parse(pb_cat(pb_cat([10], pb_varint(length)), [1, 2, 3])))
+    // Field number 0, wire types 3 and 7, and a number beyond 29 bits.
+    #assert_err(pb_parse([0, 1]))
+    #assert_err(pb_parse([11, 1]))
+    #assert_err(pb_parse([15, 1]))
+    #assert_err(pb_parse(pb_cat(pb_varint(4294967296), [1])))
+}
+
+#law("parsing arbitrary bytes ends, and what it accepts has legal field numbers")
+protobuf_any_bytes(xs: _) {
+    fields = pb_parse(law_bytes(xs)) or []
+    wrong = 0
+    for fields {
+        if it.number < 1 || it.number > 536870911 { wrong += 1 }
+    }
+    #assert(wrong == 0 && host.sys_arr_len(fields) * 2 <= host.sys_arr_len(xs))
+}

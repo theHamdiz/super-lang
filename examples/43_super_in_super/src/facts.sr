@@ -1,0 +1,128 @@
+//! What a program can ask about a type: `User.fields`, `Shape.variants`, `User.size`. Sizes are those
+//! of C, as a host program sees such values.
+
+use program
+use pure
+use token
+use tree
+
+Layout = {
+    size: i64
+    align: i64
+}
+
+/// Text, channels, tasks, and all that is held through a pointer.
+POINTER = Layout{size: 8, align: 8}
+/// A pointer and a length: arrays, maps and functions.
+VIEW = Layout{size: 16, align: 8}
+/// The number of a case.
+TAG = Layout{size: 4, align: 4}
+
+SIZES = {
+    bool: 1, i8: 1, u8: 1, i16: 2, u16: 2, i32: 4, u32: 4, f32: 4, i128: 16, u128: 16
+}
+
+/// `Type.name` for the type `id`, or none if that is no fact about it.
++fact(program: Program, id: i64, name: str) : _ {
+    entry = program.types[id]
+    when name {
+        "fields" => entry.is_sum ? none : entry.fields.map(it.name)
+        "field_types" => entry.is_sum ? none : entry.fields.map(unmarked_text(it.type.text()))
+        "variants" => entry.is_sum ? entry.cases.map(it.name) : none
+        "name" => entry.name
+        "size" => size_of(program, id)
+        "align" => layout(program, id, {}).align
+        else => none
+    }
+}
+
+/// The same as code at `at`, or none.
++fact_code(program: Program, id: i64, name: str, at: Expr) : Expr? {
+    known = fact(program, id, name)
+    if known == none { return none }
+    kind = when name {
+        "size" => ExprKind.Int(known)
+        "align" => ExprKind.Int(known)
+        "name" => ExprKind.Text(known)
+        else => ExprKind.Array(known.map(Expr{kind: ExprKind.Text(in_quotes(it)), lo: at.lo, hi: at.hi}))
+    }
+    Expr{kind, lo: at.lo, hi: at.hi}
+}
+
++size_of(program: Program, id: i64) : i64 => layout(program, id, {}).size
+
+/// Where the field with the number `at` begins.
++offset_of(program: Program, id: i64, at: i64) : i64 {
+    entry = program.types[id]
+    parts = entry.fields.take(at + 1).map(of_type(program, entry.unit, it.type, {}))
+    end = 0
+    for parts.take(at) { end = up_to(end, it.align) + it.size }
+    up_to(end, parts[at].align)
+}
+
+/// `around` has the types that this one is a part of: a type that holds itself does so through a
+/// pointer.
+layout(program: Program, id: i64, around: _) : Layout {
+    if around.has("{id}") { return POINTER }
+    inner = around
+    inner["{id}"] = true
+    entry = program.types[id]
+    if !entry.is_sum { return together(entry.fields.map(of_type(program, entry.unit, it.type, inner))) }
+    size, align = 0, 1
+    for case in entry.cases {
+        one = together(case.fields.map(of_type(program, entry.unit, it[1], inner)))
+        if one.size > size { size = one.size }
+        if one.align > align { align = one.align }
+    }
+    together([TAG, Layout{size, align}])
+}
+
+/// Members one after the other, each where its alignment allows.
+together(members: _) : Layout {
+    end, align = 0, 1
+    for member in members {
+        end = up_to(end, member.align) + member.size
+        if member.align > align { align = member.align }
+    }
+    Layout{size: up_to(end, align), align}
+}
+
+up_to(offset: i64, align: i64) : i64 => (offset + align - 1) / align * align
+
+of_type(program: Program, unit: i64, type: TypeExpr, around: _) : Layout {
+    when type.kind {
+        TypeKind.Named { name } => named(program, unit, name, around)
+        TypeKind.Path { names } => named(program, unit, names.join("."), around)
+        TypeKind.Member { of: _, name } => named(program, unit, name, around)
+        TypeKind.Optional { inner } => with_flag(of_type(program, unit, inner, around))
+        TypeKind.Fallible { inner } => with_flag(of_type(program, unit, inner, around))
+        TypeKind.Chan { inner: _ } => POINTER
+        TypeKind.Quoted { inner: _ } => POINTER
+        TypeKind.Type => POINTER
+        else => VIEW
+    }
+}
+
+/// The value, and whether there is one.
+with_flag(value: Layout) : Layout => together([value, Layout{size: 1, align: 1}])
+
+named(program: Program, unit: i64, name: str, around: _) : Layout {
+    when program.named(unit, name) {
+        Meaning.Type { id } => { return layout(program, id, around) }
+        Meaning.Conditional { id } => {
+            entry = program.conditionals[id]
+            return of_type(program, entry.unit, entry.item.base, around)
+        }
+        else => {}
+    }
+    if name == "void" { return Layout{size: 0, align: 1} }
+    size = SIZES[name] or return POINTER
+    Layout{size, align: size}
+}
+
+test "members are padded as in C" {
+    byte = Layout{size: 1, align: 1}
+    assert_eq(together([byte, TAG, byte]), Layout{size: 12, align: 4})
+    assert_eq(with_flag(POINTER), Layout{size: 16, align: 8})
+    assert_eq(together([]), Layout{size: 0, align: 1})
+}

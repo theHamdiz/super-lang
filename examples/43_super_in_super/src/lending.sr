@@ -1,0 +1,151 @@
+//! Which parameters a function only looks at. The caller keeps those: nothing has to be counted.
+
+use host_table.{PLAIN_HOST}
+use checker
+use program
+use tree
+use walk
+
+/// Methods that go through a list or measure it.
+LOOKS = {
+    all: true, any: true, count: true, find: true, keep: true, len: true, map: true, max: true, mean: true, min: true
+    position: true, product: true, sum: true, variance: true
+}
+
+/// The parameters that are lent, as `function position`, for functions that take their arguments with types.
++lending(program: Program, notes: Notes, untyped: _) : _ {
+    lender = Lender{program, notes, untyped}
+    for id in 0..len(program.functions) {
+        for program.functions[id].item.params { @lender.lends(id, index) }
+    }
+    found = {}
+    for lender.known { if lender.known[it] { found[it] = true } }
+    found
+}
+
++Lender = {
+    program: Program
+    notes: Notes
+    untyped: _
+    known: _ = {}
+    /// The function that is looked at.
+    id: i64 = 0
+
+    lends(@self, id: i64, at: i64) : bool {
+        key = "{id} {at}"
+        known = self.known[key]
+        if known != none { return known }
+        entry = self.program.functions[id]
+        param = entry.item.params[at]
+        if param.changes || param.comptime || self.untyped.has("{id}") {
+            self.known[key] = false
+            return false
+        }
+        // One that calls itself may do so with what it was lent.
+        self.known[key] = true
+        outside = self.id
+        self.id = id
+        exprs = when entry.item.body {
+            Body.Value { value } => [value]
+            Body.Steps { block } => in_block(block)
+        }
+        looks = true
+        for exprs { if looks && @self.keeps(it, param.name) { looks = false } }
+        self.id = outside
+        self.known[key] = looks
+        looks
+    }
+
+    /// Does `expr` change the variable `name`, or give it to somebody who may want it for good?
+    keeps(@self, expr: Expr, name: str) : bool {
+        when expr.kind {
+            ExprKind.Unary { op, value } => { if op == "@" && root(receiver_of(value)) == name { return true } }
+            ExprKind.Assign { op: _, place, value: _ } => { if root(place) == name { return true } }
+            ExprKind.Call { callee, args, fill } => {
+                if args.any(variable(it) == name) {
+                    called = self.function_called(expr, callee)
+                    is_plain = called < 0 && ["len", "print", "println"].contains(variable(callee))
+                    if !is_plain && (fill || called < 0 || !@self.lends_all(called, args, name)) { return true }
+                }
+            }
+            ExprKind.Method { base, name: method, args } => {
+                if variable(base) == name {
+                    called = self.method_called(expr, base, method)
+                    if called < 0 && !LOOKS.has(method) || called >= 0 && !@self.lends_all(called, [base] + args, name) { return true }
+                } else if args.any(variable(it) == name) {
+                    if variable(base) == "host" {
+                        if !PLAIN_HOST.has(method) { return true }
+                    } else {
+                        called = self.method_called(expr, base, method)
+                        if called < 0 || !@self.lends_all(called, [base] + args, name) { return true }
+                    }
+                }
+            }
+            else => {}
+        }
+        for part in parts(expr) { if @self.keeps(part, name) { return true } }
+        false
+    }
+
+    /// Is `name` only passed on to be looked at?
+    lends_all(@self, id: i64, args: _, name: str) : bool {
+        if len(self.program.functions[id].item.params) != len(args) { return false }
+        for args { if variable(it) == name && !@self.lends(id, index) { return false } }
+        true
+    }
+
+    /// The function that the call `expr` means, or -1.
+    function_called(self, expr: Expr, callee: Expr) : i64 {
+        picked = self.picked(expr)
+        if picked >= 0 { return picked }
+        when self.program.named(self.program.functions[self.id].unit, variable(callee)) {
+            Meaning.Functions { ids } => len(ids) == 1 ? ids[0] : -1
+            else => -1
+        }
+    }
+
+    method_called(self, expr: Expr, base: Expr, name: str) : i64 {
+        picked = self.picked(expr)
+        if picked >= 0 { return picked }
+        type = self.kinds()[place_key(base)] or -1
+        if type < 0 { return -1 }
+        ids = self.program.methods_of(type, name)
+        len(ids) == 1 ? ids[0] : -1
+    }
+
+    picked(self, expr: Expr) : i64 {
+        own = self.notes.own["{self.id}"]
+        callees = own == none ? self.notes.callees[self.program.functions[self.id].unit] : own.callees
+        callees[place_key(expr)] or -1
+    }
+
+    /// Has the place `arg` to be tested when the call is over?
+    has_demand(self, arg: Expr) : bool => self.is_asked("@" + place_key(arg))
+
+    is_asked(self, key: str) : bool {
+        own = self.notes.own["{self.id}"]
+        demands = own == none ? self.notes.demands[self.program.functions[self.id].unit] : own.demands
+        demands.has(key)
+    }
+
+    /// Is there a value of a module with this name that may change?
+    may_change(self, name: str) : bool {
+        when self.program.named(self.program.functions[self.id].unit, name) {
+            Meaning.Value { id } => self.program.values[id].is_state || self.notes.changed.has("{id}")
+            else => false
+        }
+    }
+
+    kinds(self) : _ {
+        own = self.notes.own["{self.id}"]
+        own == none ? self.notes.kinds[self.program.functions[self.id].unit] : own.kinds
+    }
+}
+
+/// `a` in `a.b.push(1)`.
+receiver_of(expr: Expr) : Expr {
+    when expr.kind {
+        ExprKind.Method { base, name: _, args: _ } => receiver_of(base)
+        else => expr
+    }
+}

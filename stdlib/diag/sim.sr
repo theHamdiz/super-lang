@@ -1,0 +1,1002 @@
+//! std.diag.sim — files, time and randomness that a test can replace
+//!
+//! Import with:
+//!   use std.diag.sim
+//!
+//! Code that takes a trait instead of the real thing can be tested without a disk, without waiting,
+//! and with the failures that a real disk shows once a year:
+//!
+//!   save(@files: Files, name: str, text: str) : bool! {
+//!       @files.write_atomic("notes/{name}", text) or err { fail err }
+//!   }
+//!
+//!   disk = DiskFiles{}                       // in the program
+//!   _ = save(@disk, "a", "text") or err { … }
+//!
+//!   files = FaultyFiles.new()                // in a test
+//!   @files.crash_at(3)                       // the third operation from now never happens
+//!   _ = save(@files, "a", "text")
+//!   @files.restart()                         // what was not synced is gone
+//!
+//! | Trait | Real | For tests |
+//! |---|---|---|
+//! | `Files` | `DiskFiles` | `MemFiles`, `FaultyFiles` |
+//! | `Clock` | `SystemClock` | `FixedClock`, `TestClock` |
+//! | `Entropy` | `SystemEntropy` | `SeededEntropy` |
+//!
+//! These are values: a copy of a `MemFiles` is a second disk, and a copy of a `TestClock` a second
+//! clock. That is why the methods that change something, or that a fault can stop, take `@`.
+
+use std.core.collections
+use std.core.str
+use std.math.rand
+use std.sec.csprng
+use std.sys.path
+use std.sys.time
+
+// --- files ----------------------------------------------------------------------
+
+/// What a program does with files. Paths use `/`. Data is a text or bytes. Every error text starts
+/// with `fs:`; the ones for a missing file, a missing directory and a directory in place of a file
+/// are the same for all implementations.
++Files = trait {
+    /// The whole file as text. Fails if there is no such file, or if it is not UTF-8.
+    read(@self, path: str) : str!
+    /// The whole file as bytes. Fails if there is no such file.
+    read_bytes(@self, path: str) : _!
+    /// Replace the content of the file, or make it. Its directory must exist. If this fails, the
+    /// file may hold any part of the data and nothing of what it held before.
+    write(@self, path: str, data: _) : bool!
+    /// Add to the end of the file, or make it. If this fails, a part may have been added.
+    append(@self, path: str, data: _) : bool!
+    /// Make sure that the content of a file, or the names in a directory, outlast a power cut. A new
+    /// or renamed file needs both: its own content, and its name in the directory.
+    sync(@self, path: str) : bool!
+    /// Remove a file. A directory is an error.
+    remove(@self, path: str) : bool!
+    /// Move a file or directory. A file at `to` is replaced in one step; a directory there is an
+    /// error.
+    rename(@self, from: str, to: str) : bool!
+    /// The names in a directory, sorted.
+    list(@self, path: str) : [str]!
+    /// Make the directory with all that are missing above it. One that exists is fine.
+    make_dirs(@self, path: str) : bool!
+    /// Is there a file or directory?
+    exists(self, path: str) : bool
+    /// Is there a directory?
+    is_dir(self, path: str) : bool
+
+    /// Replace the content of the file so that after a crash at any point it holds all of the old
+    /// data or all of the new. If this fails, the old data is there, or, when only the last step
+    /// failed, the new.
+    write_atomic(@self, path: str, data: _) : bool! {
+        ensure !self.is_dir(path) else { fail not_a_file(path) }
+        n = 0
+        while self.exists("{path}.{n}.tmp") { n += 1 }
+        fresh = "{path}.{n}.tmp"
+        _ = @self.write(fresh, data) or err {
+            _ = @self.remove(fresh)
+            fail err
+        }
+        _ = @self.sync(fresh) or err {
+            _ = @self.remove(fresh)
+            fail err
+        }
+        _ = @self.rename(fresh, path) or err {
+            _ = @self.remove(fresh)
+            fail err
+        }
+        @self.sync(path_dirname(path)) or err { fail err }
+    }
+}
+
+no_file(path: str) : str => "fs: no such file: {path}"
+
+no_dir(path: str) : str => "fs: no such directory: {path}"
+
+not_a_file(path: str) : str => "fs: {path} is a directory"
+
+/// The files of this computer.
++DiskFiles: Files = {
+    /// If not empty, the directory in which all paths lie: `/a` and `a` mean `a` in there, and a
+    /// path that leads out of it with `..` is an error. Links are followed wherever they lead.
+    root: str = ""
+
+    /// The files below `root`, which must be there when they are used.
+    below(root: str) : DiskFiles => .{root}
+
+    /// Where `path` is on the disk.
+    -place(self, path: str) : str! {
+        ensure path != "" else { fail "fs: empty path" }
+        ensure self.root != "" else { return path }
+        inside = path_normalize(path_is_abs(path) ? ".{path}" : path)
+        ensure inside != ".." && !starts_with(inside, "../") else { fail "fs: {path} is outside of the root" }
+        path_normalize(path_join(self.root, inside))
+    }
+
+    read(@self, path: str) : str! {
+        data = @self.read_bytes(path) or err { fail err }
+        text_of(path, data) or err { fail err }
+    }
+
+    read_bytes(@self, path: str) : _! {
+        place = self.place(path) or err { fail err }
+        ensure host.sys_exists(place) else { fail no_file(path) }
+        ensure !host.sys_is_dir(place) else { fail not_a_file(path) }
+        host.sys_read_bytes(place) or err { fail "fs: cannot read {path}: {err}" }
+    }
+
+    write(@self, path: str, data: _) : bool! {
+        place = self.target(path) or err { fail err }
+        host.sys_write_bytes(place, data) or err { fail "fs: cannot write {path}: {err}" }
+        true
+    }
+
+    append(@self, path: str, data: _) : bool! {
+        place = self.target(path) or err { fail err }
+        host.sys_append_bytes(place, data) or err { fail "fs: cannot write {path}: {err}" }
+        true
+    }
+
+    /// The place of a file that is to be written.
+    -target(self, path: str) : str! {
+        place = self.place(path) or err { fail err }
+        ensure !host.sys_is_dir(place) else { fail not_a_file(path) }
+        ensure host.sys_is_dir(path_dirname(place)) else { fail no_dir(path_dirname(path)) }
+        place
+    }
+
+    /// Flushes the file to the disk. For a directory this has an effect where the system can open
+    /// one like a file, which Windows cannot; there it does nothing.
+    sync(@self, path: str) : bool! {
+        place = self.place(path) or err { fail err }
+        ensure host.sys_exists(place) else { fail no_file(path) }
+        folder = host.sys_is_dir(place) or false
+        // Some systems only flush what is open for writing, and some files only open for reading.
+        file = host.sys_fd_open(place, folder ? "r" : "rw") or {
+            host.sys_fd_open(place, "r") or err {
+                if folder { return true }
+                fail "fs: cannot sync {path}: {err}"
+            }
+        }
+        done = host.sys_fd_sync(file) or err {
+            host.sys_fd_close(file)
+            if folder { return true }
+            fail "fs: cannot sync {path}: {err}"
+        }
+        host.sys_fd_close(file)
+        done
+    }
+
+    remove(@self, path: str) : bool! {
+        place = self.place(path) or err { fail err }
+        ensure host.sys_exists(place) || host.sys_is_link(place) else { fail no_file(path) }
+        ensure !host.sys_is_dir(place) else { fail not_a_file(path) }
+        host.sys_remove(place) or err { fail "fs: cannot remove {path}: {err}" }
+        true
+    }
+
+    rename(@self, from: str, to: str) : bool! {
+        source = self.place(from) or err { fail err }
+        target = self.place(to) or err { fail err }
+        ensure host.sys_exists(source) || host.sys_is_link(source) else { fail no_file(from) }
+        return true if path_normalize(source) == path_normalize(target)
+        ensure !host.sys_is_dir(target) else { fail not_a_file(to) }
+        ensure host.sys_is_dir(path_dirname(target)) else { fail no_dir(path_dirname(to)) }
+        host.sys_rename(source, target) or err { fail "fs: cannot rename {from}: {err}" }
+        true
+    }
+
+    list(@self, path: str) : [str]! {
+        place = self.place(path) or err { fail err }
+        ensure host.sys_is_dir(place) else { fail no_dir(path) }
+        names: [str] = host.sys_list_dir(place) or err { fail "fs: cannot list {path}: {err}" }
+        names.sorted()
+    }
+
+    make_dirs(@self, path: str) : bool! {
+        place = self.place(path) or err { fail err }
+        host.sys_mkdir_all(place) or err { fail "fs: cannot create directory {path}: {err}" }
+        true
+    }
+
+    exists(self, path: str) : bool {
+        place = self.place(path) or return false
+        host.sys_exists(place)
+    }
+
+    is_dir(self, path: str) : bool {
+        place = self.place(path) or return false
+        host.sys_is_dir(place)
+    }
+
+    /// As the trait says. The new file has the default permissions, not those of the old one. The
+    /// file next to it that is written first has a random name, so that two programs may do this at
+    /// the same time.
+    write_atomic(@self, path: str, data: _) : bool! {
+        ensure !self.is_dir(path) else { fail not_a_file(path) }
+        name = fill_hex(8) or err { fail err }
+        fresh = "{path}.{name}.tmp"
+        _ = @self.write(fresh, data) or err {
+            _ = @self.remove(fresh)
+            fail err
+        }
+        _ = @self.sync(fresh) or err {
+            _ = @self.remove(fresh)
+            fail err
+        }
+        _ = @self.rename(fresh, path) or err {
+            _ = @self.remove(fresh)
+            fail err
+        }
+        @self.sync(path_dirname(path)) or err { fail err }
+    }
+}
+
+/// `data` as text, if it is one.
+text_of(path: str, data: _) : str! {
+    text = host.sys_bytes_to_str(data)
+    ensure byte_len(text) == len(data) && host.sys_bytes_concat(text, "") == data else { fail "fs: {path} is not UTF-8 text" }
+    text
+}
+
+/// A file or directory in memory. What was synced is kept apart from what a program sees.
+MemNode = {
+    is_dir: bool = false
+    data: _
+    kept: _
+    names: {str: i64} = {}
+    kept_names: {str: i64} = {}
+}
+
+/// Files in memory. They remember what was synced, so that `crash` can forget the rest.
+///
+/// The rules are the strict ones of a file system without a journal: `sync` of a file keeps its
+/// content, and `sync` of a directory keeps which names it has. The directories `/` and `.` are
+/// there from the start and are two different places.
++MemFiles: Files = {
+    /// Number 0 is `/`, number 1 is `.`.
+    -nodes: [MemNode]
+    /// Look for nodes that nothing names once there are this many.
+    -tidy_at: i64 = 64
+
+    /// A disk without files.
+    new() : MemFiles => .{nodes: [new_node(true), new_node(true)]}
+
+    /// Number of the node at `path`, or -1.
+    -find(self, path: str) : i64 {
+        clean = path_normalize(path)
+        at = path_is_abs(clean) ? 0 : 1
+        for part in split(clean, "/") {
+            if part != "" && part != "." {
+                at = self.nodes[at].names[part] or return -1
+            }
+        }
+        at
+    }
+
+    /// Number of the directory that holds `path`. Fails if there is none, or if `path` has no name
+    /// of its own, as `/` has not.
+    -parent(self, path: str) : i64! {
+        ensure path != "" else { fail "fs: empty path" }
+        clean = path_normalize(path)
+        ensure path_basename(clean) != ".." else { fail "fs: {path} is outside of the disk" }
+        at = self.find(path_dirname(clean))
+        ensure at >= 0 && self.nodes[at].is_dir else { fail no_dir(path_dirname(path)) }
+        at
+    }
+
+    -file(self, path: str) : i64! {
+        ensure path != "" else { fail "fs: empty path" }
+        at = self.find(path)
+        ensure at >= 0 else { fail no_file(path) }
+        ensure !self.nodes[at].is_dir else { fail not_a_file(path) }
+        at
+    }
+
+    read(@self, path: str) : str! {
+        data = @self.read_bytes(path) or err { fail err }
+        text_of(path, data) or err { fail err }
+    }
+
+    read_bytes(@self, path: str) : _! {
+        at = self.file(path) or err { fail err }
+        self.nodes[at].data
+    }
+
+    write(@self, path: str, data: _) : bool! {
+        at = @self.make(path) or err { fail err }
+        self.nodes[at].data = host.sys_bytes_concat(data, "")
+        true
+    }
+
+    append(@self, path: str, data: _) : bool! {
+        at = @self.make(path) or err { fail err }
+        self.nodes[at].data = host.sys_bytes_concat(self.nodes[at].data, data)
+        true
+    }
+
+    /// Number of the file at `path`, which is made if it is not there.
+    -make(@self, path: str) : i64! {
+        dir = self.parent(path) or err { fail err }
+        at = self.find(path)
+        if at < 0 {
+            if len(self.nodes) >= self.tidy_at {
+                @self.tidy()
+                dir = self.parent(path) or err { fail err }
+            }
+            at = len(self.nodes)
+            @self.nodes.push(new_node(false))
+            self.nodes[dir].names[path_basename(path_normalize(path))] = at
+        }
+        ensure !self.nodes[at].is_dir else { fail not_a_file(path) }
+        at
+    }
+
+    sync(@self, path: str) : bool! {
+        ensure path != "" else { fail "fs: empty path" }
+        at = self.find(path)
+        ensure at >= 0 else { fail no_file(path) }
+        self.nodes[at].kept = self.nodes[at].data
+        self.nodes[at].kept_names = self.nodes[at].names
+        true
+    }
+
+    remove(@self, path: str) : bool! {
+        _ = self.file(path) or err { fail err }
+        dir = self.parent(path) or err { fail err }
+        _ = @self.nodes[dir].names.remove(path_basename(path_normalize(path)))
+        true
+    }
+
+    rename(@self, from: str, to: str) : bool! {
+        ensure from != "" && to != "" else { fail "fs: empty path" }
+        source, target = path_normalize(from), path_normalize(to)
+        at = self.find(source)
+        ensure at >= 0 else { fail no_file(from) }
+        return true if source == target
+        ensure at > 1 else { fail "fs: cannot rename {from}: it is a root" }
+        there = self.find(target)
+        ensure there < 0 || !self.nodes[there].is_dir else { fail not_a_file(to) }
+        dir = self.parent(target) or err { fail err }
+        ensure !path_has_prefix(target, source) && (there < 0 || !self.nodes[at].is_dir) else {
+            fail "fs: cannot rename {from}: {to} is a file or lies inside of it"
+        }
+        old = self.parent(source) or err { fail err }
+        _ = @self.nodes[old].names.remove(path_basename(source))
+        self.nodes[dir].names[path_basename(target)] = at
+        true
+    }
+
+    list(@self, path: str) : [str]! {
+        ensure path != "" else { fail "fs: empty path" }
+        at = self.find(path)
+        ensure at >= 0 && self.nodes[at].is_dir else { fail no_dir(path) }
+        self.nodes[at].names.keys().sorted()
+    }
+
+    make_dirs(@self, path: str) : bool! {
+        ensure path != "" else { fail "fs: empty path" }
+        clean = path_normalize(path)
+        at = path_is_abs(clean) ? 0 : 1
+        for part in split(clean, "/") {
+            continue if part == "" || part == "."
+            ensure part != ".." else { fail "fs: cannot create directory {path}: it leads out of the disk" }
+            next = self.nodes[at].names[part] or -1
+            if next < 0 {
+                next = len(self.nodes)
+                @self.nodes.push(new_node(true))
+                self.nodes[at].names[part] = next
+            }
+            ensure self.nodes[next].is_dir else { fail "fs: cannot create directory {path}: {part} is a file" }
+            at = next
+        }
+        true
+    }
+
+    exists(self, path: str) : bool => path != "" && self.find(path) >= 0
+
+    is_dir(self, path: str) : bool {
+        at = path == "" ? -1 : self.find(path)
+        at >= 0 && self.nodes[at].is_dir
+    }
+
+    /// The power goes off and on again: everything goes back to what was synced. A file whose name
+    /// was kept but whose content never was is empty.
+    crash(@self) {
+        for @self.nodes {
+            it.data = it.kept
+            it.names = it.kept_names
+        }
+        @self.tidy()
+    }
+
+    /// A crash after which a part of what was not synced is there anyway, as a real disk may have
+    /// written it on its own: any of the changed names, and of each file the old content, the new
+    /// one, or a beginning of the new one. The same `seed` gives the same outcome.
+    crash_torn(@self, seed: i64) {
+        rng = Philox4x32.new(seed)
+        for @node in self.nodes {
+            if node.data != node.kept {
+                // What was synced before an append stays; content that was replaced may be gone.
+                size = len(node.kept)
+                base = host.sys_bytes_slice(node.data, 0, size) == node.kept ? size : 0
+                when @rng.range(0, 3) {
+                    0 => { node.data = node.kept }
+                    1 => { node.data = host.sys_bytes_slice(node.data, 0, @rng.range(base, len(node.data) + 1)) }
+                    else => {}
+                }
+            }
+            names = node.kept_names
+            for name in node.names { if @rng.range(0, 2) == 1 { names[name] = node.names[name] or 0 } }
+            for name in node.kept_names {
+                if !node.names.has(name) && @rng.range(0, 2) == 1 { _ = @names.remove(name) }
+            }
+            node.names = names
+            node.kept, node.kept_names = node.data, node.names
+        }
+        @self.tidy()
+    }
+
+    /// Forget the nodes that no directory names, now or after a crash.
+    -tidy(@self) {
+        number = [-1; len(self.nodes)]
+        todo = [1, 0]
+        nodes: [MemNode] = []
+        order: [i64] = [0, 1]
+        number[0], number[1] = 0, 1
+        while len(todo) > 0 {
+            node = self.nodes[@todo.pop() or 0]
+            for to in node.names.values() + node.kept_names.values() {
+                if number[to] < 0 {
+                    number[to] = len(order)
+                    @order.push(to)
+                    @todo.push(to)
+                }
+            }
+        }
+        for at in order {
+            node = self.nodes[at]
+            for name in node.names { node.names[name] = number[node.names[name] or 0] }
+            for name in node.kept_names { node.kept_names[name] = number[node.kept_names[name] or 0] }
+            @nodes.push(node)
+        }
+        self.nodes = nodes
+        self.tidy_at = len(nodes) < 32 ? 64 : len(nodes) * 2
+    }
+}
+
+new_node(is_dir: bool) : MemNode {
+    empty = host.sys_bytes_concat("", "")
+    MemNode{is_dir, data: empty, kept: empty}
+}
+
+/// Files in memory that fail on demand. Every method of `Files` that takes `@` is one operation;
+/// `write_atomic` is several, so that a fault can come between them. Faults are counted from the
+/// call that asks for them: 1 is the next operation.
+///
+/// To try a crash at every point of a piece of work, run it once and read `ops`, then once more for
+/// each number up to that with `crash_at`, and look after `restart` whether the data can be used.
++FaultyFiles: Files = {
+    /// The files behind the faults. What a test does here directly never fails and is not counted.
+    files: MemFiles
+    /// Operations so far, also those that failed.
+    ops: i64 = 0
+    -fail_op: i64 = 0
+    -crash_op: i64 = 0
+    -short_op: i64 = 0
+    -short_len: i64 = 0
+    -room: i64 = -1
+
+    /// An empty disk without faults.
+    new() : FaultyFiles => .{files: MemFiles.new()}
+
+    /// A disk that begins with the content of `files`.
+    over(files: MemFiles) : FaultyFiles => .{files}
+
+    /// Operation `n` from now fails with an input/output error and has no effect.
+    fail_at(@self, n: i64) { self.fail_op = self.ops + n }
+
+    /// If operation `n` from now is a `write` or `append`, only the first `count` bytes of its data
+    /// get to the file, and it fails.
+    short_write_at(@self, n: i64, count: i64) { self.short_op, self.short_len = self.ops + n, count < 0 ? 0 : count }
+
+    /// Room for `count` more bytes. A write that needs more stores what fits and fails, and so does
+    /// every one after it. Removing files gives no room back.
+    full_after(@self, count: i64) { self.room = count < 0 ? 0 : count }
+
+    /// Operation `n` from now and all after it fail, until `restart`: the machine is off.
+    crash_at(@self, n: i64) { self.crash_op = self.ops + n }
+
+    /// Has the machine gone off?
+    crashed(self) : bool => self.crash_op > 0 && self.ops >= self.crash_op
+
+    /// Switch the machine off and on. What was not synced is lost, and no fault is pending.
+    restart(@self) {
+        @self.files.crash()
+        @self.no_faults()
+    }
+
+    /// `restart`, but some of what was not synced is there, see `MemFiles.crash_torn`.
+    restart_torn(@self, seed: i64) {
+        @self.files.crash_torn(seed)
+        @self.no_faults()
+    }
+
+    /// Take back all faults that were asked for.
+    no_faults(@self) { self.fail_op, self.crash_op, self.short_op, self.room = 0, 0, 0, -1 }
+
+    /// Count an operation. Fails if it must not happen.
+    -begin(@self, what: str, path: str) : bool! {
+        self.ops += 1
+        ensure !self.crashed() else { fail "fs: cannot {what} {path}: the machine is off" }
+        ensure self.ops != self.fail_op else { fail "fs: cannot {what} {path}: input/output error" }
+        true
+    }
+
+    /// How many of `size` bytes this operation may store.
+    -allowed(@self, size: i64) : i64 {
+        count = size
+        if self.ops == self.short_op && self.short_len < count { count = self.short_len }
+        if self.room >= 0 {
+            if self.room < count { count = self.room }
+            self.room -= count
+        }
+        count
+    }
+
+    read(@self, path: str) : str! {
+        _ = @self.begin("read", path) or err { fail err }
+        @self.files.read(path) or err { fail err }
+    }
+
+    read_bytes(@self, path: str) : _! {
+        _ = @self.begin("read", path) or err { fail err }
+        @self.files.read_bytes(path) or err { fail err }
+    }
+
+    write(@self, path: str, data: _) : bool! {
+        _ = @self.begin("write", path) or err { fail err }
+        size = len(host.sys_bytes_concat(data, ""))
+        count = @self.allowed(size)
+        _ = @self.files.write(path, host.sys_bytes_slice(data, 0, count)) or err { fail err }
+        ensure count == size else { fail "fs: cannot write {path}: {self.why_short()}" }
+        true
+    }
+
+    append(@self, path: str, data: _) : bool! {
+        _ = @self.begin("write", path) or err { fail err }
+        size = len(host.sys_bytes_concat(data, ""))
+        count = @self.allowed(size)
+        _ = @self.files.append(path, host.sys_bytes_slice(data, 0, count)) or err { fail err }
+        ensure count == size else { fail "fs: cannot write {path}: {self.why_short()}" }
+        true
+    }
+
+    -why_short(self) : str => self.room == 0 ? "no space left on device" : "input/output error"
+
+    sync(@self, path: str) : bool! {
+        _ = @self.begin("sync", path) or err { fail err }
+        @self.files.sync(path) or err { fail err }
+    }
+
+    remove(@self, path: str) : bool! {
+        _ = @self.begin("remove", path) or err { fail err }
+        @self.files.remove(path) or err { fail err }
+    }
+
+    rename(@self, from: str, to: str) : bool! {
+        _ = @self.begin("rename", from) or err { fail err }
+        @self.files.rename(from, to) or err { fail err }
+    }
+
+    list(@self, path: str) : [str]! {
+        _ = @self.begin("list", path) or err { fail err }
+        @self.files.list(path) or err { fail err }
+    }
+
+    make_dirs(@self, path: str) : bool! {
+        _ = @self.begin("create directory", path) or err { fail err }
+        @self.files.make_dirs(path) or err { fail err }
+    }
+
+    /// Never fails and is not counted.
+    exists(self, path: str) : bool => self.files.exists(path)
+
+    /// Never fails and is not counted.
+    is_dir(self, path: str) : bool => self.files.is_dir(path)
+}
+
+// --- time -----------------------------------------------------------------------
+
+/// Where a program reads the time and waits.
++Clock = trait {
+    /// Nanoseconds since 1970, which may jump when somebody sets the clock of the computer.
+    unix_ns(self) : i64
+    /// Nanoseconds since some moment, for measuring. This never goes back.
+    mono_ns(self) : i64
+    /// Let `d` pass. Nothing happens for a duration of zero or below.
+    pause(@self, d: Duration)
+    /// Milliseconds since 1970.
+    unix_ms(self) : i64 => self.now().as_unix_ms()
+    /// Milliseconds of `mono_ns`.
+    mono_ms(self) : i64 => self.mono_ns() / 1000000
+    /// Date and time.
+    now(self) : DateTime => DateTime.unix_ns(self.unix_ns())
+}
+
+/// The clocks of this computer.
++SystemClock: Clock = {
+    unix_ns(self) : i64 => wall_clock_ns()
+    mono_ns(self) : i64 => monotonic_ns()
+    pause(@self, d: Duration) { if d.ns > 0 { sleep(d) } }
+}
+
+/// A clock that always shows the same time. A pause takes no time and changes nothing.
++FixedClock: Clock = {
+    /// The time of both clocks.
+    ns: i64 = 0
+
+    /// A clock that stands at `at`.
+    at(at: DateTime) : FixedClock => .{ns: at.as_unix_ns()}
+
+    unix_ns(self) : i64 => self.ns
+    mono_ns(self) : i64 => self.ns
+    pause(@self, _d: Duration) {}
+}
+
+/// A clock that moves only when the test says so, or when the code pauses.
++TestClock: Clock = {
+    -wall: i64 = 0
+    -mono: i64 = 0
+    /// The durations of all calls of `pause`, in order.
+    pauses: [Duration] = []
+
+    /// A clock that shows `at`. Its `mono_ns` begins at 0.
+    at(at: DateTime) : TestClock => .{wall: at.as_unix_ns()}
+
+    unix_ns(self) : i64 => self.wall
+    mono_ns(self) : i64 => self.mono
+
+    /// Let `d` pass on both clocks. Time does not go back: nothing happens for a `d` below zero.
+    advance(@self, d: Duration) {
+        if d.ns > 0 {
+            self.wall += d.ns
+            self.mono += d.ns
+        }
+    }
+
+    /// Somebody sets the clock of the computer, forward or back. `mono_ns` does not change.
+    set_now(@self, at: DateTime) { self.wall = at.as_unix_ns() }
+
+    /// Goes on at once, as if `d` had passed.
+    pause(@self, d: Duration) {
+        @self.pauses.push(d)
+        @self.advance(d)
+    }
+}
+
+// --- randomness -----------------------------------------------------------------
+
+/// Where a program gets random numbers from.
++Entropy = trait {
+    /// `n` random bytes. Fails if `n` is below zero, or if the source has none.
+    bytes(@self, n: i64) : _!
+
+    /// `n` random bytes as `2 * n` hex digits.
+    hex(@self, n: i64) : str! {
+        data = @self.bytes(n) or err { fail err }
+        host.sys_hex_encode(data)
+    }
+
+    /// An integer from 0 up to `n`, excluded, each with the same probability. Fails if `n` is not
+    /// above zero.
+    below(@self, n: i64) : i64! {
+        ensure n > 0 else { fail "entropy: no number is below {n}" }
+        top = 9223372036854775807
+        // The last, incomplete run of `n` numbers would make small results more likely.
+        limit = top - (top % n + 1) % n
+        while true {
+            data = @self.bytes(8) or err { fail err }
+            value = 0
+            for data { value = (value << 8) | it }
+            value = value & top
+            return value % n if value <= limit
+        }
+        0
+    }
+}
+
+/// Random bytes of the operating system, fit for keys and tokens.
++SystemEntropy: Entropy = {
+    /// At most 1 MiB in one call.
+    bytes(@self, n: i64) : _! => fill(n)
+}
+
+/// Bytes that depend on the seed alone, for tests. Never for anything secret.
++SeededEntropy: Entropy = {
+    -rng: Philox4x32
+
+    /// The source with this seed.
+    new(seed: i64) : SeededEntropy => .{rng: Philox4x32.new(seed)}
+
+    bytes(@self, n: i64) : _! {
+        ensure n >= 0 else { fail "entropy: a negative number of bytes" }
+        out: [i64] = []
+        word = 0
+        for 0..n {
+            word = index % 4 == 0 ? @self.rng.next() : word >> 8
+            @out.push(word & 255)
+        }
+        host.sys_bytes_concat(out, "")
+    }
+}
+
+// --- tests ----------------------------------------------------------------------
+
+/// The same story for every implementation: what holds for one must hold for the others.
+files_story(@files: Files) : str! {
+    _ = @files.make_dirs("a/b") or err { fail err }
+    _ = @files.make_dirs("a/b") or err { fail err }
+    #assert(files.is_dir("a/b") && files.exists("a") && !files.exists("a/c"))
+    _ = @files.write("a/one.txt", "héllo") or err { fail err }
+    _ = @files.append("a/one.txt", " wörld") or err { fail err }
+    _ = @files.append("a/two.txt", "2") or err { fail err }
+    assert_eq(@files.read("a/one.txt") or "?", "héllo wörld")
+    assert_eq(@files.read("./a/b/../one.txt") or "?", "héllo wörld")
+    assert_eq(@files.list("a") or [], ["b", "one.txt", "two.txt"])
+    _ = @files.write_atomic("a/one.txt", "new") or err { fail err }
+    assert_eq(@files.list("a") or [], ["b", "one.txt", "two.txt"])
+    _ = @files.rename("a/one.txt", "a/two.txt") or err { fail err }
+    assert_eq(@files.read("a/two.txt") or "?", "new")
+    _ = @files.rename("a", "z") or err { fail err }
+    assert_eq(@files.read("z/two.txt") or "?", "new")
+    #assert(!files.exists("a"))
+    data = host.sys_hex_decode("00ff80")
+    _ = @files.write("z/raw", data) or err { fail err }
+    assert_eq(host.sys_hex_encode(@files.read_bytes("z/raw") or ""), "00ff80")
+    #assert_err(@files.read("z/raw"), "fs: z/raw is not UTF-8 text")
+    #assert_err(@files.read("none"), "fs: no such file: none")
+    #assert_err(@files.read("z"), "fs: z is a directory")
+    #assert_err(@files.write("z", "x"), "fs: z is a directory")
+    #assert_err(@files.write("no/file", "x"), "fs: no such directory: no")
+    #assert_err(@files.append("no/file", "x"), "fs: no such directory: no")
+    #assert_err(@files.write("", "x"), "fs: empty path")
+    #assert_err(@files.write_atomic("no/file", "x"), "fs: no such directory: no")
+    #assert_err(@files.write_atomic("z", "x"), "fs: z is a directory")
+    #assert_err(@files.write_atomic("z/b/..", "x"), "fs: z/b/.. is a directory")
+    #assert_err(@files.remove("z"), "fs: z is a directory")
+    #assert_err(@files.remove("none"), "fs: no such file: none")
+    #assert_err(@files.rename("none", "z/x"), "fs: no such file: none")
+    #assert_err(@files.rename("z/raw", "no/x"), "fs: no such directory: no")
+    #assert_err(@files.rename("z/raw", "z/b"), "fs: z/b is a directory")
+    #assert_err(@files.rename("z", "z/b/c"))
+    #assert_err(@files.list("z/raw"), "fs: no such directory: z/raw")
+    #assert_err(@files.list("none"), "fs: no such directory: none")
+    #assert_err(@files.make_dirs("z/raw/x"))
+    #assert_err(@files.sync("none"), "fs: no such file: none")
+    assert_eq(@files.list("z") or [], ["b", "raw", "two.txt"])
+    #assert(@files.rename("z/raw", "z/raw") or false)
+    #assert(@files.sync("z/raw") or false)
+    #assert(@files.sync("z") or false)
+    #assert(@files.remove("z/raw") or false)
+    (@files.list("z") or []).join(" ")
+}
+
+test "files in memory, with faults, and on the disk behave alike" {
+    memory = MemFiles.new()
+    assert_eq(files_story(@memory) or err { "{err}" }, "b two.txt")
+    faulty = FaultyFiles.new()
+    assert_eq(files_story(@faulty) or err { "{err}" }, "b two.txt")
+    source = SystemEntropy{}
+    name = @source.hex(8) or "x"
+    root = "{host.sys_temp_dir()}/super-sim-{name}"
+    #assert(host.sys_mkdir(root))
+    disk = DiskFiles.below(root)
+    assert_eq(files_story(@disk) or err { "{err}" }, "b two.txt")
+    #assert_err(@disk.read("../secret"), "fs: ../secret is outside of the root")
+    #assert_err(@disk.write("a/../../x", "1"))
+    #assert(!disk.exists("..") && !disk.is_dir(".."))
+    plain = DiskFiles{}
+    assert_eq(@plain.read("{root}/z/two.txt") or "?", "new")
+    assert_eq(@plain.write_atomic("{root}/z/two.txt", "again") or false, true)
+    assert_eq(@disk.read("/z/two.txt") or "?", "again")
+    #assert(host.sys_remove(root))
+}
+
+test "the two roots of a disk in memory" {
+    files = MemFiles.new()
+    #assert(@files.write("/top", "1") or false)
+    #assert(@files.write("top", "2") or false)
+    assert_eq([@files.read("/top") or "", @files.read("./top") or ""], ["1", "2"])
+    assert_eq(@files.list("/") or [], ["top"])
+    assert_eq(@files.list(".") or [], ["top"])
+    #assert(!files.exists("../top") && !files.exists(""))
+    #assert_err(@files.make_dirs("../x"))
+    #assert_err(@files.write("..", "x"), "fs: .. is outside of the disk")
+    #assert_err(@files.write_atomic("top/../..", "x"))
+    #assert_err(@files.rename("top", ".."))
+    assert_eq(@files.list(".") or [], ["top"])
+    #assert_err(@files.write(".", "x"))
+    #assert_err(@files.write("/", "x"))
+    #assert_err(@files.rename("/", "x"))
+    // A copy is a second disk.
+    other = files
+    #assert(@other.remove("top") or false)
+    #assert(files.exists("top"))
+}
+
+test "a crash forgets what was not synced" {
+    files = MemFiles.new()
+    _ = @files.write("log", "one")
+    @files.crash()
+    // Not even the name was kept.
+    #assert(!files.exists("log"))
+    _ = @files.write("log", "one")
+    _ = @files.sync(".")
+    @files.crash()
+    // The name was kept, and the content not.
+    assert_eq(@files.read("log") or "?", "")
+    _ = @files.write("log", "one")
+    _ = @files.sync("log")
+    _ = @files.append("log", " two")
+    assert_eq(@files.read("log") or "?", "one two")
+    @files.crash()
+    assert_eq(@files.read("log") or "?", "one")
+    _ = @files.remove("log")
+    @files.crash()
+    assert_eq(@files.read("log") or "?", "one")
+    // A directory that was moved takes its files with it.
+    _ = @files.make_dirs("d")
+    _ = @files.write("d/x", "x")
+    _ = @files.sync("d/x")
+    _ = @files.sync("d")
+    _ = @files.rename("d", "e")
+    _ = @files.sync(".")
+    @files.crash()
+    assert_eq(@files.read("e/x") or "?", "x")
+}
+
+test "many files come and go without filling the memory" {
+    files = MemFiles.new()
+    for 0..500 {
+        _ = @files.write("f{it % 7}", "{it}")
+        _ = @files.sync("f{it % 7}")
+        if it % 3 == 0 { _ = @files.remove("f{it % 5}") }
+    }
+    #assert(len(files.nodes) <= 64)
+    assert_eq(@files.read("f2") or "?", "499")
+}
+
+/// Replace a file, the careful way or the quick one.
+replace_file(@files: Files, careful: bool) : bool! {
+    if careful { return @files.write_atomic("data", "new content") or err { fail err } }
+    _ = @files.write("data.tmp", "new content") or err { fail err }
+    @files.rename("data.tmp", "data") or err { fail err }
+}
+
+/// What `data` holds after a crash at every point and with several outcomes, each once.
+after_crashes(careful: bool) : [str] {
+    start = MemFiles.new()
+    _ = @start.write_atomic("data", "old content")
+    once = FaultyFiles.over(start)
+    _ = replace_file(@once, careful)
+    found = Set.new()
+    for n in 1..(once.ops + 2) {
+        for seed in 0..60 {
+            files = FaultyFiles.over(start)
+            @files.crash_at(n)
+            _ = replace_file(@files, careful)
+            if seed == 0 { @files.restart() } else { @files.restart_torn(seed) }
+            @found.add(@files.read("data") or "gone")
+        }
+    }
+    found.items().sorted()
+}
+
+test "an atomic write survives a crash at any point, and a rename alone does not" {
+    assert_eq(after_crashes(true), ["new content", "old content"])
+    quick = after_crashes(false)
+    #assert(quick.contains("") && len(quick) > 3)
+}
+
+test "faults come when they are asked for" {
+    files = FaultyFiles.new()
+    @files.fail_at(2)
+    #assert(@files.write("a", "1") or false)
+    #assert_err(@files.write("a", "2"), "fs: cannot write a: input/output error")
+    assert_eq(@files.read("a") or "?", "1")
+    assert_eq(files.ops, 3)
+    @files.short_write_at(1, 3)
+    #assert_err(@files.append("a", "bcdef"), "fs: cannot write a: input/output error")
+    assert_eq(@files.read("a") or "?", "1bcd")
+    @files.full_after(4)
+    #assert(@files.write("b", "xy") or false)
+    #assert_err(@files.write("c", "12345"), "fs: cannot write c: no space left on device")
+    assert_eq(@files.read("c") or "?", "12")
+    #assert_err(@files.append("b", "z"))
+    #assert(@files.write("empty", "") or false)
+    @files.no_faults()
+    #assert(@files.append("b", "z") or false)
+    @files.crash_at(1)
+    for 0..3 { #assert_err(@files.read("a"), "fs: cannot read a: the machine is off") }
+    #assert(files.crashed())
+    @files.restart()
+    #assert(!files.crashed() && !files.exists("a"))
+    // A fault leaves the old file alone when it is replaced as a whole.
+    #assert(@files.write_atomic("a", "old") or false)
+    for n in 1..5 {
+        @files.fail_at(n)
+        #assert_err(@files.write_atomic("a", "new"))
+        assert_eq(@files.read("a") or "?", n == 4 ? "new" : "old")
+        assert_eq(@files.list(".") or [], ["a"])
+        @files.no_faults()
+        #assert(@files.write_atomic("a", "old") or false)
+    }
+}
+
+/// Try `tries` times, with a longer wait each time.
+wait_story(@clock: Clock, tries: i64) : i64 {
+    begin = clock.mono_ns()
+    for n in 0..tries { @clock.pause(Duration.s(1 << n)) }
+    (clock.mono_ns() - begin) / 1000000000
+}
+
+test "a test clock moves by hand and by pausing" {
+    start = DateTime.parse("2024-01-15T12:00:00Z") or DateTime.unix(0)
+    clock = TestClock.at(start)
+    assert_eq(wait_story(@clock, 4), 15)
+    assert_eq(clock.pauses.map(it.as_ms()), [1000, 2000, 4000, 8000])
+    assert_eq(clock.now().format_rfc3339(), "2024-01-15T12:00:15Z")
+    @clock.advance(Duration.ms(250))
+    @clock.advance(Duration.ms(-5000))
+    assert_eq(clock.mono_ms(), 15250)
+    assert_eq(clock.unix_ms() - start.as_unix_ms(), 15250)
+    @clock.set_now(DateTime.unix(5))
+    assert_eq(clock.unix_ms(), 5000)
+    assert_eq(clock.mono_ms(), 15250)
+    fixed = FixedClock.at(start)
+    assert_eq(wait_story(@fixed, 4), 0)
+    assert_eq(fixed.now().as_unix(), start.as_unix())
+}
+
+test "the system clock goes on" {
+    clock = SystemClock{}
+    before = clock.mono_ns()
+    @clock.pause(Duration.ms(2))
+    @clock.pause(Duration.ms(-1))
+    #assert(clock.mono_ns() - before >= 2000000)
+    #assert(clock.unix_ms() > 1600000000000 && clock.now().year() >= 2024)
+}
+
+/// A token from any source.
+token_from(@source: Entropy) : str! => @source.hex(8)
+
+test "seeded randomness repeats, and that of the system does not" {
+    a, b, c = SeededEntropy.new(1), SeededEntropy.new(1), SeededEntropy.new(2)
+    first = token_from(@a) or "?"
+    assert_eq(char_count(first), 16)
+    assert_eq(token_from(@b) or "", first)
+    #assert((token_from(@c) or first) != first)
+    #assert((token_from(@a) or first) != first)
+    real = SystemEntropy{}
+    one = token_from(@real) or "a"
+    two = token_from(@real) or "b"
+    #assert(one != two && char_count(one) == 16)
+    #assert_err(@real.bytes(-1))
+    #assert_err(@a.bytes(-1))
+    assert_eq(len(@a.bytes(0) or "x"), 0)
+}
+
+test "numbers below a limit are spread evenly" {
+    source = SeededEntropy.new(9)
+    counts = [0; 6]
+    for 0..6000 { counts[@source.below(6) or 0] += 1 }
+    for counts { #assert(it > 850 && it < 1150) }
+    #assert((@source.below(1) or 5) == 0)
+    big = 9223372036854775807
+    n = @source.below(big) or -1
+    #assert(n >= 0 && n < big)
+    #assert_err(@source.below(0))
+    #assert_err(@source.below(-3))
+}

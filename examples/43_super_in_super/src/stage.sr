@@ -1,0 +1,643 @@
+//! Replaces what belongs to the time of compiling by ordinary code: `#NAME`, `#{ … }`, `#if`, `#for`,
+//! `#name(args)`, `${ … }` and `value.(#name)`. The translation sees nothing of it.
+
+use std.core.str.{byte_len, byte_slice, starts_with, to_i64}
+use checker
+use compute
+use facts
+use program
+use rewrite
+use token
+use tree
+use walk
+
+/// Each round settles what rests on the one before.
+MOST_ROUNDS = 8
+/// More code than anyone wants, and little enough to keep in memory.
+MOST_CODE = 1048576
+/// Quoted code in quoted code, and so on.
+MOST_NESTED = 200
+
+/// `program` with the results of all code that runs while it is compiled, also in the tests of the units
+/// `tested`.
+///
+/// `x = #if wide { 1.5 } else { 1 }`: what `x` is shows once the `#if` is gone. So where a function with
+/// such code runs, everything is done again: functions then run as the last round left them, with the
+/// types that the checker finds in them. That ends when nothing changes any more.
++staged(program: Program, tested: _) : Program => without_helpers(worked_out(program, tested))
+
+/// The same, but what only the compiler needs is still there.
++worked_out(program: Program, tested: _) : Program {
+    if len(program.staged) == 0 { return program }
+    found = settled_rounds(program, tested)
+    found.staged = {}
+    found
+}
+
+settled_rounds(program: Program, tested: _) : Program {
+    notes = checked(program, tested).notes
+    start = program
+    late: Notes? = none
+    ready = {}
+    last = none
+    for round in 1..(MOST_ROUNDS + 1) {
+        stager = Stager{engine: Engine{program: start, notes, late, ready, marks: start.marks}}
+        @stager.whole(tested)
+        now = {}
+        for key in start.staged {
+            if starts_with(key, "f") { now[rest(key)] = stager.engine.program.functions[number_in(key)].item }
+        }
+        if !stager.engine.unsure || last == now { return stager.engine.program }
+        if round == MOST_ROUNDS {
+            for key in start.staged {
+                if !starts_with(key, "f") { continue }
+                entry = start.functions[number_in(key)]
+                message = "the types in this function depend on what it gives while compiling"
+                @stager.engine.program.report(entry.unit, entry.item.lo, entry.item.hi, message)
+                break
+            }
+            return stager.engine.program
+        }
+        last = now
+        ready = now
+        late = checked(stager.engine.program, tested).notes
+        // Names that code from other files has brought stay what they are.
+        for 0..len(start.units) {
+            start.units[it].scope = stager.engine.program.units[it].scope
+            start.units[it].spaces = stager.engine.program.units[it].spaces
+        }
+    }
+    program
+}
+
+rest(key: str) : str => byte_slice(key, 1, byte_len(key))
+
+number_in(key: str) : i64 => to_i64(rest(key)) or 0
+
+Stager: Rewrite = {
+    engine: Engine
+    /// The result that the function around declares.
+    result: TypeExpr? = none
+    /// How much code was made so far, and how many pieces are being put in place, one in the other.
+    made: i64 = 0
+    nested: i64 = 0
+
+    // --- everything ---
+
+    whole(@self, tested: _) {
+        program = self.engine.program
+        for program.values { if it.comptime && program.staged.has("g{index}") { @self.constant(index) } }
+        for remains in program.code {
+            if !program.staged.has("code") { break }
+            @self.engine.enter(remains.unit)
+            attribute = remains.attribute
+            if attribute != none { @self.size(attribute) }
+            value = remains.value
+            if value != none { @self.engine.run(value) }
+        }
+        for program.functions {
+            if program.staged.has("f{index}") && !(program.is_settled && it.pattern) { @self.function_at(index) }
+        }
+        for program.values { if !it.comptime && program.staged.has("g{index}") { @self.value_at(index) } }
+        for program.types {
+            if program.staged.has("d{index}") && !(program.is_settled && len(it.generics) > 0) { @self.defaults_of(index) }
+        }
+        for unit in tested { @self.tests_of(unit) }
+        // The types that declare a trait have copies of these already.
+        for program.traits { if program.staged.has("r{index}") { @self.trait_at(index) } }
+    }
+
+    /// `#N = 4` becomes `N = 4`.
+    constant(@self, id: i64) {
+        entry = self.engine.program.values[id]
+        @self.engine.enter(entry.unit)
+        name = Expr{kind: ExprKind.Name(entry.name), lo: entry.lo, hi: entry.lo + byte_len(entry.name)}
+        value = @self.engine.run_value(id, name)
+        code = is_for_compiler(value) ? none : @self.engine.code_for(value, entry.value)
+        self.engine.program.values[id].value = code or Expr{kind: ExprKind.Absent, lo: entry.value.lo, hi: entry.value.hi}
+        if is_for_compiler(value) { self.engine.program.worked["{id}"] = value }
+    }
+
+    /// `#assert_size(T, 8)`.
+    size(@self, attribute: Attribute) {
+        name = attribute.args[0]
+        id = type_of(self.engine.program.named(self.engine.unit, name))
+        at = Expr{kind: ExprKind.Absent, lo: attribute.lo, hi: attribute.hi}
+        if id < 0 {
+            @self.engine.report(at, "there is no struct or sum `{name}`")
+            return
+        }
+        size = size_of(self.engine.program, id)
+        if "{size}" != attribute.args[1] { @self.engine.report(at, "`{name}` has {size} bytes, not {attribute.args[1]}") }
+    }
+
+    function_at(@self, id: i64) {
+        entry = self.engine.program.functions[id]
+        if makes_code(entry.item) { return }
+        @self.engine.enter(entry.unit)
+        // `#n` in the body is the parameter, whatever `#n` means outside.
+        self.engine.staged = entry.item.params.map(Staged{name: it.name, is_hidden: true, value: none})
+        self.engine.expanding = id
+        self.result = entry.item.result
+        self.engine.goal = entry.item.result
+        self.engine.open = entry.open + entry.item.generics.map(it.name) + entry.around
+        self.engine.asked = ""
+        body = @self.body(entry.item.body)
+        if self.engine.asked != "" {
+            what = "code that runs at compile time and asks for `{self.engine.asked}`"
+            @self.engine.program.refuse(entry.unit, entry.item.lo, entry.item.hi, what)
+            body = stopping(entry.item.lo, entry.item.hi)
+        }
+        self.engine.program.functions[id].item.body = body
+        self.engine.open = []
+        self.engine.expanding = -1
+        @self.reset()
+    }
+
+    reset(@self) {
+        self.engine.staged = []
+        self.engine.goal = none
+        self.result = none
+    }
+
+    value_at(@self, id: i64) {
+        entry = self.engine.program.values[id]
+        @self.engine.enter(entry.unit)
+        self.engine.pending["{id}"] = true
+        self.engine.goal = entry.type
+        value = @self.expr(entry.value)
+        self.engine.program.values[id].value = value
+        @self.engine.pending.remove("{id}")
+        @self.reset()
+    }
+
+    defaults_of(@self, id: i64) {
+        entry = self.engine.program.types[id]
+        @self.engine.enter(entry.unit)
+        for field in entry.fields {
+            at = index
+            default = field.default or continue
+            self.engine.goal = field.type
+            next = @self.expr(default)
+            self.engine.program.types[id].fields[at].default = next
+        }
+        for member in entry.members {
+            at = index
+            value = member.value or continue
+            self.engine.goal = member.type
+            next = @self.expr(value)
+            self.engine.program.types[id].members[at].value = next
+        }
+        @self.reset()
+    }
+
+    tests_of(@self, unit: i64) {
+        @self.engine.enter(unit)
+        for item in self.engine.program.units[unit].tree.items {
+            at = index
+            if !self.engine.program.staged.has("t{unit}:{at}") { continue }
+            when item {
+                Item.Test { item: case } => {
+                    next = case
+                    next.body = @self.block(case.body)
+                    self.engine.program.units[unit].tree.items[at] = Item.Test(next)
+                }
+                else => {}
+            }
+            @self.reset()
+        }
+    }
+
+    trait_at(@self, id: i64) {
+        for method in self.engine.program.traits[id].item.methods {
+            if method.body != none { self.engine.program.traits[id].item.methods[index].body = stopping(method.lo, method.hi) }
+        }
+    }
+
+    // --- values in the place of code ---
+
+    /// The code for `value` in the place of `expr`. There may be compile-time code in it.
+    replaced(@self, expr: Expr, value: _) : Expr {
+        absent = Expr{kind: ExprKind.Absent, lo: expr.lo, hi: expr.hi}
+        is_code = what(value) == "code"
+        if is_code && !@self.may_make(size_of_code(value.code), expr) { return absent }
+        code = @self.engine.code_for(value, expr) or return absent
+        if !is_code { return code }
+        if self.nested == MOST_NESTED {
+            @self.engine.report(expr, "this code quotes itself without end")
+            self.made = MOST_CODE + 1
+            return absent
+        }
+        self.nested += 1
+        code = @self.expr(code)
+        self.nested -= 1
+        code
+    }
+
+    /// Is there room for so much more code? If not, that is said once.
+    may_make(@self, size: i64, at: Expr) : bool {
+        before = self.made
+        self.made += size
+        if before <= MOST_CODE && self.made > MOST_CODE { @self.engine.report(at, "this makes too much code") }
+        self.made <= MOST_CODE
+    }
+
+    /// Does `cond` hold? none if that is not known, which is reported.
+    decided(@self, cond: Expr) : bool? {
+        value = @self.engine.run(cond)
+        if value == none { return none }
+        if what(value) == "bool" { return value }
+        @self.engine.report(cond, "a condition is `true` or `false`, not {named_kind(value)}")
+        none
+    }
+
+    /// `name` has `value` from here on.
+    stage(@self, name: str, value: _) { @self.engine.staged.push(Staged{name, is_hidden: false, value}) }
+
+    /// The names that were declared since then end here.
+    leave(@self, depth: i64) { while len(self.engine.staged) > depth { @self.engine.staged.pop() } }
+
+    /// Another variable of that name hides the compile-time one.
+    binder(@self, name: str) : str {
+        before = self.engine.staged_called(name)
+        if before != none && !before.is_hidden { @self.engine.staged.push(Staged{name, is_hidden: true, value: none}) }
+        name
+    }
+
+    /// `expr` where a value of the type `goal` is declared.
+    aimed(@self, expr: Expr, goal: TypeExpr?) : Expr {
+        outer = self.engine.goal
+        self.engine.goal = goal
+        found = @self.expr(expr)
+        self.engine.goal = outer
+        found
+    }
+
+    /// The parts of `expr`, for whose places no type is declared.
+    plain_parts(@self, expr: Expr) : Expr {
+        outer = self.engine.goal
+        self.engine.goal = none
+        found = @self.inside(expr)
+        self.engine.goal = outer
+        found
+    }
+
+    // --- statements ---
+
+    block(@self, block: Block) : Block {
+        goal = self.engine.goal
+        self.engine.goal = none
+        depth = len(self.engine.staged)
+        stmts = []
+        last = len(block.stmts) - 1
+        for stmt in block.stmts {
+            next = stmt
+            if index == last {
+                self.engine.goal = goal
+                next = with_value(stmt, goal != none)
+            }
+            @stmts.extend(@self.stmt(next))
+        }
+        @self.leave(depth)
+        self.engine.goal = goal
+        Block{stmts, lo: block.lo, hi: block.hi}
+    }
+
+    /// Any number of statements stands for one.
+    stmt(@self, stmt: Stmt) : _ {
+        here = Expr{kind: ExprKind.Absent, lo: stmt.lo, hi: stmt.hi}
+        when stmt.kind {
+            StmtKind.ComptimeBlock { body } => {
+                vars = @self.engine.run_open(body, here)
+                found = []
+                for inner in body.stmts {
+                    when inner.kind {
+                        StmtKind.Bind { binding } => {
+                            if vars.has(binding.name) { @found.extend(@self.known_binding(inner, binding, vars[binding.name])) }
+                        }
+                        else => {}
+                    }
+                }
+                return found
+            }
+            StmtKind.ComptimeIf { cond, yes, no } => {
+                holds = @self.decided(cond) or return []
+                chosen = holds ? yes : no
+                return chosen == none ? [] : @self.stmts(chosen.stmts)
+            }
+            StmtKind.ComptimeFor { name, items, body } => { return @self.repeated(name, items, body, here) }
+            StmtKind.Bind { binding } => {
+                if binding.comptime || is_quote(binding.value) {
+                    outer = self.engine.goal
+                    self.engine.goal = binding.type
+                    value = @self.engine.run(binding.value)
+                    self.engine.goal = outer
+                    return @self.known_binding(stmt, binding, value)
+                }
+                next = binding
+                next.value = @self.aimed(binding.value, binding.type)
+                next.name = @self.binder(binding.name)
+                return [Stmt{kind: StmtKind.Bind(next), lo: stmt.lo, hi: stmt.hi}]
+            }
+            StmtKind.Return { value } => {
+                if value == none { return [stmt] }
+                return [Stmt{kind: StmtKind.Return(@self.aimed(value, self.result)), lo: stmt.lo, hi: stmt.hi}]
+            }
+            StmtKind.Value { value } => { return [Stmt{kind: StmtKind.Value(@self.expr(value)), lo: stmt.lo, hi: stmt.hi}] }
+            StmtKind.When { subjects: _, arms: _ } => {
+                depth = len(self.engine.staged)
+                found = @self.within(stmt)
+                @self.leave(depth)
+                return [found]
+            }
+            else => {}
+        }
+        // These introduce names for the statements that follow.
+        introduces = when stmt.kind {
+            StmtKind.Unpack { names: _, value: _ } => true
+            StmtKind.AssignAll { places: _, values: _ } => true
+            else => false
+        }
+        depth = len(self.engine.staged)
+        outer = self.engine.goal
+        self.engine.goal = none
+        found = @self.within(stmt)
+        self.engine.goal = outer
+        if !introduces { @self.leave(depth) }
+        [found]
+    }
+
+    /// `binding` has `value` from here on, while compiling and when the program runs.
+    known_binding(@self, stmt: Stmt, binding: Binding, value: _) : _ {
+        @self.stage(binding.name, value)
+        if is_for_compiler(value) { return [] }
+        code = @self.engine.code_for(value, binding.value) or return []
+        next = binding
+        next.comptime = false
+        next.value = code
+        next.lo = @self.engine.new_place(binding.lo)
+        next.hi = @self.engine.new_place(binding.hi)
+        [Stmt{kind: StmtKind.Bind(next), lo: stmt.lo, hi: stmt.hi}]
+    }
+
+    /// `#for` gives its body once for each element.
+    repeated(@self, name: str, items: Expr, body: Block, here: Expr) : _ {
+        list = @self.engine.run_items(items) or return []
+        whole = Expr{kind: ExprKind.Block(body), lo: here.lo, hi: here.hi}
+        size = size_of_code(whole)
+        found = []
+        for item in list {
+            if !@self.may_make(size, here) { break }
+            copy = @self.engine.placed(Quoted{code: whole, unit: self.engine.unit}, here)
+            depth = len(self.engine.staged)
+            @self.stage(name, item)
+            copy = @self.expr(copy)
+            @self.leave(depth)
+            @found.push(Stmt{kind: StmtKind.Value(copy), lo: copy.lo, hi: copy.hi})
+        }
+        found
+    }
+
+    // --- expressions ---
+
+    expr(@self, expr: Expr) : Expr {
+        when expr.kind {
+            ExprKind.Name { name } => {
+                known = self.engine.staged_called(name)
+                known == none || known.is_hidden ? expr : @self.replaced(expr, known.value)
+            }
+            ExprKind.Macro { name, open: _, input: _ } => @self.marked_name(name, expr)
+            ExprKind.Call { callee, args, fill } => @self.call(expr, callee, args, fill)
+            ExprKind.Splice { value } => @self.replaced(expr, @self.engine.run(value))
+            ExprKind.Quote { value: _ } => {
+                @self.engine.report(expr, "quoted code is put to use with `$\{ … }`")
+                Expr{kind: ExprKind.Absent, lo: expr.lo, hi: expr.hi}
+            }
+            ExprKind.ComptimeBlock { body: _ } => @self.replaced(expr, @self.engine.run(expr))
+            ExprKind.ComptimeFor { name: _, items: _, body: _ } => @self.replaced(expr, @self.engine.run(expr))
+            ExprKind.ComptimeIf { cond, yes, no } => {
+                holds = @self.decided(cond)
+                chosen = holds == none ? none : holds ? yes : no
+                if chosen == none { return Expr{kind: ExprKind.Absent, lo: expr.lo, hi: expr.hi} }
+                @self.expr(Expr{kind: ExprKind.Block(chosen), lo: expr.lo, hi: expr.hi})
+            }
+            ExprKind.ComptimeField { base, name } => @self.named_field(expr, base, name)
+            ExprKind.Field { base, name } => {
+                known = self.fact_of(base, name, expr)
+                known == none ? @self.plain_parts(expr) : known
+            }
+            ExprKind.Struct { module, name, fields } => {
+                id = name == none ? -1 : self.type_called(module == none ? name : module + "." + name)
+                kind = ExprKind.Struct(module, name, @self.aimed_fields(id, fields))
+                Expr{kind, lo: expr.lo, hi: expr.hi}
+            }
+            ExprKind.Inferred { fields } => {
+                Expr{kind: ExprKind.Inferred(@self.aimed_fields(self.goal_struct(), fields)), lo: expr.lo, hi: expr.hi}
+            }
+            ExprKind.Applied { types, value } => {
+                self.engine.names_value(before_types(types, value)) ? @self.expr(element_of(types, value)) : @self.plain_parts(expr)
+            }
+            ExprKind.Lambda { params: _, result, body: _ } => {
+                depth = len(self.engine.staged)
+                outer = [self.engine.goal, self.result]
+                self.engine.goal = result
+                self.result = result
+                found = @self.inside(expr)
+                self.engine.goal, self.result = outer[0], outer[1]
+                @self.leave(depth)
+                found
+            }
+            ExprKind.If { cond, yes, no } => {
+                test_code = @self.aimed(cond, none)
+                chosen = @self.block(yes)
+                Expr{kind: ExprKind.If(test_code, chosen, @self.maybe_block(no)), lo: expr.lo, hi: expr.hi}
+            }
+            ExprKind.Choice { cond, yes, no } => {
+                test_code = @self.aimed(cond, none)
+                chosen = @self.expr(yes)
+                Expr{kind: ExprKind.Choice(test_code, chosen, @self.expr(no)), lo: expr.lo, hi: expr.hi}
+            }
+            ExprKind.Block { block: _ } => @self.inside(expr)
+            ExprKind.Or { value: _, other: _ } => @self.inside(expr)
+            ExprKind.OrErr { value: _, body: _ } => @self.inside(expr)
+            else => @self.plain_parts(expr)
+        }
+    }
+
+    /// `#name`: a value that is known, or an ordinary variable.
+    marked_name(@self, name: str, expr: Expr) : Expr {
+        if name == "goal_type" { return @self.replaced(expr, @self.engine.run(expr)) }
+        known = self.engine.staged_called(name)
+        if known != none && !known.is_hidden { return @self.replaced(expr, known.value) }
+        if known == none {
+            when self.engine.names[name] {
+                Meaning.Value { id } => {
+                    if !self.engine.program.values[id].is_state { return @self.replaced(expr, @self.engine.run_value(id, expr)) }
+                }
+                else => {}
+            }
+        }
+        Expr{kind: ExprKind.Name(name), lo: expr.lo, hi: expr.hi}
+    }
+
+    /// `#name(args)` runs now if every argument is known now.
+    call(@self, expr: Expr, callee: Expr, args: _, fill: bool) : Expr {
+        function = callee
+        name = variable(callee)
+        when callee.kind {
+            ExprKind.Macro { name: called, open: _, input: _ } => {
+                name = called
+                ids = self.functions_called(name)
+                if len(ids) > 0 {
+                    if !fill && @self.are_known(args) { return @self.replaced(expr, @self.engine.run_call(ids, name, args, expr)) }
+                    function = Expr{kind: ExprKind.Name(name), lo: callee.lo, hi: callee.hi}
+                }
+            }
+            else => {}
+        }
+        ids = self.functions_called(name)
+        wanted = len(ids) == 1 ? self.engine.program.functions[ids[0]].item.params : []
+        function = @self.aimed(function, none)
+        found = []
+        for arg in args { @found.push(@self.aimed(arg, index < len(wanted) ? wanted[index].type : none)) }
+        Expr{kind: ExprKind.Call(function, found, fill), lo: expr.lo, hi: expr.hi}
+    }
+
+    are_known(@self, args: _) : bool {
+        for arg in args { if !@self.engine.is_known(arg) { return false } }
+        true
+    }
+
+    functions_called(self, name: str) : _ {
+        name == "" || self.engine.staged_called(name) != none ? [] : functions_in(self.engine.names, name)
+    }
+
+    /// `value.(#name)`.
+    named_field(@self, expr: Expr, base: Expr, name: Expr) : Expr {
+        of = @self.aimed(base, none)
+        field = @self.engine.run(name)
+        if what(field) == "str" { return Expr{kind: ExprKind.Field(of, field), lo: expr.lo, hi: expr.hi} }
+        if field != none { @self.engine.report(expr, "a field is named by text, not by {named_kind(field)}") }
+        Expr{kind: ExprKind.Absent, lo: expr.lo, hi: expr.hi}
+    }
+
+    /// `User.size` and the like, unless the type has something else of that name.
+    fact_of(self, base: Expr, name: str, at: Expr) : Expr? {
+        path = type_path(base)
+        if path == "" || self.engine.staged_called(path) != none { return none }
+        id = self.type_called(path)
+        if id < 0 || len(self.engine.program.methods_of(id, name)) > 0 { return none }
+        fact_code(self.engine.program, id, name, at)
+    }
+
+    type_called(self, name: str) : i64 => type_of(self.engine.program.named(self.engine.unit, name))
+
+    /// The struct that is declared for this place, or -1.
+    goal_struct(self) : i64 {
+        goal = self.engine.goal
+        while goal != none {
+            when goal.kind {
+                TypeKind.Optional { inner } => { goal = inner }
+                TypeKind.Fallible { inner } => { goal = inner }
+                TypeKind.Named { name } => { return self.type_called(name) }
+                else => { return -1 }
+            }
+        }
+        -1
+    }
+
+    aimed_fields(@self, id: i64, fields: _) : _ {
+        found = []
+        for field in fields {
+            goal: TypeExpr? = none
+            if id >= 0 { for self.engine.program.types[id].fields { if it.name == field.name { goal = it.type } } }
+            next = field
+            next.value = @self.aimed(field.value, goal)
+            @found.push(next)
+        }
+        found
+    }
+}
+
+/// The program as it is at the end: what only runs while it is compiled has no name any more.
++without_helpers(program: Program) : Program {
+    found = program
+    gone = {}
+    for program.worked { gone["g{it}"] = true }
+    for id in 0..len(program.functions) {
+        item = program.functions[id].item
+        if !makes_code(item) { continue }
+        gone["f{id}"] = true
+        found.functions[id].item.params = []
+        found.functions[id].item.generics = []
+        found.functions[id].item.result = none
+        found.functions[id].item.body = stopping(item.lo, item.hi)
+    }
+    if len(gone) == 0 { return found }
+    for 0..len(found.units) {
+        found.units[it].scope = still_there(found.units[it].scope, gone)
+        found.units[it].exports = still_there(found.units[it].exports, gone)
+    }
+    found
+}
+
+/// Counts expressions, statements and blocks.
+Size: Rewrite = {
+    count: i64 = 0
+
+    expr(@self, expr: Expr) : Expr {
+        self.count += 1
+        @self.inside(expr)
+    }
+
+    stmt(@self, stmt: Stmt) : _ {
+        self.count += 1
+        [@self.within(stmt)]
+    }
+}
+
+size_of_code(code: Expr) : i64 {
+    size = Size{}
+    @size.expr(code)
+    size.count
+}
+
+/// Does only the compiler know such values?
+is_for_compiler(value: _) : bool {
+    kind = what(value)
+    kind == "code" || kind == "type"
+}
+
+/// A body that never gets to its end.
+stopping(lo: i64, hi: i64) : Body => Body.Value(Expr{kind: ExprKind.Panic(none), lo, hi})
+
+/// `stmt` at the end of a block: `#{ … }` gives its value, and so does `#for` where a value of a declared
+/// type is expected.
+with_value(stmt: Stmt, is_expected: bool) : Stmt {
+    kind = when stmt.kind {
+        StmtKind.ComptimeBlock { body } => ExprKind.ComptimeBlock(body)
+        StmtKind.ComptimeFor { name, items, body } => {
+            if !is_expected { return stmt }
+            ExprKind.ComptimeFor(name, items, body)
+        }
+        else => { return stmt }
+    }
+    Stmt{kind: StmtKind.Value(Expr{kind, lo: stmt.lo, hi: stmt.hi}), lo: stmt.lo, hi: stmt.hi}
+}
+
+/// `names` without the functions and values that are `gone`.
+still_there(names: _, gone: _) : _ {
+    kept = {}
+    for name in names {
+        meaning = names[name]
+        when meaning {
+            Meaning.Functions { ids } => {
+                left = ids.keep(!gone.has("f{it}"))
+                if len(left) > 0 { kept[name] = Meaning.Functions(left) }
+            }
+            Meaning.Value { id } => { if !gone.has("g{id}") { kept[name] = meaning } }
+            else => { kept[name] = meaning }
+        }
+    }
+    kept
+}

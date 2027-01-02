@@ -1,0 +1,303 @@
+//! std.sec.passkey — sign-in without passwords: the server side of WebAuthn
+//!
+//! Import with:
+//!   use std.sec.passkey
+//!
+//! A passkey is a key pair in a telephone, computer or security key. The site keeps only the public
+//! key, so there is nothing to steal from it, and a browser gives a signature only to the site that the
+//! passkey is for. The page calls `navigator.credentials` and sends what comes back; the names below
+//! are the ones that browsers use, with every binary value as base64url text:
+//!
+//!   site = PasskeySite{id: "example.com", origins: ["https://example.com"]}
+//!
+//!   // Once per device: `navigator.credentials.create`
+//!   challenge = passkey_challenge()                  // keep it in the session, use it once
+//!   key = site.register(challenge, client_data_json, attestation_object) or err { return }
+//!   save(user, key.id, key.to_json())
+//!
+//!   // Each time: `navigator.credentials.get`
+//!   key = Passkey.from_json(load(credential_id)) or err { return }
+//!   key = site.sign_in(key, challenge, client_data_json, authenticator_data, signature) or err { return }
+//!   save(user, key.id, key.to_json())                // the counter has changed
+//!
+//! Both fail with the reason unless the challenge, the origin, the site, the presence of a person and
+//! the signature are right. The algorithms are ES256 (-7), EdDSA (-8), RS256 (-257) and ES384 (-35):
+//! put those numbers into `pubKeyCredParams`.
+//!
+//! What a device says about its own make (the attestation) is not examined: ask for `none`, as
+//! nearly every site does. Whether a credential belongs to the person who wants to sign in is for the
+//! program to decide, because only it knows its users.
+
+use std.fmt.cbor
+use std.fmt.json
+use std.sec.crypto
+use std.sec.encoding
+use std.sec.sign
+use std.sec.x509
+
+/// The numbers of the algorithms for `pubKeyCredParams`, the preferred one first.
++PASSKEY_ALGORITHMS = [-7, -8, -257, -35]
+
+/// Bits of the flags in the data of an authenticator.
+PK_PRESENT = 1
+PK_VERIFIED = 4
+PK_BACKED_UP = 16
+PK_HAS_KEY = 64
+PK_HAS_EXTENSIONS = 128
+
+/// A fresh random challenge: 32 bytes as base64url. Give it to the browser, and accept it once.
++passkey_challenge() : str => base64url_encode_bytes(hex_to_bytes(rand_hex(32)))
+
+/// A registered passkey: what a site keeps of it.
++Passkey: Display = {
+    /// The identity of the credential, as base64url.
+    id: str
+    /// Checks its signatures.
+    key: VerifyKey
+    /// How often it has signed, for devices that count; others say 0.
+    counter: i64 = 0
+    /// A copy exists elsewhere, so that losing the device does not lose the passkey.
+    backed_up: bool = false
+
+    display(self) : str => "Passkey({self.id})"
+
+    /// The form to store. There is no secret in it.
+    to_json(self) : str {
+        "\{\"id\":{json_quote(self.id)},\"alg\":{json_quote(self.key.alg)},\"key\":{json_quote(self.key.to_pem())},\"counter\":{self.counter},\"backed_up\":{self.backed_up}}"
+    }
+
+    /// Read what `to_json` gave.
+    from_json(text: str) : Passkey! {
+        id = json_get_str(text, "id") or fail "passkey: this is no stored passkey"
+        key = VerifyKey.from_pem(json_get_str(text, "alg") or "", json_get_str(text, "key") or "") or err { fail "passkey: {err}" }
+        Passkey{id, key, counter: json_get_int(text, "counter") or 0, backed_up: json_get_bool(text, "backed_up") or false}
+    }
+}
+
+/// A site that people sign in to.
++PasskeySite = {
+    /// The domain that the passkeys are for: that of the site, or a parent of it.
+    id: str
+    /// Where the pages may come from, each with its scheme and with its port if that is unusual.
+    origins: [str]
+    /// Also ask that the device has made sure who holds it, by a finger, a face or a PIN.
+    verified: bool = false
+
+    /// Accept a new passkey.
+    register(self, challenge: str, client_data_json: str, attestation_object: str) : Passkey! {
+        _ = self.client_data("webauthn.create", challenge, client_data_json) or err { fail err }
+        object = Cbor.decode(pk_bytes(attestation_object, "attestationObject") or err { fail err }) or err { fail "passkey: attestationObject: {err}" }
+        data = none
+        found = object.get("authData")
+        if found != none { data = found.as_bytes() }
+        bytes = data or fail "passkey: attestationObject has no authData"
+        seen = self.device_data(bytes) or err { fail err }
+        ensure (seen.flags & PK_HAS_KEY) != 0 else { fail "passkey: the device sent no key" }
+        // An identity of the model, the length of the credential's identity, the identity, the key.
+        ensure len(bytes) >= 55 else { fail "passkey: the data of the device is cut off" }
+        size = bytes[53] * 256 + bytes[54]
+        ensure size >= 1 && size <= 1023 && len(bytes) > 55 + size else { fail "passkey: the data of the device is cut off" }
+        items = Cbor.decode_all(bytes[(55 + size)..len(bytes)], DecodeOptions.{}) or err { fail "passkey: the key of the device: {err}" }
+        ensure len(items) == ((seen.flags & PK_HAS_EXTENSIONS) != 0 ? 2 : 1) else { fail "passkey: the data of the device has a wrong length" }
+        key = pk_key(items[0]) or err { fail err }
+        Passkey{id: base64url_encode_bytes(bytes[55..(55 + size)]), key, counter: seen.counter, backed_up: (seen.flags & PK_BACKED_UP) != 0}
+    }
+
+    /// Check a sign-in with `passkey`, the stored one with the identity that the browser named. Gives
+    /// the passkey with its new counter, to store.
+    sign_in(self, passkey: Passkey, challenge: str, client_data_json: str, authenticator_data: str, signature: str) : Passkey! {
+        client = self.client_data("webauthn.get", challenge, client_data_json) or err { fail err }
+        data = pk_bytes(authenticator_data, "authenticatorData") or err { fail err }
+        seen = self.device_data(data) or err { fail err }
+        signed = pk_bytes(signature, "signature") or err { fail err }
+        ensure passkey.key.verifies(der_join([data, pk_sha256(client)]), signed) else { fail "passkey: wrong signature" }
+        ensure seen.counter > passkey.counter || seen.counter == 0 && passkey.counter == 0 else {
+            fail "passkey: the counter did not rise, so there may be a copy of the key"
+        }
+        Passkey{id: passkey.id, key: passkey.key, counter: seen.counter, backed_up: (seen.flags & PK_BACKED_UP) != 0}
+    }
+
+    /// The bytes that the browser put together, once they are found to be right.
+    -client_data(self, kind: str, challenge: str, encoded: str) : _! {
+        bytes = pk_bytes(encoded, "clientDataJSON") or err { fail err }
+        text = host.sys_bytes_to_str(host.sys_bytes_concat(bytes, ""))
+        ensure json_type(text) == "object" && json_valid(text) else { fail "passkey: clientDataJSON is no JSON object" }
+        ensure (json_get_str(text, "type") or "") == kind else { fail "passkey: this is no {kind}" }
+        // 16 bytes are the least that the standard allows.
+        ensure char_count(challenge) >= 22 else { fail "passkey: the challenge is too short" }
+        ensure ct_eq(json_get_str(text, "challenge") or "", challenge) else { fail "passkey: another challenge" }
+        origin = json_get_str(text, "origin") or ""
+        ensure self.origins.index_of(origin) >= 0 else { fail "passkey: the page came from `{origin}`" }
+        ensure !(json_get_bool(text, "crossOrigin") or false) else { fail "passkey: the page was inside of another site" }
+        bytes
+    }
+
+    -device_data(self, data: _) : DeviceData! {
+        ensure len(data) >= 37 else { fail "passkey: the data of the device is cut off" }
+        ensure data[0..32] == pk_sha256(host.sys_str_to_bytes(self.id)) else { fail "passkey: the passkey is for another site" }
+        flags = data[32]
+        ensure (flags & PK_PRESENT) != 0 else { fail "passkey: nobody touched the device" }
+        ensure !self.verified || (flags & PK_VERIFIED) != 0 else { fail "passkey: the device did not check who holds it" }
+        DeviceData{flags, counter: data[33] << 24 | data[34] << 16 | data[35] << 8 | data[36]}
+    }
+}
+
+DeviceData = {
+    flags: i64
+    counter: i64
+}
+
+pk_sha256(data: _) : _ => hex_to_bytes(host.sys_sha256(host.sys_bytes_concat(data, "")))
+
+pk_bytes(text: str, name: str) : _! {
+    bytes = base64_decode_bytes(text) or err { fail "passkey: {name} is not base64url" }
+    ensure len(bytes) > 0 else { fail "passkey: {name} is empty" }
+    bytes
+}
+
+/// What stands under a number in a map.
+pk_part(map: Cbor, number: i64) : Cbor {
+    when map {
+        Cbor.Map { entries } => {
+            for entries { if it.key.as_int() == number { return it.value } }
+            Cbor.Null
+        }
+        else => Cbor.Null
+    }
+}
+
+/// The public key that a COSE key (RFC 9053) stands for.
+pk_key(cose: Cbor) : VerifyKey! {
+    number = |at| => pk_part(cose, at).as_int() or 0
+    bytes = |at| => pk_part(cose, at).as_bytes() or []
+    kind, alg, curve = number(1), number(3), number(-1)
+    x, y = bytes(-2), bytes(-3)
+    if kind == 2 && (alg == -7 && curve == 1 || alg == -35 && curve == 2) {
+        size = alg == -7 ? 32 : 48
+        ensure len(x) == size && len(y) == size else { fail "passkey: the key has a wrong length" }
+        oid = alg == -7 ? "1.2.840.10045.3.1.7" : "1.3.132.0.34"
+        return VerifyKey.of_parts(alg == -7 ? "ES256/der" : "ES384/der", "1.2.840.10045.2.1", oid, der_join([[4], x, y])) or err { fail err }
+    }
+    if kind == 1 && alg == -8 && curve == 6 {
+        ensure len(x) == 32 else { fail "passkey: the key has a wrong length" }
+        return VerifyKey.of_parts("EdDSA", "1.3.101.112", "", x) or err { fail err }
+    }
+    if kind == 3 && alg == -257 {
+        n = bytes(-1)
+        ensure len(n) >= 256 && len(x) > 0 else { fail "passkey: the key has a wrong length" }
+        return VerifyKey.of_parts("RS256", "1.2.840.113549.1.1.1", "", der_seq([der_int_bytes(n), der_int_bytes(x)])) or err { fail err }
+    }
+    fail "passkey: no support for keys of the kind {kind}, {alg}"
+}
+
+// --- tests -----------------------------------------------------------------------------------
+
+/// A device and a browser, for tests.
+PkDevice = {
+    key: SignKey
+    alg: i64
+    counter: i64 = 0
+    flags: i64 = 5
+    site: str = "example.com"
+    origin: str = "https://example.com"
+
+    client(self, kind: str, challenge: str) : _ => host.sys_str_to_bytes("\{\"type\":\"{kind}\",\"challenge\":\"{challenge}\",\"origin\":\"{self.origin}\"}")
+
+    data(self, flags: i64) : _ {
+        n = self.counter
+        der_join([pk_sha256(host.sys_str_to_bytes(self.site)), [flags, n >> 24 & 255, n >> 16 & 255, n >> 8 & 255, n & 255]])
+    }
+
+    cose(self) : Cbor {
+        public = self.key.public() or err { panic err }
+        spki = pem_decode_label(public.to_pem(), "PUBLIC KEY") or err { panic err }
+        n = len(spki)
+        pair = |k, v| => KeyValue.{key: Cbor.Int(k), value: v}
+        when self.alg {
+            -7 => Cbor.Map([pair(1, Cbor.Int(2)), pair(3, Cbor.Int(-7)), pair(-1, Cbor.Int(1)), pair(-2, Cbor.Bytes(spki[(n - 64)..(n - 32)])), pair(-3, Cbor.Bytes(spki[(n - 32)..n]))])
+            else => Cbor.Map([pair(1, Cbor.Int(1)), pair(3, Cbor.Int(-8)), pair(-1, Cbor.Int(6)), pair(-2, Cbor.Bytes(spki[(n - 32)..n]))])
+        }
+    }
+
+    create(self, challenge: str) : [str] {
+        key = self.cose().encode() or err { panic err }
+        data = der_join([self.data(self.flags | PK_HAS_KEY), host.sys_arr_new(16, 0), [0, 3, 7, 8, 9], key])
+        object = Cbor.Map([KeyValue.of("fmt", Cbor.Text("none")), KeyValue.of("attStmt", Cbor.Map([])), KeyValue.of("authData", Cbor.Bytes(data))])
+        [base64url_encode_bytes(self.client("webauthn.create", challenge)), base64url_encode_bytes(object.encode() or err { panic err })]
+    }
+
+    get(self, challenge: str) : [str] {
+        client = self.client("webauthn.get", challenge)
+        data = self.data(self.flags)
+        made = self.key.sign(der_join([data, pk_sha256(client)])) or err { panic err }
+        [base64url_encode_bytes(client), base64url_encode_bytes(data), base64url_encode_bytes(made)]
+    }
+}
+
+PkSite = PasskeySite{id: "example.com", origins: ["https://example.com"]}
+
+test "a passkey is registered once and signs in many times" {
+    for [["ES256/der", -7], ["EdDSA", -8]] {
+        device = PkDevice{key: SignKey.new(it[0]) or err { panic err }, alg: it[1]}
+        challenge = passkey_challenge()
+        assert_eq(char_count(challenge), 43)
+        sent = device.create(challenge)
+        key = PkSite.register(challenge, sent[0], sent[1]) or err { panic err }
+        assert_eq("{key} {key.counter} {key.backed_up}", "Passkey(BwgJ) 0 false")
+        for 1..4 {
+            // Through the store.
+            key = Passkey.from_json(key.to_json()) or err { panic err }
+            device.counter = it
+            asked = passkey_challenge()
+            got = device.get(asked)
+            key = PkSite.sign_in(key, asked, got[0], got[1], got[2]) or err { panic err }
+            assert_eq(key.counter, it)
+        }
+        again = passkey_challenge()
+        got = device.get(again)
+        #assert_err(PkSite.sign_in(key, again, got[0], got[1], got[2]), "passkey: the counter did not rise, so there may be a copy of the key")
+        // The answer to one challenge is none to another, and one signature none for other data.
+        #assert_err(PkSite.sign_in(key, passkey_challenge(), got[0], got[1], got[2]), "passkey: another challenge")
+        device.counter = 9
+        late = device.get(again)
+        #assert_err(PkSite.sign_in(key, again, late[0], late[1], got[2]), "passkey: wrong signature")
+        #assert(host.__is_err(PkSite.sign_in(key, again, sent[0], late[1], late[2])))
+        thief = PkDevice{key: SignKey.new(device.key.alg) or err { panic err }, alg: device.alg, counter: 10}
+        stolen = thief.get(again)
+        #assert_err(PkSite.sign_in(key, again, stolen[0], stolen[1], stolen[2]), "passkey: wrong signature")
+    }
+}
+
+test "what a site refuses" {
+    device = PkDevice{key: SignKey.new("EdDSA") or err { panic err }, alg: -8}
+    challenge = passkey_challenge()
+    why = |site, owner: PkDevice| {
+        sent = owner.create(challenge)
+        said = "accepted"
+        _ = site.register(challenge, sent[0], sent[1]) or err {
+            said = "{err}"
+            none
+        }
+        said
+    }
+    assert_eq(why(PkSite, device), "accepted")
+    other = device
+    other.origin = "https://examp1e.com"
+    assert_eq(why(PkSite, other), "passkey: the page came from `https://examp1e.com`")
+    other = device
+    other.site = "examp1e.com"
+    assert_eq(why(PkSite, other), "passkey: the passkey is for another site")
+    other = device
+    other.flags = 0
+    assert_eq(why(PkSite, other), "passkey: nobody touched the device")
+    strict = PasskeySite{id: "example.com", origins: ["https://example.com"], verified: true}
+    assert_eq(why(strict, device), "accepted")
+    other.flags = 1
+    assert_eq(why(PkSite, other), "accepted")
+    assert_eq(why(strict, other), "passkey: the device did not check who holds it")
+    sent = device.create(challenge)
+    #assert(host.__is_err(PkSite.register("short", sent[0], sent[1])) && host.__is_err(PkSite.register("", sent[0], sent[1])))
+    // Cut off anywhere, it is refused.
+    whole = base64_decode_bytes(sent[1]) or []
+    for 0..len(whole) { #assert(host.__is_err(PkSite.register(challenge, sent[0], base64url_encode_bytes(whole[0..it])))) }
+}

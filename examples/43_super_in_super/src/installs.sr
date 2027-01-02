@@ -1,0 +1,239 @@
+//! Programs of Super in a directory of `PATH`, and out of it again.
+//!
+//! They go to the directory that is asked for, or to one of the user's that is on `PATH` already, or to
+//! `~/.local/bin`, which is then added to `PATH`. `installed.toml` in the directory for data lists them, so that
+//! only what came from here is ever replaced or removed.
+
+use pods
+use std.core.str.{byte_len, byte_slice, contains, ends_with, find, is_ascii_alnum, replace, split, starts_with, trim}
+use std.fmt.toml.{toml_parse, toml_quote, TomlDoc}
+use std.sys.env.{env_get}
+use std.sys.fs
+use std.sys.path
+use std.sys.proc.{proc_ok, proc_run}
+
+NL = "\n"
+BEGIN = "# >>> super path >>>"
+END = "# <<< super path <<<"
+
++Installed = {
+    name: str
+    version: str
+    /// The program.
+    bin: str
+    /// The Pod that it was made of.
+    root: str
+}
+
+/// Where programs go, and what there is to say about that.
++Destination = {
+    dir: str
+    note: str = ""
+}
+
+on_windows() : bool => host.sys_os_name() == "windows"
+
+home() : str! {
+    found = env_get("HOME") or env_get("USERPROFILE") or ""
+    ensure found != "" else { fail "HOME is not set; pass --bin-dir" }
+    path_slashes(found)
+}
+
+/// Is `dir` in `PATH`?
+is_on_path(dir: str) : bool {
+    wanted = path_normalize(dir)
+    for split(env_get("PATH") or "", on_windows() ? ";" : ":") {
+        if it != "" && path_normalize(path_slashes(it)) == wanted { return true }
+    }
+    false
+}
+
+/// The directory for programs. It exists afterwards, and new terminals find what is in it if nobody has
+/// chosen another one.
++destination(asked: str) : Destination! {
+    wanted = asked != "" ? asked : path_slashes(env_get("SUPER_INSTALL_DIR") or "")
+    if wanted != "" {
+        fs_mkdir_all(wanted) or err { fail err }
+        return Destination{dir: wanted, note: is_on_path(wanted) ? "" : "note: {wanted} is not on PATH"}
+    }
+    at_home = home() or err { fail err }
+    for [".local/bin", "bin", ".cargo/bin"] {
+        dir = path_join(at_home, it)
+        if !is_on_path(dir) { continue }
+        fs_mkdir_all(dir) or err { fail err }
+        return Destination{dir}
+    }
+    dir = path_join(at_home, ".local/bin")
+    fs_mkdir_all(dir) or err { fail err }
+    Destination{dir, note: put_on_path(dir, at_home) or err { fail err }}
+}
+
+/// Adds `dir` to the `PATH` of new terminals.
+put_on_path(dir: str, at_home: str) : str! {
+    if on_windows() {
+        quoted = replace(replace(dir, "/", "\\"), "'", "''")
+        script = [
+            "$dir = '{quoted}'", "$user = [Environment]::GetEnvironmentVariable('Path', 'User')", "if (-not $user) \{ $user = '' }",
+            "$parts = $user -split ';' | Where-Object \{ $_ -and ($_.TrimEnd('\\') -ine $dir.TrimEnd('\\')) }",
+            "$next = (@($dir) + $parts) -join ';'", "[Environment]::SetEnvironmentVariable('Path', $next, 'User')",
+        ].join("; ")
+        done = proc_run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script]) or err { fail "powershell: {err}" }
+        ensure proc_ok(done) else { fail "could not add {dir} to the user Path" }
+        return "added {dir} to the user Path. Open a new terminal to run installed programs"
+    }
+    shell = path_basename(env_get("SHELL") or "sh")
+    files = profiles(shell).map(path_join(at_home, it))
+    for files {
+        before = fs_read_str(it) or ""
+        after = with_block(before, block_for(dir, at_home, shell))
+        if after == before { continue }
+        fs_mkdir_all(path_dirname(it)) or err { fail err }
+        fs_write_str(it, after) or err { fail err }
+    }
+    places = files.join(", ")
+    "added {dir} to PATH via {places}. Open a new terminal to run installed programs"
+}
+
+/// The files that a shell reads when it starts.
+profiles(shell: str) : [str] {
+    when shell {
+        "zsh" => [".zshenv"]
+        "bash" => [".bashrc", ".profile"]
+        "fish" => [".config/fish/config.fish"]
+        "nu" | "nushell" => [".config/nushell/env.nu"]
+        else => [".profile"]
+    }
+}
+
+/// What such a file has to say.
+block_for(dir: str, at_home: str, shell: str) : str {
+    is_below = starts_with(dir, at_home + "/")
+    below = is_below ? byte_slice(dir, byte_len(at_home) + 1, byte_len(dir)) : ""
+    shown = is_below ? "$HOME/{below}" : dir
+    lines = when shell {
+        "fish" => ["fish_add_path -g {shown}"]
+        "nu" | "nushell" => ["$env.PATH = ($env.PATH | prepend " + (is_below ? "$\"($env.HOME)/{below}\"" : "\"{dir}\"") + ")"]
+        else => ["case \":$PATH:\" in", "  *\":{shown}:\"*) ;;", "  *) export PATH=\"{shown}:$PATH\" ;;", "esac"]
+    }
+    ([BEGIN] + lines + [END]).join(NL) + NL
+}
+
+/// `text` with `block` in place of an earlier one, or at its end.
+with_block(text: str, block: str) : str {
+    parts = split(text, BEGIN)
+    if len(parts) > 1 && contains(parts[1], END) {
+        rest = parts.skip(1).join(BEGIN)
+        after = trim_lines(split(rest, END).skip(1).join(END))
+        if after == "" { return parts[0] + block }
+        return parts[0] + block + NL + after + (ends_with(after, NL) ? "" : NL)
+    }
+    gap = text == "" || ends_with(text, NL + NL) ? "" : (ends_with(text, NL) ? NL : NL + NL)
+    text + gap + block
+}
+
+/// `text` without empty lines at its beginning.
+trim_lines(text: str) : str {
+    at = 0
+    while at < byte_len(text) && contains("\r\n", byte_slice(text, at, at + 1)) { at += 1 }
+    byte_slice(text, at, byte_len(text))
+}
+
+list_path() : str! {
+    chosen = env_get("SUPER_DATA_DIR") or ""
+    if chosen != "" { return path_join(path_slashes(chosen), "installed.toml") }
+    shared = env_get("XDG_DATA_HOME") or ""
+    if shared == "" && on_windows() { shared = env_get("LOCALAPPDATA") or "" }
+    if shared != "" { return path_join(path_slashes(shared), "super/installed.toml") }
+    path_join(home() or err { fail err }, ".local/share/super/installed.toml")
+}
+
+/// What is installed, by name.
++installed() : [Installed]! {
+    path = list_path() or err { fail err }
+    if !fs_is_file(path) { return [] }
+    doc = toml_parse(fs_read_str(path) or err { fail err }) or err { fail "parse {path}: {err}" }
+    found: [Installed] = []
+    for 0..doc.table_count("installed") {
+        at = "installed.{it}."
+        text = |key| => doc.get_str(at + key) or ""
+        @found.push(Installed{name: text("name"), version: text("version"), bin: path_slashes(text("bin")), root: path_slashes(text("root"))})
+    }
+    found.sorted_by(|a, b| => a.name < b.name)
+}
+
+remember(rows: [Installed]) : bool! {
+    path = list_path() or err { fail err }
+    fs_mkdir_all(path_dirname(path)) or err { fail err }
+    entries = rows.sorted_by(|a, b| => a.name < b.name).map(|row| => [
+        "[[installed]]", "name = {toml_quote(row.name)}", "version = {toml_quote(row.version)}", "bin = {toml_quote(row.bin)}",
+        "root = {toml_quote(row.root)}", "profile = \"release\"", "",
+    ].join(NL))
+    fs_write_str(path, len(entries) == 0 ? "installed = []{NL}" : entries.join(NL)) or err { fail err }
+    true
+}
+
+/// Puts the program `built` of the Pod in `root` into the directory `dir`. Gives its path there.
++put_in(root: str, built: str, dir: str, forced: bool) : str! {
+    pod = pod_in(root) or err { fail err }
+    name = pod.name
+    plain = name != "" && name != "." && name != ".."
+    for 0..byte_len(name) {
+        letter = byte_slice(name, it, it + 1)
+        if !is_ascii_alnum(letter) && !contains("-_.", letter) { plain = false }
+    }
+    ensure plain else { fail "package name `{name}` cannot be an executable name" }
+    target = path_join(dir, name + (on_windows() ? ".exe" : ""))
+    rows = installed() or err { fail err }
+    mine = rows.keep(it.name == name)
+    ensure !fs_exists(target) || len(mine) > 0 || forced else {
+        fail "{target} exists and was not installed by super. Pass --force to replace it"
+    }
+    for mine {
+        if it.bin != target && fs_is_file(it.bin) { fs_remove(it.bin) or err { fail err } }
+    }
+    // A running program keeps the file that it was started from.
+    fresh = path_join(dir, ".{path_basename(target)}.super-tmp")
+    fs_copy(built, fresh) or err { fail err }
+    if fs_exists(target) { fs_remove(target) or err { fail err } }
+    fs_rename(fresh, target) or err {
+        why = "{err}"
+        _ = fs_remove(fresh)
+        fail why
+    }
+    version = pod.version != "" ? pod.version : "0.0.0"
+    _ = remember(rows.keep(it.name != name) + [Installed{name, version, bin: target, root}]) or err { fail err }
+    target
+}
+
+/// Removes the program `name`. Gives its path.
++taken_out(name: str) : str! {
+    rows = installed() or err { fail err }
+    mine = rows.keep(it.name == name)
+    ensure len(mine) > 0 else { fail "`{name}` is not installed by super. `super list` shows installed programs" }
+    if fs_is_file(mine[0].bin) { fs_remove(mine[0].bin) or err { fail err } }
+    _ = remember(rows.keep(it.name != name)) or err { fail err }
+    mine[0].bin
+}
+
+/// Where the program `name` is.
++found_at(name: str) : str! {
+    mine = (installed() or err { fail err }).keep(it.name == name)
+    ensure len(mine) > 0 else { fail "`{name}` is not installed" }
+    ensure fs_is_file(mine[0].bin) else {
+        fail "`{name}` is recorded at {mine[0].bin} but the file is missing. Run `super install` again"
+    }
+    mine[0].bin
+}
+
+test "the block in a profile" {
+    block = block_for("/home/a/.local/bin", "/home/a", "zsh")
+    assert_eq(block, "{BEGIN}\ncase \":$PATH:\" in\n  *\":$HOME/.local/bin:\"*) ;;\n  *) export PATH=\"$HOME/.local/bin:$PATH\" ;;\nesac\n{END}\n")
+    assert_eq(with_block("", block), block)
+    assert_eq(with_block("x=1", block), "x=1\n\n" + block)
+    for before in ["x=1\n", "x=1\n\n"] { assert_eq(with_block(before, block), "x=1\n\n" + block) }
+    // Once more changes nothing, and what follows stays.
+    assert_eq(with_block("x=1\n\n" + block, block), "x=1\n\n" + block)
+    assert_eq(with_block("a\n" + block + "\nb", block), "a\n" + block + "\nb\n")
+    assert_eq(block_for("/opt/b", "/home/a", "fish"), "{BEGIN}\nfish_add_path -g /opt/b\n{END}\n")
+    assert_eq(block_for("/home/a/bin", "/home/a", "nu"), "{BEGIN}\n$env.PATH = ($env.PATH | prepend $\"($env.HOME)/bin\")\n{END}\n")
+}

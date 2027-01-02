@@ -1,0 +1,318 @@
+//! std.db.clickhouse — ClickHouse client over the server's HTTP interface
+//!
+//! Import with:
+//!   use std.db.clickhouse
+//!
+//!   db = ClickHouse.open("http://app:secret@localhost:8123/default") or err { return print(err) }
+//!   db.exec("CREATE TABLE hits (day Date, page String, n UInt64) ENGINE = MergeTree ORDER BY day") or err { return print(err) }
+//!   db.insert("hits", ["day", "page", "n"], [["2026-01-01", "/", 3], ["2026-01-02", "/docs", 5]]) or err { return print(err) }
+//!   rows = db.query(r"SELECT page, sum(n) AS n FROM hits WHERE day >= {day:Date} GROUP BY page", {day: "2026-01-01"}) or err { return print(err) }
+//!   for rows { print("{it.page} {it.n}") }
+//!
+//! Parameters are written `{name:Type}` in the SQL and bound on the server, never pasted into it. Raw
+//! strings (`r"…"`) keep Super from reading the braces as interpolation. Pass `{}` when there are none.
+//!
+//! NULL is `none`; integers up to 64 bits, floats, booleans, arrays, tuples and maps arrive as Super
+//! values; decimals, dates, UUIDs and integers beyond `i64` as the server's exact text.
+//!
+//! Every statement is an HTTP request of its own, so a `ClickHouse` can be shared by any number of
+//! tasks, and session features (temporary tables, `SET`) do not carry over; use `SETTINGS` in the
+//! statement. Results are read whole, up to `max_bytes`. With `https://` the certificate is verified.
+
+use sql
+use std.core.collections
+use std.core.str
+use std.fmt.json
+use std.net.http
+use std.sys.env
+
+/// Port of the HTTP interface without TLS, when the url names none.
++CLICKHOUSE_PORT = 8123
+/// Port of the HTTP interface with TLS.
++CLICKHOUSE_TLS_PORT = 8443
+
+/// The failure of `query_one` and `value` when the query answers no row.
++CLICKHOUSE_NO_ROW = "clickhouse: no row"
+
+/// A server, a login and a database.
++ClickHouse = {
+    /// `http://host:port`.
+    base: str = ""
+    user: str = "default"
+    password: str = ""
+    database: str = "default"
+    timeout_ms: i64 = 60000
+    /// The longest reply that is accepted.
+    max_bytes: i64 = 268435456
+
+    /// Read `http://user:password@host:port/database` (or `https://`) without connecting.
+    parse(url: str) : ClickHouse! {
+        u = host.sys_db_url(url, "http,https") or err { fail "clickhouse: {err}" }
+        port = u.port > 0 ? u.port : (u.scheme == "https" ? CLICKHOUSE_TLS_PORT : CLICKHOUSE_PORT)
+        name = contains(u.host, ":") ? "[{u.host}]" : u.host
+        db = ClickHouse.{base: "{u.scheme}://{name}:{port}", password: u.password}
+        if u.user != "" { db.user = u.user }
+        if u.db != "" { db.database = u.db }
+        db
+    }
+
+    /// `parse`, then check that the server answers and accepts the login.
+    open(url: str) : ClickHouse! {
+        db = ClickHouse.parse(url) or err { fail err }
+        db.value("SELECT 1", {}) or err { fail err }
+        db
+    }
+
+    /// Run one statement that answers no rows.
+    exec(self, statement: str) : bool! {
+        self.send(statement, {}, "") or err { fail err }
+        true
+    }
+
+    /// `exec` with parameters.
+    run(self, statement: str, params: _) : bool! {
+        self.send(statement, params, "") or err { fail err }
+        true
+    }
+
+    /// Every row, as an array of maps. The statement must not name a FORMAT.
+    query(self, sql: str, params: _) : _! {
+        body = self.send(sql, params, "JSONCompact") or err { fail err }
+        host.sys_clickhouse_query(body)
+    }
+
+    /// Every row decoded as the struct `t`: `users = db.query(User, "SELECT id, name FROM users", {})`.
+    /// A field without a column keeps its default; a column that does not fit fails with its
+    /// place, like `row 3.age: expected i64, found str`.
+    query(self, t: type, sql: str, params: _) : _! {
+        rows = self.query(sql, params) or err { fail err }
+        sql_decode_rows(t, rows)
+    }
+
+    /// The first row. Fails with `CLICKHOUSE_NO_ROW` when there is none.
+    query_one(self, sql: str, params: _) : _! {
+        rows = self.query(sql, params) or err { fail err }
+        sql_first(rows, CLICKHOUSE_NO_ROW)
+    }
+
+    /// The first row decoded as the struct `t`:
+    /// `user = db.query_one(User, "SELECT * FROM users WHERE id = …", …) or return none`.
+    query_one(self, t: type, sql: str, params: _) : t! {
+        row = self.query_one(sql, params) or err { fail err }
+        t(row, "")
+    }
+
+    /// The first column of the first row.
+    value(self, sql: str, params: _) : _! {
+        t = self.table(sql, params) or err { fail err }
+        sql_first_value(t.rows, CLICKHOUSE_NO_ROW)
+    }
+
+    /// `{cols, rows}` with rows as arrays: keeps column order.
+    table(self, sql: str, params: _) : _! {
+        body = self.send(sql, params, "JSONCompact") or err { fail err }
+        host.sys_clickhouse_table(body)
+    }
+
+    /// Insert `rows` (arrays in the order of `cols`) in one request; answers how many. ClickHouse
+    /// wants few large inserts, not many small ones. One request inserts all its rows or none, as
+    /// long as they fit one block (`max_insert_block_size`, about a million rows) and one partition.
+    insert(self, table: str, cols: _, rows: _) : i64! {
+        ensure len(rows) > 0 else { return 0 }
+        names = sql_join(cols.map(sql_ident(it)), ", ")
+        body = str_builder(4096)
+        @body.lit("INSERT INTO {sql_ident_path(table)} ({names}) FORMAT JSONCompactEachRow\n")
+        for rows {
+            @body.lit(host.sys_json_encode(it))
+            @body.lit("\n")
+        }
+        self.send(@body.finish(), {}, "") or err { fail err }
+        len(rows)
+    }
+
+    /// Tables of the database, sorted.
+    tables(self) : _! {
+        rows = self.query("SELECT name FROM system.tables WHERE database = currentDatabase() ORDER BY name", {}) or err { fail err }
+        rows.map(it.name)
+    }
+
+    /// Columns of `table` in order: `{name, kind, required, key}`, `key` for those of the primary
+    /// key. Empty for an unknown table.
+    columns(self, table: str) : _! {
+        rows = self.query(r"SELECT name, type, is_in_primary_key AS part FROM system.columns WHERE database = currentDatabase() AND table = {t:String} ORDER BY position", {t: table}) or err { fail err }
+        rows.map({name: it.name, kind: it.type, required: !contains(it.type, "Nullable("), key: it.part == 1})
+    }
+
+    /// The request that carries `statement`: `{url, headers}`; the statement is the body.
+    request(self, params: _, format: str) : _! {
+        // The server finishes the query before it answers, so a late failure is not a 200.
+        pairs = ["database", self.database, "wait_end_of_query", "1", "output_format_json_quote_64bit_integers", "1",
+            "output_format_json_quote_decimals", "1", "output_format_json_quote_denormals", "1"]
+        if format != "" { pairs = arr_push(arr_push(pairs, "default_format"), format) }
+        for host.sys_clickhouse_params(params) or err { fail err } { pairs = arr_push(pairs, it) }
+        out = {url: "{self.base}/?{build_query(pairs)}", headers: ["X-ClickHouse-User", self.user, "X-ClickHouse-Key", self.password, "Content-Type", "text/plain; charset=utf-8"]}
+        out
+    }
+
+    -send(self, statement: str, params: _, format: str) : str! {
+        req = self.request(params, format) or err { fail err }
+        web = Client.new()
+        web.timeout_ms = self.timeout_ms
+        web.max_body_bytes = self.max_bytes
+        web.max_redirects = 0
+        web.tls_enabled = starts_with(self.base, "https://")
+        web.reuse = false
+        res = @web.fetch("POST", req.url, req.headers, statement) or err { fail "clickhouse: {err}" }
+        ensure res.status == 200 else { fail clickhouse_error(res.status, res.body) }
+        res.body
+    }
+}
+
+/// The server's `Code: 62. DB::Exception: message (NAME) (version …)` as `clickhouse: 62: message (NAME)`.
+clickhouse_error(status: i64, body: str) : str {
+    // A reply in JSON carries the message in a field of its own.
+    reply = trim(starts_with(body, "{") ? (json_get_str(body, "exception") or body) : body)
+    ensure starts_with(reply, "Code: ") else { return "clickhouse: HTTP {status}: {truncate(reply, 300)}" }
+    // The kind is `Exception` or a special one, such as `NetException`.
+    parts = str_cut(strip_prefix(reply, "Code: "), ". DB::")
+    what = str_cut(parts.tail, ": ").tail
+    version = find_last(what, " (version ")
+    "clickhouse: {parts.head}: {what[0..(version < 0 ? char_count(what) : version)]}"
+}
+
+// --- tests ----------------------------------------------------------------------------------------
+//
+// The live tests need a server: SUPER_TEST_CLICKHOUSE_URL=http://user:password@host:port/database.
+
+/// The server without table `name`, or `none` without one to test on.
+live(name: str) : ClickHouse? {
+    url = env_get_or("SUPER_TEST_CLICKHOUSE_URL", "")
+    ensure url != "" else {
+        print("skipped (set SUPER_TEST_CLICKHOUSE_URL): clickhouse {name}")
+        return none
+    }
+    db = ClickHouse.open(url) or err { panic "{err}" }
+    db.exec("DROP TABLE IF EXISTS super_{name}") or err { panic "{err}" }
+    db
+}
+
+test "urls and requests" {
+    db = ClickHouse.parse("https://app:p%40ss@ch.local/stats") or err { panic "{err}" }
+    assert_eq(db.base, "https://ch.local:8443")
+    assert_eq(db.user, "app")
+    assert_eq(db.password, "p@ss")
+    assert_eq(db.database, "stats")
+    req = db.request({n: 7, s: "a b&c"}, "JSONCompact") or err { panic "{err}" }
+    #assert(starts_with(req.url, "https://ch.local:8443/?database=stats&"))
+    #assert(contains(req.url, "param_n=7"))
+    #assert(!contains(req.url, "a b&c"))
+    #assert(!contains(req.url, "p@ss") && !contains(req.url, "p%40ss"))
+    plain = ClickHouse.parse("http://localhost") or err { panic "{err}" }
+    assert_eq(plain.base, "http://localhost:8123")
+    assert_eq(plain.database, "default")
+    #assert_err(ClickHouse.parse("clickhouse://localhost"))
+}
+
+test "server errors keep their code" {
+    assert_eq(clickhouse_error(404, "Code: 60. DB::Exception: Table default.x does not exist. (UNKNOWN_TABLE) (version 25.8.1.1 (official build))\n"), "clickhouse: 60: Table default.x does not exist. (UNKNOWN_TABLE)")
+    assert_eq(clickhouse_error(500, "Code: 210. DB::NetException: Connection refused (h:9000). (NETWORK_ERROR) (version 25.8.1.1)"), "clickhouse: 210: Connection refused (h:9000). (NETWORK_ERROR)")
+    assert_eq(clickhouse_error(502, "Bad Gateway"), "clickhouse: HTTP 502: Bad Gateway")
+    why = ""
+    ClickHouse.open("http://127.0.0.1:1") or err { why = "{err}" }
+    #assert(starts_with(why, "clickhouse: "))
+}
+
+test "live: values make the round trip" {
+    db = live("types") or none
+    ensure db != none else { return }
+    db.exec("CREATE TABLE super_types (id UInt64, big UInt64, name String, note Nullable(String), x Float64, ok Bool, tags Array(String), m Map(String, Int64), price Decimal(18, 4), day Date) ENGINE = MergeTree ORDER BY id") or err { panic "{err}" }
+    evil = "'); DROP TABLE super_types; -- \\ \" \t\n 日本 ☕"
+    n = db.insert("super_types", ["id", "big", "name", "note", "x", "ok", "tags", "m", "price", "day"],
+        [[1, "18446744073709551615", evil, none, 1.1, true, ["a'b", "c\\d"], {k: 9007199254740993}, "12.3400", "2026-12-23"]]) or err { panic "{err}" }
+    assert_eq(n, 1)
+    row = db.query_one(r"SELECT * FROM super_types WHERE name = {name:String}", {name: evil}) or err { panic "{err}" }
+    assert_eq(row.id, 1)
+    assert_eq(row.big, "18446744073709551615")
+    assert_eq(row.name, evil)
+    #assert(row.note == none)
+    assert_eq(row.x, 1.1)
+    assert_eq(row.ok, true)
+    assert_eq(row.tags, ["a'b", "c\\d"])
+    m = row.m
+    assert_eq(m["k"], 9007199254740993)
+    assert_eq(row.price, "12.34")
+    assert_eq(row.day, "2026-12-23")
+    assert_eq(db.value(r"SELECT count() FROM super_types WHERE has({all:Array(String)}, tags[1])", {all: ["x", "a'b"]}) or -1, 1)
+    #assert((db.value(r"SELECT {v:Nullable(Int64)}", {v: none}) or none) == none)
+    assert_eq(db.value(r"SELECT {v:Int64}", {v: -9223372036854775807 - 1}) or 0, -9223372036854775807 - 1)
+    db.run(r"ALTER TABLE super_types UPDATE note = {s:String} WHERE id = 1 SETTINGS mutations_sync = 1", {s: evil}) or err { panic "{err}" }
+    assert_eq(db.value("SELECT note FROM super_types", {}) or "", evil)
+    cols = db.columns("super_types") or err { panic "{err}" }
+    first = cols[0]
+    #assert(first.name == "id" && first.kind == "UInt64" && first.key && first.required)
+    #assert(!cols[3].required && !cols[3].key)
+    #assert(len((db.tables() or []).keep(it == "super_types")) == 1)
+    why = ""
+    db.query_one("SELECT * FROM super_types WHERE id = 5", {}) or err { why = "{err}" }
+    assert_eq(why, CLICKHOUSE_NO_ROW)
+    db.exec("DROP TABLE super_types") or err { panic "{err}" }
+}
+
+test "live: refused statements and logins are errors" {
+    db = live("errors") or none
+    ensure db != none else { return }
+    why = ""
+    db.query("SELEC 1", {}) or err { why = "{err}" }
+    #assert(starts_with(why, "clickhouse: 62: Syntax error"))
+    db.query("SELECT * FROM super_missing", {}) or err { why = "{err}" }
+    #assert(starts_with(why, "clickhouse: 60: "))
+    db.query(r"SELECT {n:Int64}", {n: "x"}) or err { why = "{err}" }
+    #assert(starts_with(why, "clickhouse: "))
+    // Fails after rows were produced: still an error, not a short result.
+    db.query("SELECT throwIf(number = 200000) FROM numbers(300000)", {}) or err { why = "{err}" }
+    #assert(starts_with(why, "clickhouse: 395: "))
+    other = db
+    other.password = "wrong"
+    other.query("SELECT 1", {}) or err { why = "{err}" }
+    // 516, or 194 for the user `default`.
+    #assert(contains(why, "Authentication failed"))
+}
+
+test "live: 100000 rows both ways, from many tasks" {
+    db = live("bulk") or none
+    ensure db != none else { return }
+    db.exec("CREATE TABLE super_bulk (id Int64, name String) ENGINE = MergeTree ORDER BY id") or err { panic "{err}" }
+    scope {
+        for 0..4 {
+            spawn {
+                from = it * 25000
+                rows = (0..25000).map([it, "row {it}"])
+                db.insert("super_bulk", ["id", "name"], rows.map([it[0] + from, it[1]])) or err { print("{err}") }
+            }
+        }
+    }
+    rows = db.query("SELECT id, name FROM super_bulk ORDER BY id", {}) or err { panic "{err}" }
+    assert_eq(len(rows), 100000)
+    last = rows[99999]
+    assert_eq(last.id, 99999)
+    db.exec("DROP TABLE super_bulk") or err { panic "{err}" }
+}
+
+ChItem = {
+    id: i64 = 0
+    sku: str = ""
+    note: str? = none
+    missing: i64 = 7
+}
+
+test "live: rows as structs" {
+    db = live("typed") or none
+    ensure db != none else { return }
+    items = db.query(ChItem, "SELECT * FROM (SELECT 1 AS id, 'a' AS sku, NULL AS note UNION ALL SELECT 2 AS id, 'b' AS sku, 'n' AS note) ORDER BY id", {}) or err { panic "{err}" }
+    assert_eq(items, [ChItem{id: 1, sku: "a"}, ChItem{id: 2, sku: "b", note: "n"}])
+    b = db.query_one(ChItem, "SELECT 2 AS id, 'b' AS sku", {}) or err { panic "{err}" }
+    assert_eq(b, ChItem{id: 2, sku: "b"})
+    why = ""
+    db.query(ChItem, "SELECT 'x' AS id", {}) or err { why = err }
+    assert_eq(why, "row 0.id: expected i64, found str")
+}

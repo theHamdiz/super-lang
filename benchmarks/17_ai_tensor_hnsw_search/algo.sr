@@ -1,0 +1,201 @@
+// 17_ai_tensor_hnsw_search - fixed-point (Q10) transformer blocks (causal attention, softmax, ReLU FFN, RMS norm) on
+// 12 sequences, then brute-force top-10 cosine search over 4096 unit vectors of 32 numbers. Integers only.
+use std.math.core
+
+MOD = 1000000007
+BIAS = 1099511627776
+D = 32
+T = 16
+FF = 64
+LAYERS = 2
+LAYER = 8192 // weights of a layer: four matrices of D x D, one of D x FF, one of FF x D
+SEQS = 12
+NV = 4096
+K = 10
+P = 2147483647
+PACK = 2 // vectors that share one row of numbers
+BITS = 32 // for each of them, so that every product of two vectors fits
+LANES = 32 // random numbers drawn side by side
+
+// a * b modulo P = 2^31 - 1: the bits above the 31st count once more from below.
+#inline
+mulmod(a: i64, b: i64) : i64 {
+    r = (a * b & P) + (a * b >> 31)
+    if r < (P) { r } else { r - P }
+}
+
+// The next LANES numbers, and the factor that leads to those after them.
+seed(@rng: [i64], s: i64) : i64 {
+    jump = 1
+    for l in 0..LANES {
+        s = mulmod(s, 48271)
+        rng[l] = s
+        jump = mulmod(jump, 48271)
+    }
+    jump
+}
+
+// Fills out[from..from + n] with numbers from -half to half. The remainder comes from a product, as vectors have
+// no division; it is exact below 2^31.
+#inline
+draw(@rng: [i64], jump: i64, @out: [i64], from: i64, n: i64, half: i64) {
+    size = 2 * half + 1
+    shift = 31
+    while 1 << (shift - 31) < size { shift += 1 }
+    inverse = (1 << shift) / size + 1
+    for block in 0..n / LANES {
+        at = from + block * LANES
+        for l in 0..LANES {
+            r = rng[l]
+            out[at + l] = r - (r * inverse >> shift) * size - half
+            rng[l] = mulmod(r, jump)
+        }
+    }
+}
+
+// The next term of the series for exp(-f / 1024): x * f / 1024 / k. The division by k is a product here, too.
+#inline
+term(x: i64, f: i64, k: i64) : i64 => (x * f >> 10) * (1048576 / k + 1) >> 20
+
+#inline
+exp_frac(f: i64) : i64 {
+    t1 = f
+    t2 = term(t1, f, 2)
+    t3 = term(t2, f, 3)
+    t4 = term(t3, f, 4)
+    t5 = term(t4, f, 5)
+    t6 = term(t5, f, 6)
+    1024 - t1 + t2 - t3 + t4 - t5 + t6
+}
+
+// y = x * w >> 10 for the T tokens of `x`; the weights begin at w[from].
+#inline
+matmul(x: [i64], w: [i64], from: i64, @y: [i64], din: i64, dout: i64) {
+    s = [0; FF]
+    for t in 0..T {
+        for o in 0..dout { s[o] = 0 }
+        for i in 0..din {
+            v, row = x[t * din + i], from + i * dout
+            for o in 0..dout { s[o] += v * w[row + o] }
+        }
+        at = t * dout
+        for o in 0..dout { y[at + o] = s[o] >> 10 }
+    }
+}
+
+// 1 / sqrt(ss) with 20 bits.
+#inline
+inverse_root(ss: i64) : i64 => (1 << 20) / (to_int(sqrt(ss * 1.0)) + 1)
+
+// h += o, then each token is divided by its root mean square.
+add_norm(@h: [i64], o: [i64]) {
+    for t in 0..T {
+        at, ss = t * D, 0
+        for d in 0..D {
+            v = h[at + d] + o[at + d]
+            h[at + d] = v
+            ss += v * v
+        }
+        inv = inverse_root(ss / D)
+        for d in 0..D { h[at + d] = h[at + d] * inv >> 10 }
+    }
+}
+
+block(w: [i64], layer: i64, @h: [i64], e1: i64) {
+    q, k, v = [0; T * D], [0; T * D], [0; T * D]
+    at, o, f = [0; T * D], [0; T * D], [0; T * FF]
+    score, share, mix = [0; T], [0; T], [0; D]
+    matmul(h, w, layer, @q, D, D)
+    matmul(h, w, layer + D * D, @k, D, D)
+    matmul(h, w, layer + 2 * D * D, @v, D, D)
+    for t in 0..T {
+        top = -1152921504606846976
+        for j in 0..t + 1 {
+            s = 0
+            for d in 0..D { s += q[t * D + d] * k[j * D + d] }
+            score[j] = s >> 13
+            top = i_max(top, s >> 13)
+        }
+        // share = exp((score - top) / 1024), without a branch, so that a row is worked out side by side
+        for j in 0..T { share[j] = exp_frac((top - score[j]) & 1023) }
+        for i in 0..15 {
+            for j in 0..T { share[j] = if i < (top - score[j]) >> 10 { share[j] * e1 >> 10 } else { share[j] } }
+        }
+        sum = 0
+        for j in 0..t + 1 {
+            if (top - score[j]) >> 10 >= 16 { share[j] = 0 }
+            sum += share[j]
+        }
+        for d in 0..D { mix[d] = 0 }
+        for j in 0..t + 1 {
+            p = share[j] * 1024 / sum
+            for d in 0..D { mix[d] += p * v[j * D + d] }
+        }
+        for d in 0..D { at[t * D + d] = mix[d] >> 10 }
+    }
+    matmul(at, w, layer + 3 * D * D, @o, D, D)
+    add_norm(@h, o)
+    matmul(h, w, layer + 4 * D * D, @f, D, FF)
+    for i in 0..T * FF { f[i] = if f[i] > 0 { f[i] } else { 0 } }
+    matmul(f, w, layer + 4 * D * D + D * FF, @o, FF, D)
+    add_norm(@h, o)
+}
+
+normalize(@v: [i64]) {
+    ss = 0
+    for d in 0..D { ss += v[d] * v[d] }
+    inv = inverse_root(ss)
+    for d in 0..D { v[d] = v[d] * inv >> 10 }
+}
+
++main() {
+    rng = [0; LANES]
+    jump = seed(@rng, 17017)
+    e1 = exp_frac(1024)
+    weights, db = [0; LAYERS * LAYER], [0; NV / PACK * D]
+    draw(@rng, jump, @weights, 0, LAYERS * LAYER, 128)
+    row = [0; D]
+    for i in 0..NV {
+        draw(@rng, jump, @row, 0, D, 1024)
+        normalize(@row)
+        at, shift = i / PACK * D, i % PACK * BITS
+        for d in 0..D { db[at + d] += row[d] << shift }
+    }
+    cs = 0
+    h, query = [0; T * D], [0; D]
+    top_s, top_i = [0; K], [0; K]
+    for 0..SEQS {
+        draw(@rng, jump, @h, 0, T * D, 1024)
+        for l in 0..LAYERS { block(weights, l * LAYER, @h, e1) }
+        for d in 0..D {
+            sum = 0
+            for t in 0..T { sum += h[t * D + d] }
+            query[d] = sum >> 4
+            cs = (cs * 131 + query[d] + BIAS) % MOD
+        }
+        normalize(@query)
+        for j in 0..K { top_s[j] = -BIAS }
+        scores = 0
+        for i in 0..NV {
+            if i % PACK == 0 {
+                at, scores = i / PACK * D, 0
+                for d in 0..D { scores += query[d] * db[at + d] }
+            }
+            sc = scores << (64 - BITS) >> (64 - BITS)
+            scores = (scores - sc) >> BITS
+            if sc > top_s[K - 1] {
+                p = K - 1
+                while p > 0 && top_s[p - 1] < sc {
+                    top_s[p], top_i[p] = top_s[p - 1], top_i[p - 1]
+                    p -= 1
+                }
+                top_s[p], top_i[p] = sc, i
+            }
+        }
+        for j in 0..K {
+            cs = (cs * 131 + top_i[j] + BIAS) % MOD
+            cs = (cs * 131 + top_s[j] + BIAS) % MOD
+        }
+    }
+    print("CHECKSUM={cs}")
+}

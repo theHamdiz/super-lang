@@ -1,0 +1,2559 @@
+//! Runs code while a program is compiled, over the syntax tree and with the meaning that the same
+//! code has when the program runs. What only exists then, such as parameters, `state`, tasks and
+//! the machine, is an error that says so.
+//!
+//! Numbers, text, lists, maps, ranges and durations are values of this compiler itself. The types
+//! below stand for all others.
+
+use std.core.str.{byte_find, byte_len, byte_slice, chr, replace, split, starts_with}
+use std.sys.fs.{fs_read_str}
+use checker
+use facts
+use lexer
+use program
+use pure
+use rewrite
+use text
+use token
+use tree
+use types
+use walk
+
+/// A value of a struct or a sum of the program.
++Made = {
+    type: i64
+    /// The number of its case, or -1.
+    at: i64 = -1
+    /// `Point` or `Shape.Box`.
+    label: str
+    /// The names of its parts, in the order in which the type declares them.
+    names: _
+    parts: _
+
+    slot(self, name: str) : i64 => self.names.index_of(name)
+}
+
+/// The result of `fail`.
++Failed = {
+    message: str
+}
+
+/// `'{ … }`, whose names mean what they do in the file `unit`.
++Quoted = {
+    code: Expr
+    unit: i64
+}
+
+/// A type of the program as a value, as in `User.fields`.
++TypeOf = {
+    id: i64
+    label: str
+}
+
+/// A function that is written where it is used, with the variables around it.
+Closure = {
+    expr: Expr
+    vars: _
+    unit: i64
+    /// Is it from a function that runs?
+    runs: bool
+}
+
+/// Functions of the program that share a name.
+Named = {
+    ids: _
+    name: str
+}
+
+/// The variables of a function that runs.
+Frame = {
+    vars: _ = {}
+    /// Array of `Hidden`: the names that blocks, loops and patterns have declared.
+    declared: _ = []
+}
+
+/// What a name meant before it was declared again.
+Hidden = {
+    name: str
+    was_there: bool
+    value: _
+}
+
+/// One step from a value to a part of it.
+Step = {
+    is_field: bool
+    key: _
+}
+
+/// Where a value is kept: a variable, and the way from there. Indexes are worked out.
+Place = {
+    name: str
+    /// Array of `Step`.
+    steps: _ = []
+    expr: Expr
+}
+
+/// What is done to a value where it is kept.
+Change = {
+    Store(value: _)
+    Push(value: _)
+    Append(text: str)
+}
+
+/// The values for a call. Where a place was given with `@`, `places` has it.
+Given = {
+    values: _ = []
+    places: _ = []
+}
+
+/// A compile-time name of the function that is expanded. With `is_hidden` it means something when
+/// the program runs.
++Staged = {
+    name: str
+    is_hidden: bool
+    value: _
+}
+
+/// How code goes on.
+Flow = {
+    On
+    Break
+    Continue
+    Return
+    Fail
+    /// Something is wrong, and `trouble` says what.
+    Stop
+}
+
+/// More steps than any table needs, and few enough to notice a loop that never ends.
+MOST_STEPS = 20000000
+MOST_CALLS = 1000
+/// What lies deeper in a value is shown as `...`.
+DEEPEST = 32
+
+/// What values are called in messages.
+KINDS = {
+    "none": "`none`", bool: "a `bool`", i64: "a whole number", f64: "a float", duration: "a duration", str: "text"
+    array: "an array", range: "an array", map: "a map", made: "a struct", failed: "an error", code: "code"
+    "type": "a type", function: "a function"
+}
+
+/// The method behind an operator, and the trait that has it.
+OPERATORS = {"+": ["Add", "add"], "-": ["Sub", "sub"], "*": ["Mul", "mul"], "/": ["Div", "div"], "%": ["Rem", "rem"]}
+
+/// Operations on lists that take each element, with the number of their arguments.
+PIPELINES = {
+    all: 1, any: 1, group_by: 1, keep: 1, map: 1, max: 0, mean: 0, min: 0, product: 0, reduce: 2, sum: 0, variance: 0
+}
+
+ONLY_RUNNING = "tasks and channels only exist when the program runs"
+
+/// Runs code of `program`. As a `Rewrite` it fills what is known into quoted code.
++Engine: Rewrite = {
+    program: Program
+    notes: Notes
+    /// What the checker says about the program as the last round left it.
+    late: Notes? = none
+    /// Functions with compile-time code as the last round left them, by number.
+    ready: _ = {}
+    /// Module values that are known, by number; those being worked out, and those that failed.
+    values: _ = {}
+    pending: _ = {}
+    broken: _ = {}
+    /// Array of `Staged`, the innermost last.
+    staged: _ = []
+    /// The function whose body is being expanded.
+    expanding: i64 = -1
+    /// The names that stand for a type of the caller in it.
+    open: _ = []
+    /// The first of them, or of the constants of types, that its code asks for while compiling.
+    asked: str = ""
+    /// Did a function run that has compile-time code of its own?
+    unsure: bool = false
+    /// The type that is declared for the place of the code that runs.
+    goal: TypeExpr? = none
+
+    /// The file of the code that runs, and what is known about it.
+    unit: i64 = 0
+    /// Does it stand in a function that runs?
+    runs: bool = false
+    names: _ = {}
+    demands: _ = {}
+    callees: _ = {}
+    kinds: _ = {}
+    stepping: _ = {}
+    /// The expression that is the body of a step like `it > 3`.
+    step: str = ""
+
+    frames: _ = []
+    flow: Flow = Flow.On
+    /// What `return` or `fail` gives.
+    result: _ = none
+    trouble: Trouble? = none
+    steps: i64 = 0
+    calls: i64 = 0
+    /// Does quoted code stay code here? In other functions it runs where it is put.
+    keeps_code: bool = true
+    /// What the `@` parameters of the last call hold at its end.
+    left: _ = []
+    /// Names that quoted code has declared itself.
+    bound: _ = {}
+    /// The last number of a place that is new, and of a quoted piece of code.
+    marks: i64 = 0
+    copies: i64 = 0
+
+    // --- from outside ---
+
+    enter(@self, unit: i64) { @self.go_to(unit, false) }
+
+    /// Goes to the file `unit`. Functions that run go by what is known about the program without compile-time
+    /// code, once there is one.
+    go_to(@self, unit: i64, runs: bool) {
+        self.unit = unit
+        self.runs = runs
+        self.names = self.program.units[unit].scope
+        notes = runs ? self.late or self.notes : self.notes
+        self.demands = notes.demands[unit]
+        self.callees = notes.callees[unit]
+        self.kinds = notes.kinds[unit]
+        self.stepping = notes.steps[unit]
+    }
+
+    /// The value of `expr`, which stands outside of all functions that run. What is wrong is reported,
+    /// and gives `none`.
+    run(@self, expr: Expr) : _ {
+        @self.begin()
+        value = @self.eval(expr)
+        @self.finished(value, expr)
+    }
+
+    begin(@self) {
+        @self.frames.push(Frame{})
+        self.steps = 0
+        self.calls = 0
+        self.flow = Flow.On
+        self.keeps_code = true
+    }
+
+    finished(@self, value: _, at: Expr) : _ {
+        @self.frames.pop()
+        flow = self.flow
+        self.flow = Flow.On
+        when flow {
+            Flow.On => { return value }
+            Flow.Return => { return self.result }
+            Flow.Fail => @self.report(at, "this failed: {self.result}")
+            Flow.Stop => {
+                trouble = self.trouble
+                if trouble != none { @self.program.troubles.push(trouble) }
+                self.trouble = none
+            }
+            else => @self.report(at, "there is no loop around this")
+        }
+        none
+    }
+
+    /// The elements that the `#for` loop `walk` goes through, or none.
+    run_items(@self, items: Expr) : _ {
+        @self.begin()
+        value = @self.eval(items)
+        list = @self.elements(value, items)
+        @self.finished(list, items)
+    }
+
+    /// The value of the constant `id`.
+    run_value(@self, id: i64, at: Expr) : _ {
+        @self.begin()
+        value = @self.value_of(id, at)
+        @self.finished(value, at)
+    }
+
+    /// Runs `#{ … }`. Gives its variables.
+    run_open(@self, body: Block, at: Expr) : _ {
+        @self.begin()
+        @self.open_block(body)
+        vars = self.frames[len(self.frames) - 1].vars
+        @self.finished(none, at)
+        vars
+    }
+
+    /// `name(args)` with the values of the arguments.
+    run_call(@self, ids: _, name: str, args: _, at: Expr) : _ {
+        @self.begin()
+        values = @self.eval_all(args)
+        value = @self.apply(Named{ids, name}, values, at)
+        @self.finished(value, at)
+    }
+
+    /// Code with `value` as its result, or none if there is none, which is reported.
+    code_for(@self, value: _, at: Expr) : Expr? {
+        @self.begin()
+        code = @self.literal(value, at)
+        @self.finished(code, at)
+    }
+
+    /// Is the value of `expr` known here? Nothing is reported.
+    is_known(@self, expr: Expr) : bool {
+        @self.begin()
+        @self.eval(expr)
+        @self.frames.pop()
+        is_known = self.flow == Flow.On
+        self.flow = Flow.On
+        self.trouble = none
+        is_known
+    }
+
+    report(@self, at: Expr, message: str) { @self.program.report(self.unit, at.lo, at.hi, message) }
+
+    // --- the course of things ---
+
+    /// Something is wrong at `at`: nothing goes on. Gives `none`.
+    problem(@self, at: Expr, message: str) : _ {
+        if self.flow == Flow.Stop { return none }
+        self.flow = Flow.Stop
+        self.trouble = Trouble{unit: self.unit, problem: Problem{lo: at.lo, hi: at.hi, message}}
+        none
+    }
+
+    spend(@self, steps: i64, at: Expr) {
+        self.steps += steps
+        if self.steps > MOST_STEPS { @self.problem(at, "this takes too long to work out while compiling") }
+    }
+
+    goes_on(self) : bool => self.flow == Flow.On
+
+    // --- variables ---
+
+    /// Between two runs there are no variables.
+    is_local(self, name: str) : bool => len(self.frames) > 0 && self.frames[len(self.frames) - 1].vars.has(name)
+
+    local(self, name: str) : _ => self.frames[len(self.frames) - 1].vars[name]
+
+    set_local(@self, name: str, value: _) { self.frames[len(self.frames) - 1].vars[name] = value }
+
+    /// `name` is another variable from here to the end of the block.
+    declare(@self, name: str, value: _) {
+        was_there = self.is_local(name)
+        @self.frames[len(self.frames) - 1].declared.push(Hidden{name, was_there, value: self.local(name)})
+        @self.set_local(name, value)
+    }
+
+    declared(self) : i64 => len(self.frames[len(self.frames) - 1].declared)
+
+    /// What was declared since then ends here.
+    leave(@self, since: i64) {
+        top = len(self.frames) - 1
+        while len(self.frames[top].declared) > since {
+            last = self.frames[top].declared[len(self.frames[top].declared) - 1]
+            @self.frames[top].declared.pop()
+            if last.was_there {
+                self.frames[top].vars[last.name] = last.value
+            } else {
+                @self.frames[top].vars.remove(last.name)
+            }
+        }
+    }
+
+    // --- names ---
+
+    /// The compile-time name `name` of the function that is expanded.
+    staged_called(self, name: str) : Staged? {
+        at = len(self.staged) - 1
+        while at >= 0 {
+            if self.staged[at].name == name { return self.staged[at] }
+            at -= 1
+        }
+        none
+    }
+
+    /// What the name `written` stands for.
+    meaning_of(@self, written: str, at: Expr) : _ {
+        if self.is_local(written) { return self.local(written) }
+        staged = self.staged_called(written)
+        if staged != none && !staged.is_hidden { return staged.value }
+        shown = unmarked(written)
+        meaning = self.names[written]
+        when meaning {
+            Meaning.Value { id } => { return @self.value_of(id, at) }
+            Meaning.Functions { ids } => { return Named{ids, name: written} }
+            else => {}
+        }
+        id = type_of(self.program.named(self.unit, written))
+        if id >= 0 { return TypeOf{id, label: self.program.types[id].name} }
+        if self.open.contains(shown) { return @self.left_open(shown) }
+        @self.problem(at, "the value of `{shown}` is only known when the program runs")
+    }
+
+    /// The value of the module value `id`.
+    value_of(@self, id: i64, at: Expr) : _ {
+        key = "{id}"
+        if self.values.has(key) { return self.values[key] }
+        if self.program.worked.has(key) { return self.program.worked[key] }
+        entry = self.program.values[id]
+        if entry.is_state { return @self.problem(at, "the value of `{entry.name}` is only known when the program runs") }
+        if self.broken.has(key) { return @self.silently() }
+        if self.pending.has(key) { return @self.problem(at, "the value of `{entry.name}` depends on itself") }
+        self.pending[key] = true
+        value = @self.apart(entry.unit, entry.value, entry.type)
+        @self.pending.remove(key)
+        if self.flow == Flow.Fail { @self.problem(at, "this failed: {self.result}") }
+        if self.goes_on() {
+            self.values[key] = value
+        } else {
+            self.broken[key] = true
+        }
+        value
+    }
+
+    /// Stops because of something that is reported already.
+    silently(@self) : _ {
+        self.flow = Flow.Stop
+        self.trouble = none
+        none
+    }
+
+    /// `expr` of the file `unit`, which knows none of the variables here.
+    apart(@self, unit: i64, expr: Expr, goal: TypeExpr?) : _ {
+        outer = [self.unit, self.goal, self.staged, self.keeps_code, self.runs]
+        self.goal = goal
+        self.staged = []
+        self.keeps_code = true
+        @self.frames.push(Frame{})
+        @self.enter(unit)
+        value = @self.eval(expr)
+        @self.frames.pop()
+        self.goal, self.staged, self.keeps_code = outer[1], outer[2], outer[3]
+        @self.go_to(outer[0], outer[4])
+        value
+    }
+
+    type_called(self, name: str) : i64 => type_of(self.program.named(self.unit, name))
+
+    /// What `module.name` stands for, if `module` is one.
+    member(self, module: str, name: str) : _ {
+        if module == "" || self.is_local(module) { return none }
+        when self.program.units[self.unit].spaces[module] {
+            Meaning.Unit { id } => self.program.units[id].exports[name]
+            else => none
+        }
+    }
+
+    /// The same as a value, or none if there is nothing to be had. `found` says which.
+    from_module(@self, meaning: _, name: str, at: Expr) : _ {
+        when meaning {
+            Meaning.Value { id } => @self.value_of(id, at)
+            Meaning.Functions { ids } => Named{ids, name}
+            Meaning.Type { id } => TypeOf{id, label: self.program.types[id].name}
+            else => @self.unknown(name, at)
+        }
+    }
+
+    unknown(@self, name: str, at: Expr) : _ {
+        if self.program.members.has(split(name, ".").last() or "") { return @self.left_open(name) }
+        @self.problem(at, "`{name}` is only known when the program runs")
+    }
+
+    /// It is no mistake to ask for `name`, but this compiler has no copy of a function for each type.
+    left_open(@self, name: str) : _ {
+        if self.asked == "" { self.asked = name }
+        @self.silently()
+    }
+
+    // --- expressions ---
+
+    eval(@self, expr: Expr) : _ {
+        @self.spend(1, expr)
+        if !self.goes_on() { return none }
+        key = place_key(expr)
+        if self.stepping.has(key) && self.step != key { return self.step_function(expr, key) }
+        value = @self.plainly(expr)
+        demand = self.demands[key]
+        if demand == none || !self.goes_on() { return value }
+        @self.fitted(value, demand, expr)
+    }
+
+    eval_all(@self, exprs: _) : _ {
+        found = []
+        for expr in exprs {
+            value = @self.eval(expr)
+            if !self.goes_on() { return found }
+            @found.push(value)
+        }
+        found
+    }
+
+    /// `it > 3` where a function of one value is expected.
+    step_function(self, expr: Expr, key: str) : _ {
+        any = TypeExpr{kind: TypeKind.Named("_"), lo: expr.lo, hi: expr.lo}
+        param = Param{changes: false, comptime: false, name: "it", type: any, lo: expr.lo, hi: expr.lo}
+        lambda = Expr{kind: ExprKind.Lambda([param], none, Body.Value(expr)), lo: expr.lo, hi: expr.hi}
+        vars = self.captured(Body.Value(expr))
+        vars["#step"] = key
+        Closure{expr: lambda, vars, unit: self.unit, runs: self.runs}
+    }
+
+    /// The value of `expr` itself, whatever its place makes of it.
+    plainly(@self, expr: Expr) : _ {
+        name = variable(expr)
+        if name != "" { return @self.meaning_of(name, expr) }
+        when expr.kind {
+            ExprKind.Int { value } => value
+            ExprKind.Float { text } => parse_number(text)
+            ExprKind.Bool { value } => value
+            ExprKind.Text { raw } => unescaped(raw)
+            ExprKind.Joined { parts } => @self.joined_text(parts)
+            ExprKind.Absent => none
+            ExprKind.Duration { value, unit } => lasting(@self.eval(value), unit)
+            ExprKind.Binary { op, left, right } => @self.binary(op, left, right, expr)
+            ExprKind.Unary { op, value } => @self.unary(op, value, expr)
+            ExprKind.Call { callee, args, fill } => @self.call(expr, callee, args, fill)
+            ExprKind.Method { base, name: method, args } => @self.method(expr, base, method, args, false)
+            ExprKind.Field { base, name: field } => @self.field(expr, base, field)
+            ExprKind.Index { base, at } => {
+                found = @self.eval_all([base, at])
+                if !self.goes_on() { return none }
+                @self.item(found[0], found[1], expr)
+            }
+            ExprKind.Slice { base, from, to } => {
+                found = @self.eval_all([base, from, to])
+                if !self.goes_on() { return none }
+                @self.sliced(found[0], found[1], found[2], expr)
+            }
+            ExprKind.Assign { op, place, value } => @self.assign(op, place, value, true)
+            ExprKind.Array { items } => @self.eval_all(items)
+            ExprKind.Repeat { value, count } => {
+                found = @self.eval_all([value, count])
+                if !self.goes_on() { return none }
+                @self.repeated(found[0], found[1], expr)
+            }
+            ExprKind.Choice { cond, yes, no } => {
+                chosen = @self.condition(cond) ? yes : no
+                self.goes_on() ? @self.eval(chosen) : none
+            }
+            ExprKind.Map { entries } => @self.map_of(entries)
+            ExprKind.Record { fields } => @self.record(fields)
+            ExprKind.Struct { module, name: type, fields } => {
+                if type == none { return @self.record(fields) }
+                id = module == none ? self.type_called(type) : type_of(self.member(module, type))
+                @self.built(id, fields, expr)
+            }
+            ExprKind.Inferred { fields } => {
+                id = self.kinds[place_key(expr)] or UNKNOWN
+                id >= 0 ? @self.built(id, fields, expr) : @self.record(fields)
+            }
+            ExprKind.Range { from, to } => {
+                found = @self.eval_all([from, to])
+                if !self.goes_on() { return none }
+                first = @self.whole(found[0], from)
+                last = @self.whole(found[1], to)
+                first..last
+            }
+            ExprKind.If { cond, yes, no } => {
+                if @self.condition(cond) { return @self.run_block(yes) }
+                no == none || !self.goes_on() ? none : @self.run_block(no)
+            }
+            ExprKind.ComptimeIf { cond, yes, no } => {
+                if @self.condition(cond) { return @self.run_block(yes) }
+                no == none || !self.goes_on() ? none : @self.run_block(no)
+            }
+            ExprKind.Block { block } => @self.run_block(block)
+            ExprKind.ComptimeBlock { body } => @self.run_block(body)
+            ExprKind.ComptimeFor { name: called, items, body } => @self.for_values(called, items, body)
+            ExprKind.Or { value, other } => {
+                first = @self.eval(value)
+                self.goes_on() && is_nothing(first) ? @self.eval(other) : first
+            }
+            ExprKind.OrErr { value, body } => @self.or_error(value, body)
+            ExprKind.Case { sum, name: case, args } => @self.case(expr, sum, case, args)
+            ExprKind.Applied { types, value } => @self.eval(self.applied(types, value))
+            ExprKind.Lambda { params: _, result: _, body } => Closure{expr, vars: self.captured(body), unit: self.unit, runs: self.runs}
+            ExprKind.Panic { message } => @self.stops(message, expr)
+            ExprKind.Embed { path } => @self.file(path, expr)
+            ExprKind.Quote { value } => @self.quoted(value)
+            ExprKind.Splice { value } => @self.put(@self.eval(value), expr)
+            ExprKind.ComptimeField { base, name: field } => {
+                value = @self.eval(base)
+                label = @self.field_name(field)
+                self.goes_on() ? @self.part(value, label, expr) : none
+            }
+            ExprKind.Macro { name: called, open: _, input: _ } => {
+                if called != "goal_type" { return @self.meaning_of(called, expr) }
+                goal = self.goal
+                goal == none ? @self.problem(expr, "nothing here says which type is expected") : unmarked_text(goal.text())
+            }
+            else => @self.problem(expr, ONLY_RUNNING)
+        }
+    }
+
+    joined_text(@self, parts: _) : str {
+        out = ""
+        for part in parts {
+            value = @self.eval(part)
+            if self.goes_on() { out += @self.shown(value, part) }
+        }
+        out
+    }
+
+    condition(@self, cond: Expr) : bool {
+        value = @self.eval(cond)
+        if !self.goes_on() { return false }
+        if what(value) == "bool" { return value }
+        @self.problem(cond, "a condition is `true` or `false`, not {named_kind(value)}")
+        false
+    }
+
+    whole(@self, value: _, at: Expr) : i64 {
+        number = counted(value)
+        if what(number) == "i64" { return number }
+        @self.problem(at, "expected a whole number, found {named_kind(value)}")
+        0
+    }
+
+    repeated(@self, value: _, count: _, at: Expr) : _ {
+        times = @self.whole(count, at)
+        if times < 0 || times > MOST_STEPS { return @self.problem(at, "an array cannot have {times} elements here") }
+        @self.spend(times, at)
+        self.goes_on() ? [value; times] : none
+    }
+
+    map_of(@self, entries: _) : _ {
+        found = {}
+        for entry in entries {
+            name = entry.name or ""
+            if entry.key != none {
+                key = @self.eval(entry.key or return none)
+                name = self.goes_on() ? @self.shown(key, entry.value) : ""
+            }
+            value = @self.eval(entry.value)
+            if !self.goes_on() { return none }
+            found[name] = value
+        }
+        found
+    }
+
+    record(@self, fields: _) : _ {
+        found = {}
+        for field in fields {
+            value = @self.eval(field.value)
+            if !self.goes_on() { return none }
+            found[field.name] = value
+        }
+        found
+    }
+
+    or_error(@self, value: Expr, body: Block) : _ {
+        found = @self.eval(value)
+        if !self.goes_on() || !is_nothing(found) { return found }
+        since = self.declared()
+        @self.declare("err", what(found) == "failed" ? found.message : "")
+        result = @self.run_block(body)
+        @self.leave(since)
+        result
+    }
+
+    stops(@self, message: Expr?, at: Expr) : _ {
+        if message == none { return @self.problem(at, "panic") }
+        value = @self.eval(message)
+        if !self.goes_on() { return none }
+        text = @self.message(value, at)
+        self.goes_on() ? @self.problem(at, text) : none
+    }
+
+    file(@self, path: str, at: Expr) : _ {
+        from = embedded_file(self.program.units[self.unit].path, path)
+        fs_read_str(from) or err { @self.problem(at, "cannot read `{from}`") }
+    }
+
+    /// The name that `(expr)` in `value.(expr)` gives.
+    field_name(@self, field: Expr) : str {
+        name = @self.eval(field)
+        if !self.goes_on() { return "" }
+        if what(name) == "str" { return name }
+        @self.problem(field, "a field is named by text, not by {named_kind(name)}")
+        ""
+    }
+
+    /// `value[types]`: an element of a variable, or types that decide nothing here.
+    applied(self, types: _, value: Expr) : Expr {
+        self.names_value(before_types(types, value)) ? element_of(types, value) : value
+    }
+
+    names_value(self, expr: Expr) : bool {
+        when expr.kind {
+            ExprKind.Name { name } => {
+                if self.is_local(name) || self.staged_called(name) != none { return true }
+                when self.names[name] {
+                    Meaning.Value { id: _ } => true
+                    else => false
+                }
+            }
+            ExprKind.Field { base, name } => {
+                when self.member(variable(base), name) {
+                    Meaning.Value { id: _ } => true
+                    Meaning.Type { id: _ } => false
+                    Meaning.Functions { ids: _ } => false
+                    else => self.names_value(base)
+                }
+            }
+            else => variable(expr) != "" || type_path(expr) == ""
+        }
+    }
+
+    // --- structs, sums and parts of values ---
+
+    /// The struct `id` with these fields, and with its defaults for the others.
+    built(@self, id: i64, fields: _, at: Expr) : _ {
+        if id < 0 { return @self.problem(at, "it is not known which struct this is") }
+        given = @self.record(fields)
+        if !self.goes_on() { return none }
+        entry = self.program.types[id]
+        parts = []
+        for field in entry.fields {
+            if given.has(field.name) {
+                @parts.push(given[field.name])
+            } else {
+                default = field.default
+                @parts.push(default == none ? none : @self.apart(entry.unit, default, field.type))
+            }
+            if !self.goes_on() { return none }
+        }
+        value = Made{type: id, label: entry.name, names: names_of(entry.fields), parts}
+        @self.without_end(value, at)
+    }
+
+    /// `value`, unless its end does something: only the running program knows when that is.
+    without_end(@self, value: Made, at: Expr) : _ {
+        if self.calls == 0 || self.own(value, "Drop", "drop") == none { return value }
+        name = self.program.types[value.type].name
+        @self.problem(at, "a `{name}` has a `drop`, which only runs in the program")
+    }
+
+    /// `Sum.Case(args)`, `Type.function(args)`, `module.NAME` or `Type.fields`.
+    case(@self, expr: Expr, sum: str, name: str, args: _) : _ {
+        if self.is_local(sum) {
+            base = Expr{kind: ExprKind.Name(sum), lo: expr.lo, hi: expr.lo + byte_len(sum)}
+            return len(args) == 0 ? @self.part(self.local(sum), name, expr) : @self.method(expr, base, name, args, false)
+        }
+        id = self.type_called(sum)
+        if id >= 0 { return @self.of_type(id, name, args, expr) }
+        meaning = self.member(sum, name)
+        when meaning {
+            Meaning.Functions { ids } => { return @self.call_one(ids, name, args, expr) }
+            else => {}
+        }
+        value = @self.from_module(meaning, sum + "." + name, expr)
+        if len(args) == 0 || !self.goes_on() { return value }
+        values = @self.eval_all(args)
+        self.goes_on() ? @self.apply(value, values, expr) : none
+    }
+
+    of_type(@self, id: i64, name: str, args: _, at: Expr) : _ {
+        entry = self.program.types[id]
+        place = entry.is_sum ? entry.position(name) : -1
+        if place < 0 {
+            ids = self.program.methods_of(id, name)
+            if len(ids) > 0 { return @self.call_one(ids, name, args, at) }
+            known = fact(self.program, id, name)
+            if known != none && len(args) == 0 { return known }
+            return @self.unknown("{entry.name}.{name}", at)
+        }
+        values = @self.eval_all(args)
+        if !self.goes_on() { return none }
+        fields = entry.cases[place].fields
+        if len(fields) != len(values) && len(values) > 0 {
+            return @self.problem(at, "`{entry.name}.{name}` takes {len(fields)} values, not {len(values)}")
+        }
+        names = []
+        if len(values) > 0 { for fields { @names.push(it[0]) } }
+        @self.without_end(Made{type: id, at: place, label: "{entry.name}.{name}", names, parts: values}, at)
+    }
+
+    field(@self, expr: Expr, base: Expr, name: str) : _ {
+        meaning = self.member(variable(base), name)
+        if meaning != none { return @self.from_module(meaning, name, expr) }
+        value = @self.eval(base)
+        self.goes_on() ? @self.part(value, name, expr) : none
+    }
+
+    /// `value.name`.
+    part(@self, value: _, name: str, at: Expr) : _ {
+        when what(value) {
+            "made" => {
+                slot = value.slot(name)
+                if slot >= 0 {
+                    @self.check_visible(value, name, at)
+                    return value.parts[slot]
+                }
+            }
+            "type" => { return @self.of_type(value.id, name, [], at) }
+            "map" => { return value.has(name) || name != "len" ? value[name] : len(value) }
+            "array" => { if name == "len" { return len(value) } }
+            "range" => { if name == "len" { return len(value) } }
+            "str" => { if name == "len" { return byte_len(value) } }
+            else => {}
+        }
+        @self.problem(at, "{named_kind(value)} has no field `{name}`")
+    }
+
+    /// Functions are checked where they stand; what a constant is made of is gone afterwards.
+    check_visible(@self, value: Made, name: str, at: Expr) {
+        entry = self.program.types[value.type]
+        if self.calls > 0 || value.at >= 0 || entry.unit == self.program.units[self.unit].home || entry.unit == self.unit { return }
+        slot = entry.position(name)
+        if slot >= 0 && entry.fields[slot].private {
+            @self.problem(at, "field '{name}' on '{entry.name}' is file-private (marked with '-')")
+        }
+    }
+
+    item(@self, value: _, key: _, at: Expr) : _ {
+        when what(value) {
+            "made" => {
+                method = self.own(value, "Index", "index")
+                if method != none { return @self.invoke(method, [value, key], at) }
+            }
+            "map" => {
+                text = what(key) == "made" ? @self.shown(key, at) : key
+                return what(text) == "str" ? value[text] : none
+            }
+            "str" => {
+                number = @self.whole(key, at)
+                return self.goes_on() && number >= 0 ? value[number] : ""
+            }
+            "array" => {
+                number = @self.whole(key, at)
+                return @self.is_inside(number, len(value), at) ? value[number] : none
+            }
+            "range" => {
+                number = @self.whole(key, at)
+                return @self.is_inside(number, len(value), at) ? value[number] : none
+            }
+            else => {}
+        }
+        @self.problem(at, "{named_kind(value)} cannot be indexed with {named_kind(key)}")
+    }
+
+    is_inside(@self, at: i64, count: i64, expr: Expr) : bool {
+        if !self.goes_on() { return false }
+        if at >= 0 && at < count { return true }
+        @self.problem(expr, "index {at} is out of bounds for length {count}")
+        false
+    }
+
+    sliced(@self, value: _, from: _, to: _, at: Expr) : _ {
+        first = @self.whole(from, at)
+        last = @self.whole(to, at)
+        if !self.goes_on() { return none }
+        kind = what(value)
+        if kind == "str" || kind == "array" || kind == "range" { return value[first..last] }
+        @self.problem(at, "{named_kind(value)} has no parts to take")
+    }
+
+    // --- places ---
+
+    /// The place that `expr` names, or none.
+    located(@self, expr: Expr) : Place? {
+        name = variable(expr)
+        if name != "" { return Place{name, expr} }
+        when expr.kind {
+            ExprKind.Unary { op, value } => op == "@" ? @self.located(value) : none
+            ExprKind.Field { base, name: field } => @self.further(base, Step{is_field: true, key: field}, expr)
+            ExprKind.ComptimeField { base, name: field } => {
+                label = @self.field_name(field)
+                @self.further(base, Step{is_field: true, key: label}, expr)
+            }
+            ExprKind.Index { base, at } => {
+                place = @self.located(base)
+                if place == none { return none }
+                key = @self.eval(at)
+                Place{name: place.name, steps: place.steps + [Step{is_field: false, key: counted(key)}], expr}
+            }
+            ExprKind.Applied { types, value } => {
+                self.names_value(before_types(types, value)) ? @self.located(element_of(types, value)) : none
+            }
+            else => none
+        }
+    }
+
+    further(@self, base: Expr, step: Step, expr: Expr) : Place? {
+        place = @self.located(base)
+        place == none ? none : Place{name: place.name, steps: place.steps + [step], expr}
+    }
+
+    /// What is at `place`.
+    read(@self, place: Place) : _ {
+        value = @self.meaning_of(place.name, place.expr)
+        for step in place.steps {
+            if !self.goes_on() { return none }
+            value = step.is_field ? @self.part(value, step.key, place.expr) : @self.item(value, step.key, place.expr)
+        }
+        value
+    }
+
+    change(@self, place: Place, action: Change) {
+        if !self.goes_on() { return }
+        if !self.is_local(place.name) {
+            @self.problem(place.expr, "`{unmarked(place.name)}` cannot be changed while compiling")
+            return
+        }
+        top = len(self.frames) - 1
+        wrong = changed(@self.frames[top].vars[place.name], place.steps, 0, action)
+        if wrong != "" { @self.problem(place.expr, wrong) }
+    }
+
+    store(@self, place: Place, value: _) {
+        if len(place.steps) == 0 && !self.is_local(place.name) && !self.is_module_value(place.name) {
+            @self.declare(place.name, value)
+        } else {
+            @self.change(place, Change.Store(value))
+        }
+    }
+
+    /// A `state` belongs to the running program.
+    is_module_value(self, name: str) : bool {
+        when self.names[name] {
+            Meaning.Value { id } => self.program.values[id].is_state
+            else => false
+        }
+    }
+
+    /// `target = value` and `target += value`: the place is worked out first, then what it holds is
+    /// read, then `value`. Gives what the place is a part of, or the value of a variable.
+    assign(@self, op: str, target: Expr, value: Expr, is_wanted: bool) : _ {
+        place = @self.located(target)
+        if !self.goes_on() { return none }
+        if place == none { return @self.problem(target, "this cannot be assigned to while compiling") }
+        if op == "=" {
+            next = @self.eval(value)
+            if self.goes_on() { @self.store(place, next) }
+        } else {
+            old = @self.read(place)
+            more = @self.eval(value)
+            if !self.goes_on() { return none }
+            demand = self.demands["=" + place_key(target)]
+            if demand == none && op == "+=" && what(old) == "str" && what(more) == "str" {
+                old = none
+                @self.change(place, Change.Append(more))
+            } else {
+                next = @self.computed(byte_slice(op, 0, byte_len(op) - 1), old, more, target)
+                if demand != none { next = @self.fitted(next, demand, value) }
+                @self.change(place, Change.Store(next))
+            }
+        }
+        if !is_wanted || !self.goes_on() { return none }
+        @place.steps.pop()
+        @self.read(place)
+    }
+
+    // --- statements ---
+
+    run_block(@self, block: Block) : _ {
+        since = self.declared()
+        value = @self.open_block(block)
+        @self.leave(since)
+        value
+    }
+
+    /// The statements stand where they are written: what they declare stays.
+    open_block(@self, block: Block) : _ {
+        last = len(block.stmts) - 1
+        for stmt in block.stmts {
+            at = index
+            value = @self.stmt_value(stmt, at == last)
+            if !self.goes_on() { return none }
+            if at == last { return value }
+        }
+        none
+    }
+
+    /// Runs a statement; its value counts only if `is_wanted`.
+    stmt_value(@self, stmt: Stmt, is_wanted: bool) : _ {
+        here = Expr{kind: ExprKind.Absent, lo: stmt.lo, hi: stmt.hi}
+        when stmt.kind {
+            StmtKind.Value { value } => {
+                when value.kind {
+                    ExprKind.Assign { op, place, value: from } => {
+                        @self.spend(1, value)
+                        return @self.assign(op, place, from, is_wanted)
+                    }
+                    else => {}
+                }
+                return @self.eval(value)
+            }
+            StmtKind.Bind { binding } => @self.bind(binding)
+            StmtKind.Unpack { names, value } => {
+                whole = @self.eval(value)
+                for pair in names {
+                    if !self.goes_on() { return none }
+                    part = @self.part(whole, pair[0], here)
+                    if self.goes_on() { @self.store(Place{name: pair[1], expr: here}, part) }
+                }
+            }
+            StmtKind.Return { value } => {
+                found = value == none ? none : @self.eval(value)
+                if self.goes_on() {
+                    self.result = found
+                    self.flow = Flow.Return
+                }
+            }
+            StmtKind.Fail { message } => {
+                found = @self.eval(message)
+                text = self.goes_on() ? @self.message(found, message) : ""
+                if self.goes_on() {
+                    self.result = text
+                    self.flow = Flow.Fail
+                }
+            }
+            StmtKind.Panic { message } => @self.stops(message, here)
+            StmtKind.Claim { name: _, value: _ } => {}
+            StmtKind.Break => { self.flow = Flow.Break }
+            StmtKind.Continue => { self.flow = Flow.Continue }
+            StmtKind.Ensure { cond, otherwise } => {
+                if !@self.condition(cond) && self.goes_on() { @self.run_block(otherwise) }
+            }
+            StmtKind.Guarded { stmt: inner, cond } => {
+                if @self.condition(cond) { @self.stmt_value(inner, false) }
+            }
+            StmtKind.While { cond, body } => {
+                while @self.condition(cond) { if !@self.pass(body) { break } }
+            }
+            StmtKind.Loop { body } => { while @self.pass(body) {} }
+            StmtKind.For { walk } => @self.for_loop(walk, here)
+            StmtKind.AssignAll { places, values } => {
+                found = @self.eval_all(values)
+                for target in places {
+                    at = index
+                    place = self.goes_on() ? @self.located(target) : none
+                    if !self.goes_on() { return none }
+                    if place == none { return @self.problem(target, "this cannot be assigned to while compiling") }
+                    @self.store(place, found[at])
+                }
+            }
+            StmtKind.When { subjects, arms } => { return @self.arms_of(subjects, arms, here) }
+            StmtKind.Scope { body: _ } => @self.problem(here, "tasks only run when the program does")
+            StmtKind.ComptimeBlock { body } => { return @self.open_block(body) }
+            StmtKind.ComptimeIf { cond, yes, no } => {
+                if @self.condition(cond) { return @self.open_block(yes) }
+                if no != none && self.goes_on() { return @self.open_block(no) }
+            }
+            StmtKind.ComptimeFor { name, items, body } => {
+                list = @self.elements(@self.eval(items), items)
+                for item in list or [] {
+                    since = self.declared()
+                    @self.declare(name, item)
+                    goes = @self.pass(body)
+                    @self.leave(since)
+                    if !goes { break }
+                }
+            }
+        }
+        none
+    }
+
+    bind(@self, binding: Binding) {
+        value = @self.eval(binding.value)
+        if !self.goes_on() || binding.name == "_" { return }
+        here = Expr{kind: ExprKind.Name(binding.name), lo: binding.lo, hi: binding.hi}
+        if binding.type == none {
+            @self.store(Place{name: binding.name, expr: here}, value)
+        } else {
+            @self.declare(binding.name, value)
+        }
+    }
+
+    /// Runs the body of a loop once. Does the loop go on?
+    pass(@self, body: Block) : bool {
+        if !self.goes_on() { return false }
+        @self.spend(1, Expr{kind: ExprKind.Absent, lo: body.lo, hi: body.hi})
+        @self.run_block(body)
+        if self.flow == Flow.Break {
+            self.flow = Flow.On
+            return false
+        }
+        if self.flow == Flow.Continue { self.flow = Flow.On }
+        self.goes_on()
+    }
+
+    /// `#for name in items { … }` as a value.
+    for_values(@self, name: str, items: Expr, body: Block) : _ {
+        found = []
+        list = @self.elements(@self.eval(items), items)
+        for item in list or [] {
+            since = self.declared()
+            @self.declare(name, item)
+            value = @self.run_block(body)
+            @self.leave(since)
+            if self.flow == Flow.Continue {
+                self.flow = Flow.On
+                continue
+            }
+            if self.flow == Flow.Break {
+                self.flow = Flow.On
+                break
+            }
+            if !self.goes_on() { return none }
+            @found.push(value)
+        }
+        found
+    }
+
+    for_loop(@self, walk: For, here: Expr) {
+        if len(walk.names) > 1 || walk.names.any(it.component) {
+            @self.problem(here, "entities only exist when the program runs")
+            return
+        }
+        name = len(walk.names) == 1 ? walk.names[0].name : "it"
+        place = walk.changes ? @self.located(walk.items) : none
+        source = place == none ? @self.eval(walk.items) : @self.read(place)
+        if !self.goes_on() { return }
+        next = self.own(source, "Iter", "next")
+        kind = what(source)
+        if next == none && walk.changes && kind != "array" && kind != "range" {
+            @self.problem(walk.items, "the parts of {named_kind(source)} cannot be changed in place")
+            return
+        }
+        items = next == none ? @self.sequence(source, walk.items) : []
+        if !self.goes_on() { return }
+        at = 0
+        loop {
+            item = none
+            if next == none {
+                if at >= len(items) { return }
+                item = items[at]
+            } else {
+                item = @self.invoke(next, [source], here)
+                if !self.goes_on() || item == none { return }
+                source = self.left[0]
+            }
+            since = self.declared()
+            @self.declare("index", at)
+            @self.declare("it", item)
+            if name != "it" { @self.declare(name, item) }
+            goes = @self.pass(walk.body)
+            now = self.local(name)
+            @self.leave(since)
+            if place != none && self.flow != Flow.Stop { @self.put_back(place, at, now) }
+            if !goes { return }
+            at += 1
+        }
+    }
+
+    /// An element of a loop that may have changed it. The loop may have ended by a `return`.
+    put_back(@self, place: Place, at: i64, value: _) {
+        flow = self.flow
+        self.flow = Flow.On
+        element = place
+        @element.steps.push(Step{is_field: false, key: at})
+        list = @self.read(place)
+        if at < len(list) {
+            list = none
+            @self.change(element, Change.Store(value))
+        }
+        if self.goes_on() { self.flow = flow }
+    }
+
+    /// What a loop goes through, as something with numbers for its elements.
+    sequence(@self, value: _, at: Expr) : _ {
+        when what(value) {
+            "array" => value
+            "range" => value
+            "str" => {
+                letters = []
+                for letter in value { @letters.push(letter) }
+                letters
+            }
+            "map" => {
+                keys = []
+                for key in value { @keys.push(key) }
+                keys
+            }
+            else => @self.problem(at, "cannot loop over {named_kind(value)}")
+        }
+    }
+
+    /// The same as a list, also for types that make their elements.
+    elements(@self, value: _, at: Expr) : _ {
+        if !self.goes_on() { return none }
+        next = self.own(value, "Iter", "next")
+        found = []
+        if next == none {
+            items = @self.sequence(value, at)
+            if !self.goes_on() || what(items) == "array" { return items }
+            @self.spend(len(items), at)
+            if self.goes_on() { for item in items { @found.push(item) } }
+            return found
+        }
+        rest = value
+        loop {
+            item = @self.invoke(next, [rest], at)
+            if !self.goes_on() || item == none { return found }
+            rest = self.left[0]
+            @found.push(item)
+        }
+        found
+    }
+
+    // --- `when` ---
+
+    arms_of(@self, subjects: _, arms: _, here: Expr) : _ {
+        if len(subjects) == 0 { return @self.problem(here, "channels only exist when the program runs") }
+        values = @self.eval_all(subjects)
+        if !self.goes_on() { return none }
+        since = self.declared()
+        if len(values) == 1 { @self.declare("it", values[0]) }
+        result = none
+        for arm in arms {
+            inner = self.declared()
+            fits = @self.fits_all(arm.pattern, values, here)
+            if fits && self.goes_on() { result = @self.eval(arm.body) }
+            @self.leave(inner)
+            if fits || !self.goes_on() { break }
+        }
+        @self.leave(since)
+        result
+    }
+
+    fits_all(@self, pattern: Pattern, values: _, here: Expr) : bool {
+        when pattern {
+            Pattern.Tuple { patterns, lo: _, hi: _ } => {
+                if len(patterns) != len(values) {
+                    @self.problem(here, "{len(values)} values are matched here, not {len(patterns)}")
+                    return false
+                }
+                for one in patterns {
+                    at = index
+                    if !@self.takes(one, values[at], here) { return false }
+                }
+                true
+            }
+            else => @self.takes(pattern, values[0], here)
+        }
+    }
+
+    /// Does `pattern` fit `subject`? If so, the names in it are declared.
+    takes(@self, pattern: Pattern, subject: _, here: Expr) : bool {
+        when pattern {
+            Pattern.Else => true
+            Pattern.Test { value } => @self.matches(value, subject)
+            Pattern.Open { sum, types: _, case, names, lo, hi } => {
+                id = self.type_called(sum)
+                at = id < 0 ? -1 : self.program.types[id].position(case)
+                if at < 0 {
+                    @self.problem(Expr{kind: ExprKind.Absent, lo, hi}, "there is no case `{sum}.{case}`")
+                    return false
+                }
+                if what(subject) != "made" || subject.type != id || subject.at != at { return false }
+                for pair in names {
+                    slot = subject.slot(pair[0])
+                    @self.declare(pair[1], slot < 0 ? none : subject.parts[slot])
+                }
+                true
+            }
+            Pattern.After { delay } => {
+                @self.problem(delay, "time only passes when the program runs")
+                false
+            }
+            else => {
+                @self.problem(here, "this pattern needs several values")
+                false
+            }
+        }
+    }
+
+    /// `value =>`: a condition, a type, a case, or a value to compare with.
+    matches(@self, value: Expr, subject: _) : bool {
+        is_value = when value.kind {
+            ExprKind.Case { sum, name, args } => {
+                id = self.type_called(sum)
+                at = id < 0 ? -1 : self.program.types[id].position(name)
+                if at >= 0 && len(args) == 0 && what(subject) == "made" { return subject.type == id && subject.at == at }
+                types = id < 0 && !self.is_local(sum) ? self.program.types_named(self.unit, "{sum}.{name}") : none
+                if types != none { return what(subject) == "made" && types.contains(subject.type) }
+                true
+            }
+            ExprKind.Name { name } => {
+                if name == "_" { return true }
+                types = self.is_local(name) ? none : self.program.types_named(self.unit, name)
+                if types != none { return what(subject) == "made" && types.contains(subject.type) }
+                true
+            }
+            ExprKind.Bool { value: _ } => true
+            else => false
+        }
+        found = @self.eval(value)
+        if !self.goes_on() { return false }
+        if what(found) == "bool" && !is_value { return found }
+        @self.same(subject, found, false, value)
+    }
+
+    // --- calls ---
+
+    call(@self, expr: Expr, callee: Expr, args: _, fill: bool) : _ {
+        name = variable(callee)
+        is_marked = false
+        when callee.kind {
+            ExprKind.Macro { name: called, open: _, input: _ } => {
+                name = called
+                is_marked = true
+            }
+            else => {}
+        }
+        if name == "" || self.is_local(name) {
+            function = @self.eval(callee)
+            values = @self.eval_all(args)
+            return self.goes_on() ? @self.apply(function, values, expr) : none
+        }
+        ids = functions_in(self.names, name)
+        if len(ids) == 0 { return @self.call_other(name, args, expr) }
+        if fill {
+            for self.program.functions[ids[0]].item.params {
+                if index >= len(args) { @args.push(Expr{kind: ExprKind.Name(it.name), lo: expr.lo, hi: expr.hi}) }
+            }
+        }
+        value = @self.call_one(ids, name, args, expr)
+        is_marked ? @self.put(value, expr) : value
+    }
+
+    /// A function of the language, or one that a module value holds.
+    call_other(@self, name: str, args: _, at: Expr) : _ {
+        values = @self.eval_all(args)
+        if !self.goes_on() { return none }
+        when self.names[name] {
+            Meaning.Value { id } => {
+                function = @self.value_of(id, at)
+                return self.goes_on() ? @self.apply(function, values, at) : none
+            }
+            else => {}
+        }
+        plain = unmarked(name)
+        if is_builtin(plain, len(values)) { return @self.builtin(plain, values, at) }
+        @self.problem(at, "the value of `{plain}` is only known when the program runs")
+    }
+
+    /// Calls the one of the functions `ids` that takes these arguments.
+    call_one(@self, ids: _, name: str, args: _, at: Expr) : _ {
+        given = @self.arguments(args)
+        self.goes_on() ? @self.run_one(ids, name, given, at) : none
+    }
+
+    arguments(@self, args: _) : Given {
+        given = Given{}
+        for arg in args {
+            place = is_marked(arg) ? @self.located(arg) : none
+            value = place == none ? @self.eval(arg) : @self.read(place)
+            if !self.goes_on() { return given }
+            @given.values.push(value)
+            @given.places.push(place)
+        }
+        given
+    }
+
+    run_one(@self, ids: _, name: str, given: Given, at: Expr) : _ {
+        id = self.meant(ids, given.values, at)
+        if id < 0 { return @self.problem(at, "no `{unmarked(name)}` takes these arguments") }
+        @self.run_at(id, given, at)
+    }
+
+    /// The function that the call `at` means: what the checker found, or what the values decide.
+    meant(self, ids: _, values: _, at: Expr) : i64 {
+        picked = self.callees[place_key(at)]
+        if picked != none && ids.contains(picked) { return picked }
+        best, score = -1, -1
+        for id in ids {
+            demands = self.notes.takes[id]
+            if len(demands) != len(values) { continue }
+            total = 0
+            for demand in demands {
+                fits = fitness(values[index], demand.shape)
+                total = fits < 0 || total < 0 ? -1 : total + fits
+            }
+            if total > score { best, score = id, total }
+        }
+        best
+    }
+
+    /// Runs a function, and stores what its `@` parameters hold afterwards in their places.
+    run_at(@self, id: i64, given: Given, at: Expr) : _ {
+        params = self.program.functions[id].item.params
+        marked = []
+        for param in params { if param.changes && index < len(given.places) && given.places[index] != none { @marked.push(index) } }
+        // What is written again after the call can be moved to the function and back.
+        for number in marked {
+            place = given.places[number]
+            given.values[number] = none
+            given.values[number] = @self.read(place)
+            if len(marked) == 1 { @self.change(place, Change.Store(none)) }
+        }
+        values = given.values
+        given.values = []
+        value = @self.invoke(id, values, at)
+        if self.flow == Flow.Stop { return none }
+        left = self.left
+        // Whole variables are written first, then the parts of others.
+        for whole in [true, false] {
+            for number in marked {
+                place = given.places[number]
+                if (len(place.steps) == 0) != whole { continue }
+                now = left[number]
+                demand = self.demands["@" + place_key(place.expr)]
+                if demand != none { now = @self.fitted(now, demand, at) }
+                @self.change(place, Change.Store(now))
+            }
+        }
+        value
+    }
+
+    /// Runs the function `id`. What its `@` parameters hold at the end is in `left`.
+    invoke(@self, id: i64, values: _, at: Expr) : _ {
+        entry = self.program.functions[id]
+        function: Function = self.ready["{id}"] or entry.item
+        name = unmarked(function.name)
+        if id == self.expanding { return @self.problem(at, "`{name}` cannot run while it is being compiled") }
+        if self.calls > MOST_CALLS { return @self.problem(at, "these calls go too deep to run while compiling") }
+        keeps_code = makes_code(function)
+        if !keeps_code && self.program.staged.has("f{id}") { self.unsure = true }
+        vars = {}
+        for param in function.params {
+            number = index
+            value = values[number]
+            if len(self.notes.takes) > id { value = @self.fitted(value, self.notes.takes[id][number], at) }
+            vars[param.name] = value
+        }
+        values = []
+        outer = [self.unit, self.goal, self.staged, self.keeps_code, self.runs]
+        self.goal = function.result
+        self.staged = []
+        self.keeps_code = keeps_code
+        @self.go_to(entry.unit, true)
+        result = @self.run_body(function.body, vars)
+        self.goal, self.staged, self.keeps_code = outer[1], outer[2], outer[3]
+        @self.go_to(outer[0], outer[4])
+        self.left = []
+        for param in function.params { @self.left.push(param.changes ? result[1][param.name] : none) }
+        result[0]
+    }
+
+    /// The value of a body and its variables at the end.
+    run_body(@self, body: Body, vars: _) : _ {
+        if !self.goes_on() { return [none, vars] }
+        step = self.step
+        self.step = vars["#step"] or ""
+        self.calls += 1
+        @self.frames.push(Frame{vars})
+        vars = none
+        value = when body {
+            Body.Value { value } => @self.eval(value)
+            Body.Steps { block } => @self.open_block(block)
+        }
+        frame = self.frames[len(self.frames) - 1]
+        @self.frames.pop()
+        // The parameters hold what they held outside of the blocks.
+        self.calls -= 1
+        self.step = step
+        if self.flow == Flow.Return { value = self.result }
+        if self.flow == Flow.Fail { value = Failed{message: self.result} }
+        if self.flow == Flow.Return || self.flow == Flow.Fail { self.flow = Flow.On }
+        if self.flow == Flow.Break || self.flow == Flow.Continue { self.flow = Flow.On }
+        [value, frame.vars]
+    }
+
+    /// Calls a function that is a value.
+    apply(@self, function: _, values: _, at: Expr) : _ {
+        if !self.goes_on() { return none }
+        when function {
+            Named => {
+                id = self.meant(function.ids, values, at)
+                if id < 0 { return @self.problem(at, "no `{unmarked(function.name)}` takes these arguments") }
+                @self.invoke(id, values, at)
+            }
+            Closure => @self.apply_closure(function, values, at)
+            else => @self.problem(at, "{named_kind(function)} cannot be called")
+        }
+    }
+
+    apply_closure(@self, function: Closure, values: _, at: Expr) : _ {
+        when function.expr.kind {
+            ExprKind.Lambda { params, result, body } => {
+                if len(params) != len(values) {
+                    return @self.problem(at, "this takes {len(params)} arguments, not {len(values)}")
+                }
+                outer = [self.unit, self.goal, self.runs]
+                @self.go_to(function.unit, function.runs)
+                self.goal = result
+                vars = function.vars
+                for param in params {
+                    value = values[index]
+                    demand = self.demands["{param.lo}:{param.hi}"]
+                    vars[param.name] = demand == none ? value : @self.fitted(value, demand, at)
+                }
+                if self.calls > MOST_CALLS { return @self.problem(at, "these calls go too deep to run while compiling") }
+                found = @self.run_body(body, vars)
+                self.goal = outer[1]
+                @self.go_to(outer[0], outer[2])
+                found[0]
+            }
+            else => none
+        }
+    }
+
+    /// The variables here that a function uses.
+    captured(self, body: Body) : _ {
+        vars = {}
+        for name in names_in(body) { if self.is_local(name) { vars[name] = self.local(name) } }
+        vars
+    }
+
+    /// `base.name(args)`, or `@base.name(args)` if it is `marked`.
+    method(@self, expr: Expr, base: Expr, name: str, args: _, marked: bool) : _ {
+        module = variable(base)
+        if module != "" && !self.is_local(module) {
+            if module == "host" {
+                values = @self.eval_all(args)
+                return self.goes_on() ? @self.host_call(name, values, expr) : none
+            }
+            when self.program.named(self.unit, module) {
+                Meaning.Conditional { id: condition } => { return @self.of_condition(condition, name, args[0]) }
+                else => {}
+            }
+            id = self.type_called(module)
+            if id >= 0 { return @self.of_type(id, name, args, expr) }
+            meaning = self.member(module, name)
+            when meaning {
+                Meaning.Functions { ids } => { return @self.call_one(ids, name, args, expr) }
+                else => {}
+            }
+        }
+        place = marked ? @self.located(base) : none
+        value = place == none ? @self.eval(base) : @self.read(place)
+        if !self.goes_on() { return none }
+        kind = what(value)
+        if kind == "type" { return @self.of_type(value.id, name, args, expr) }
+        if name == "push" && kind == "array" && place != none && len(args) == 1 && len(self.free_functions(name)) == 0 {
+            // In place: the general way copies the array each time.
+            value = none
+            more = @self.eval(args[0])
+            if self.goes_on() { @self.change(place, Change.Push(more)) }
+            return none
+        }
+        ids = kind == "made" ? self.program.methods_of(value.type, name) : []
+        if len(ids) == 0 {
+            free = self.free_functions(name)
+            if len(free) > 0 && (free.contains(self.callees[place_key(expr)]) || !self.is_method(name)) { ids = free }
+        }
+        if len(ids) == 0 {
+            plain = starts_with(name, "par_") ? byte_slice(name, 4, byte_len(name)) : name
+            takes = PIPELINES[plain]
+            is_list = kind == "array" || kind == "range" || self.own(value, "Iter", "next") != none
+            if takes != none && is_list && (takes == len(args) || len(args) == 0) {
+                return @self.pipeline(plain, value, args, expr)
+            }
+            ids = self.collection_methods(kind, name)
+        }
+        if len(ids) == 0 { ids = self.free_functions(name) }
+        given = @self.arguments(args)
+        if !self.goes_on() { return none }
+        if len(ids) > 0 {
+            values = [value] + given.values
+            value = none
+            return @self.run_one(ids, name, Given{values, places: [place] + given.places}, expr)
+        }
+        values = [value] + given.values
+        if is_builtin(name, len(values)) { return @self.builtin(name, values, expr) }
+        held = kind == "map" ? value[name] : kind == "made" && value.slot(name) >= 0 ? value.parts[value.slot(name)] : none
+        if held != none { return @self.apply(held, given.values, expr) }
+        @self.problem(expr, "no method `{name}` on {named_kind(value)} while compiling")
+    }
+
+    free_functions(self, name: str) : _ => functions_in(self.names, name)
+
+    /// Has some type a method of that name?
+    is_method(self, name: str) : bool => self.program.types.any(it.methods.has(name))
+
+    /// The methods of the library for arrays and maps.
+    collection_methods(self, kind: str, name: str) : _ {
+        owner = kind == "map" ? "__Map" : "__Array"
+        if kind != "map" && kind != "array" && kind != "range" { return [] }
+        found = []
+        for type in self.program.types {
+            if type.name == owner { found = self.program.methods_of(index, name) }
+        }
+        found
+    }
+
+    /// Functions of the language itself.
+    builtin(@self, name: str, values: _, at: Expr) : _ {
+        value = values[0]
+        when name {
+            "print" => {
+                text = @self.shown(value, at)
+                if starts_with(text, "assertion failed") { return @self.problem(at, text) }
+                @self.problem(at, "nothing can be printed while compiling; `panic` stops with a message")
+            }
+            "println" => @self.problem(at, "nothing can be printed while compiling; `panic` stops with a message")
+            "assert_eq" => {
+                if !@self.same(value, values[1], true, at) && self.goes_on() {
+                    left, right = @self.debugged(value, at), @self.debugged(values[1], at)
+                    @self.problem(at, "assert_eq failed: {left} != {right}")
+                }
+                none
+            }
+            "len" => @self.length(value, at)
+            "to_str" => @self.shown(value, at)
+            "display" => @self.shown(value, at)
+            "debug" => @self.debugged(value, at)
+            "hash" => @self.hashed(value, at)
+            "clone" => value
+            "eq" => @self.same(value, values[1], false, at)
+            "cmp" => {
+                order = @self.compared(value, values[1], at)
+                order == 2 ? 0 : order
+            }
+            else => {
+                if !is_number(value) { return @self.problem(at, "`{name}` needs a number, not {named_kind(value)}") }
+                on_number(name, value, len(values) > 1 ? @self.whole(values[1], at) : 0)
+            }
+        }
+    }
+
+    length(@self, value: _, at: Expr) : _ {
+        kind = what(value)
+        if kind == "map" { return len(value) }
+        if kind == "made" {
+            ids = self.program.methods_of(value.type, "len")
+            if len(ids) > 0 { return @self.invoke(ids[0], [value], at) }
+        }
+        @self.part(value, "len", at)
+    }
+
+    host_call(@self, name: str, values: _, at: Expr) : _ {
+        inputs = values.map(what(it) == "range" ? listed(it) : it)
+        when name {
+            "__is_err" => { return what(values[0]) == "failed" }
+            "__err_text" => { return what(values[0]) == "failed" ? values[0].message : what(values[0]) == "str" ? values[0] : "" }
+            "__kind" => { return run_time_kind(values[0]) }
+            "sys_map_has" => {
+                if what(values[0]) == "made" { return values[0].slot(values[1]) >= 0 }
+            }
+            "sys_arr_set" => { if !@self.is_inside(@self.whole(values[1], at), len(inputs[0]), at) { return none } }
+            "sys_arr_new" => { return @self.repeated(values[1], values[0], at) }
+            else => {}
+        }
+        if is_pure(name, inputs.map(what(it))) { return answer(name, inputs) }
+        @self.problem(at, "`host.{name}` works on the running machine, not while compiling")
+    }
+
+    // --- operations on lists ---
+
+    pipeline(@self, name: str, value: _, args: _, at: Expr) : _ {
+        items = @self.elements(value, at)
+        if !self.goes_on() { return none }
+        if name == "reduce" { return @self.reduced(items, args[0], args[1], at) }
+        found = items
+        if len(args) == 1 {
+            found = []
+            for item in items {
+                number = index
+                result = @self.stepped(args[0], item, number, at)
+                if !self.goes_on() { return none }
+                @found.push(result)
+                if name == "any" && result == true || name == "all" && result == false { break }
+            }
+        }
+        when name {
+            "map" => found
+            "keep" => {
+                kept = []
+                for found { if it == true { @kept.push(items[index]) } }
+                kept
+            }
+            "group_by" => {
+                groups = {}
+                for found {
+                    number = index
+                    key = @self.shown(it, at)
+                    group = groups[key] or []
+                    @group.push(items[number])
+                    groups[key] = group
+                }
+                groups
+            }
+            "any" => found.any(it == true)
+            "all" => found.all(it == true)
+            "sum" => @self.total("+", found, at)
+            "product" => @self.total("*", found, at)
+            "min" => @self.extreme(-1, found, at)
+            "max" => @self.extreme(1, found, at)
+            else => {
+                for found { if !is_number(it) { return @self.problem(at, "no mean of {named_kind(it)}") } }
+                name == "mean" ? found.mean() : found.variance()
+            }
+        }
+    }
+
+    /// What the step `step` makes of an element.
+    stepped(@self, step: Expr, item: _, number: i64, at: Expr) : _ {
+        since = self.declared()
+        @self.declare("it", item)
+        @self.declare("index", number)
+        value = @self.eval(step)
+        @self.leave(since)
+        if !self.goes_on() || what(value) != "function" || mentions(step, "it") > 0 { return value }
+        @self.apply(value, [item], at)
+    }
+
+    /// `xs.reduce(start, acc + it)`, or with a function of the result so far and the element.
+    reduced(@self, items: _, start: Expr, step: Expr, at: Expr) : _ {
+        total = @self.eval(start)
+        // A function that is written there has names of its own for them.
+        is_named = when step.kind {
+            ExprKind.Lambda { params: _, result: _, body: _ } => false
+            else => true
+        }
+        for item in items {
+            if !self.goes_on() { return none }
+            since = self.declared()
+            if is_named { @self.declare("acc", total) }
+            @self.declare("it", item)
+            value = @self.eval(step)
+            @self.leave(since)
+            total = what(value) == "function" ? @self.apply(value, [total, item], at) : value
+        }
+        total
+    }
+
+    total(@self, op: str, items: _, at: Expr) : _ {
+        if len(items) == 0 {
+            if self.kinds[place_key(at)] == DURATION { return lasting(0, "ns") }
+            return op == "+" ? 0 : 1
+        }
+        if items.any(what(it) == "str") {
+            name = op == "+" ? "sum" : "product"
+            return @self.problem(at, "`{name}` has no meaning for text")
+        }
+        total = items[0]
+        for item in items.skip(1) { if self.goes_on() { total = @self.computed(op, total, item, at) } }
+        total
+    }
+
+    extreme(@self, side: i64, items: _, at: Expr) : _ {
+        if len(items) == 0 { return 0 }
+        best = items[0]
+        for item in items.skip(1) { if self.goes_on() && @self.compared(item, best, at) == side { best = item } }
+        best
+    }
+
+    // --- operators ---
+
+    unary(@self, op: str, value: Expr, expr: Expr) : _ {
+        if op == "@" {
+            when value.kind {
+                ExprKind.Method { base, name, args } => { return @self.method(value, base, name, args, true) }
+                else => { return @self.eval(value) }
+            }
+        }
+        found = @self.eval(value)
+        if !self.goes_on() { return none }
+        kind = what(found)
+        if op == "!" && kind == "bool" { return !found }
+        if op == "-" && (kind == "i64" || kind == "f64") { return -found }
+        if op == "-" && kind == "duration" { return lasting(0 - nanoseconds(found), "ns") }
+        if op == "~" && kind == "i64" { return ~found }
+        method = op == "-" ? self.own(found, "Neg", "neg") : op == "!" ? self.own(found, "Not", "not") : none
+        if method != none { return @self.invoke(method, [found], expr) }
+        @self.problem(expr, "this needs a number, not {named_kind(found)}")
+    }
+
+    binary(@self, op: str, left: Expr, right: Expr, expr: Expr) : _ {
+        if op == "&&" || op == "||" {
+            first = @self.condition(left)
+            if !self.goes_on() || first == (op == "||") { return first }
+            return @self.condition(right)
+        }
+        found = @self.eval_all([left, right])
+        self.goes_on() ? @self.computed(op, found[0], found[1], expr) : none
+    }
+
+    computed(@self, op: str, a: _, b: _, at: Expr) : _ {
+        when op {
+            "==" => { return @self.same(a, b, false, at) }
+            "!=" => { return !@self.same(a, b, false, at) }
+            "<" => { return @self.compared(a, b, at) == -1 }
+            ">" => { return @self.compared(a, b, at) == 1 }
+            "<=" => { return [-1, 0].contains(@self.compared(a, b, at)) }
+            ">=" => { return [1, 0].contains(@self.compared(a, b, at)) }
+            else => {}
+        }
+        x, y = what(a), what(b)
+        if x == "made" && OPERATORS.has(op) {
+            method = self.operator(op, a, b, at)
+            if method != none { return @self.invoke(method, [a, b], at) }
+        }
+        if op == "+" {
+            if x == "str" || y == "str" { return @self.shown(a, at) + @self.shown(b, at) }
+            if is_list(x) && is_list(y) {
+                @self.spend(len(a) + len(b), at)
+                return listed(a) + listed(b)
+            }
+        }
+        if x == "duration" || y == "duration" {
+            timed = with_durations(op, a, x, b, y)
+            if timed != none { return timed }
+        }
+        first, second = counted(a), counted(b)
+        if is_number(first) && is_number(second) {
+            whole = what(first) == "i64" && what(second) == "i64"
+            if whole && second == 0 && (op == "/" || op == "%") {
+                name = op == "/" ? DIVISION : REMAINDER
+                return @self.problem(at, "{name} of {first} by zero")
+            }
+            if whole { return on_whole(op, first, second) }
+            if OPERATORS.has(op) { return on_floats(op, first, second) }
+        }
+        @self.problem(at, "cannot compute this with {named_kind(a)} and {named_kind(b)}")
+    }
+
+    /// The method of the type of `a` for `a op b`.
+    operator(self, op: str, a: Made, b: _, at: Expr) : i64? {
+        of = OPERATORS[op]
+        if self.own(a, of[0], of[1]) == none { return none }
+        id = self.meant(self.program.methods_of(a.type, of[1]), [a, b], at)
+        id < 0 ? none : id
+    }
+
+    // --- what types say about their values ---
+
+    /// The method `name`, if the type of `value` declares the trait that has it.
+    own(self, value: _, asked: str, name: str) : i64? {
+        if what(value) != "made" { return none }
+        entry = self.program.types[value.type]
+        entry.declared.has(asked) ? entry.methods[name] : none
+    }
+
+    /// `a == b`. If it is `loose`, floats may differ by a rounding error.
+    same(@self, a: _, b: _, loose: bool, at: Expr) : bool {
+        x, y = what(a), what(b)
+        if x == "made" && y == "made" {
+            if a.type != b.type { return false }
+            method = self.own(a, "Eq", "eq")
+            if method != none { return @self.invoke(method, [a, b], at) == true }
+            return a.at == b.at && len(a.parts) == len(b.parts) && @self.same_items(a.parts, b.parts, loose, at)
+        }
+        if x == "made" || y == "made" {
+            first, second = counted(a), counted(b)
+            return what(first) == "i64" && what(second) == "i64" && first == second
+        }
+        if is_list(x) && is_list(y) { return len(a) == len(b) && @self.same_items(a, b, loose, at) }
+        if x == "map" && y == "map" {
+            if len(a) != len(b) { return false }
+            for key in a { if !b.has(key) || !@self.same(a[key], b[key], loose, at) { return false } }
+            return true
+        }
+        if x == "function" && y == "function" {
+            if !is_named(a) || !is_named(b) {
+                @self.problem(at, "functions cannot be compared while compiling")
+                return false
+            }
+            return a.ids == b.ids
+        }
+        if is_number(a) && is_number(b) { return a == b || loose && is_close(a, b) }
+        if x != y || x == "code" { return false }
+        if x == "failed" { return a.message == b.message }
+        if x == "type" { return a.id == b.id }
+        a == b
+    }
+
+    same_items(@self, a: _, b: _, loose: bool, at: Expr) : bool {
+        for item in a {
+            number = index
+            if !@self.same(item, b[number], loose, at) { return false }
+        }
+        true
+    }
+
+    /// -1, 0 or 1, and 2 if one of them is not a number.
+    compared(@self, a: _, b: _, at: Expr) : i64 {
+        if !self.goes_on() { return 2 }
+        x, y = what(a), what(b)
+        if x == "made" && y == "made" && a.type == b.type {
+            method = self.own(a, "Ord", "cmp")
+            if method != none {
+                order = @self.invoke(method, [a, b], at)
+                return self.goes_on() ? sign_of(@self.whole(order, at)) : 2
+            }
+        }
+        if is_list(x) && is_list(y) {
+            for item in a {
+                number = index
+                if number >= len(b) { break }
+                order = @self.compared(item, b[number], at)
+                if order != 0 { return order }
+            }
+            return sign_of(len(a) - len(b))
+        }
+        first, second = counted(a), counted(b)
+        kinds = [what(first), what(second)]
+        if is_number(first) && is_number(second) {
+            return kinds == ["i64", "i64"] ? order_of(first, second) : order_of_floats(first, second)
+        }
+        if kinds == ["str", "str"] { return order_of_texts(first, second) }
+        if kinds == ["duration", "duration"] { return order_of(nanoseconds(first), nanoseconds(second)) }
+        @self.problem(at, "cannot compare {named_kind(a)} and {named_kind(b)}")
+        2
+    }
+
+    /// The text of `fail value` and `panic value`.
+    message(@self, value: _, at: Expr) : str {
+        method = self.own(value, "Error", "message")
+        if method == none { return @self.shown(value, at) }
+        text = @self.invoke(method, [value], at)
+        self.goes_on() ? @self.shown(text, at) : ""
+    }
+
+    /// `value` as `"{value}"` shows it.
+    shown(@self, value: _, at: Expr) : str {
+        if is_simple(value) { return "{value}" }
+        text = @self.own_text(value, [["Display", "display"], ["ToString", "to_str"]], at)
+        text == none ? @self.written(value, 0, at) : text
+    }
+
+    /// `value.debug()`.
+    debugged(@self, value: _, at: Expr) : str {
+        text = @self.own_text(value, [["Debug", "debug"]], at)
+        text == none ? @self.written(value, 0, at) : text
+    }
+
+    /// What the first of these methods that the type declares says.
+    own_text(@self, value: _, methods: _, at: Expr) : str? {
+        for pair in methods {
+            method = self.own(value, pair[0], pair[1])
+            if method == none { continue }
+            text = @self.invoke(method, [value], at)
+            return self.goes_on() ? "{text}" : ""
+        }
+        none
+    }
+
+    /// `value` with its parts, each as its type shows it.
+    written(@self, value: _, depth: i64, at: Expr) : str {
+        if depth > DEEPEST { return "..." }
+        when what(value) {
+            "str" => value.debug()
+            "array" => {
+                parts = []
+                for value { @parts.push(@self.written_part(it, depth, at)) }
+                "[" + parts.join(", ") + "]"
+            }
+            "map" => {
+                parts = []
+                for key in value { @parts.push(key + ": " + @self.written_part(value[key], depth, at)) }
+                "\{" + parts.join(", ") + "}"
+            }
+            "made" => {
+                if value.type >= 0 && len(self.program.types[value.type].generics) > 0 {
+                    @self.program.refuse(self.unit, at.lo, at.hi, "the text of `{value.label}`, which names its type parameters,")
+                }
+                if value.at >= 0 && len(value.parts) == 0 { return value.label }
+                parts = []
+                for name in value.names.sorted() {
+                    @parts.push(name + ": " + @self.written_part(value.parts[value.slot(name)], depth, at))
+                }
+                value.label + "\{" + parts.join(", ") + "}"
+            }
+            "failed" => "error(" + value.message.debug() + ")"
+            "code" => "code"
+            "type" => value.label
+            "function" => {
+                @self.problem(at, "a function has no text while compiling")
+                ""
+            }
+            else => "{value}"
+        }
+    }
+
+    written_part(@self, value: _, depth: i64, at: Expr) : str {
+        text = @self.own_text(value, [["Debug", "debug"], ["Display", "display"], ["ToString", "to_str"]], at)
+        text == none ? @self.written(value, depth + 1, at) : text
+    }
+
+    /// `value.hash()`. Values that are the same have the same hash.
+    hashed(@self, value: _, at: Expr) : i64 {
+        method = self.own(value, "Hash", "hash")
+        if method != none { return @self.whole(@self.invoke(method, [value], at), at) }
+        if !self.holds_hash(value) { return @self.shown(value, at).hash() }
+        all: _ = [when what(value) {
+            "array" => "["
+            "map" => "\{"
+            else => value.label + "\{"
+        }]
+        when what(value) {
+            "array" => { for value { @all.push(@self.hashed(it, at)) } }
+            "map" => { for key in value { @all.push(@self.hashed(value[key], at)) } }
+            else => {
+                for name in value.names.sorted() { @all.push(@self.hashed(value.parts[value.slot(name)], at)) }
+            }
+        }
+        "{all}".hash()
+    }
+
+    /// Has a type in `value` a hash of its own?
+    holds_hash(self, value: _) : bool {
+        when what(value) {
+            "array" => value.any(self.holds_hash(it))
+            "map" => {
+                for key in value { if self.holds_hash(value[key]) { return true } }
+                false
+            }
+            "made" => self.own(value, "Hash", "hash") != none || value.parts.any(self.holds_hash(it))
+            else => false
+        }
+    }
+
+    // --- values that go to a place with a type ---
+
+    /// `value` as `demand` has it: a whole number becomes a float where one is asked for.
+    /// Where `at` stands, a value that does not meet its condition is reported.
+    fitted(@self, value: _, demand: Demand, at: Expr) : _ {
+        found = has_numbers(demand.shape) ? shaped(value, demand.shape) : value
+        large = outside(found, demand.shape)
+        if large != none {
+            @self.problem(at, "expected `{demand.name}`, " + (is_list(what(found)) || what(found) == "map" ? "but it holds" : "found") + " `{large}`")
+            return none
+        }
+        if has_condition(demand.shape) && self.goes_on() { @self.meet(found, demand.shape, at) }
+        found
+    }
+
+    /// Looks at `value`, and at what is in it, where the shape has a condition.
+    meet(@self, value: _, shape: str, at: Expr) {
+        if is_nothing(value) || !has_condition(shape) || !self.goes_on() { return }
+        rest = shape[1..len(shape)]
+        when shape[0] {
+            "?" => @self.meet(value, rest, at)
+            "c" => {
+                id = to_i64(split(rest, ";")[0]) or 0
+                @self.meet(value, after_condition(shape), at)
+                if self.goes_on() && !@self.holds(id, value, at) && self.goes_on() {
+                    text = @self.unmet(id, value, at)
+                    @self.problem(at, text)
+                }
+            }
+            "[" => { for part in listed(value) { @self.meet(part, rest, at) } }
+            "\{" => { for part in value.values() { @self.meet(part, rest, at) } }
+            else => {}
+        }
+    }
+
+    /// Does `value` meet the condition with the number `id`?
+    holds(@self, id: i64, value: _, at: Expr) : bool {
+        found = @self.invoke(self.program.conditionals[id].test, [value], at)
+        found == true
+    }
+
+    unmet(@self, id: i64, value: _, at: Expr) : str {
+        item = self.program.conditionals[id].item
+        shown = @self.shown(value, at)
+        "{shown} is not a {item.name}: `{item.written}` is false"
+    }
+
+    /// `Month.of(value)` and `Month.holds(value)`
+    of_condition(@self, id: i64, name: str, value: Expr) : _ {
+        found = @self.eval(value)
+        if !self.goes_on() { return none }
+        fits = @self.holds(id, found, value)
+        if name == "holds" || !self.goes_on() { return fits }
+        if fits { return found }
+        text = @self.unmet(id, found, value)
+        Failed{message: text}
+    }
+
+    // --- code ---
+
+    /// `'{ value }`. Its variables get names of their own before code from elsewhere comes into it:
+    /// neither can meet those of the other.
+    quoted(@self, value: Expr) : _ {
+        self.copies += 1
+        fresh = Fresh{number: self.copies}
+        code = @fresh.expr(value)
+        outer = self.bound
+        self.bound = {}
+        code = @self.expr(code)
+        self.bound = outer
+        self.goes_on() ? Quoted{code, unit: self.unit} : none
+    }
+
+    binder(@self, name: str) : str {
+        self.bound[name] = true
+        name
+    }
+
+    /// Fills `${ … }`, `#name` and the variables of the function that quotes into quoted code.
+    expr(@self, expr: Expr) : Expr {
+        if !self.goes_on() { return expr }
+        when expr.kind {
+            ExprKind.Splice { value } => @self.filled(@self.eval(value), expr)
+            ExprKind.Macro { name, open: _, input: _ } => {
+                name == "goal_type" ? expr : @self.filled(@self.meaning_of(name, expr), expr)
+            }
+            ExprKind.Call { callee, args, fill } => {
+                when callee.kind {
+                    ExprKind.Macro { name, open: _, input: _ } => {
+                        // `#twice(${x})` runs where the code goes, once what it gets is filled in.
+                        if len(functions_in(self.names, name)) > 0 {
+                            return Expr{kind: ExprKind.Call(callee, @self.exprs(args), fill), lo: expr.lo, hi: expr.hi}
+                        }
+                    }
+                    else => {}
+                }
+                @self.inside(expr)
+            }
+            ExprKind.Name { name } => {
+                if self.bound.has(name) { return expr }
+                if self.is_local(name) { return @self.filled(self.local(name), expr) }
+                if !self.reaches(name) {
+                    @self.problem(expr, "there is no `{unmarked(name)}` where this code is quoted")
+                }
+                expr
+            }
+            else => @self.inside(expr)
+        }
+    }
+
+    filled(@self, value: _, at: Expr) : Expr => self.goes_on() ? @self.literal(value, at) : at
+
+    /// Does `name` in quoted code mean something outside of it? In the function that is expanded it may
+    /// also be a variable of that function.
+    reaches(self, name: str) : bool {
+        if self.calls == 0 || self.staged_called(name) != none || name == "host" || name == "acc" || name == "_" { return true }
+        unit = self.program.units[self.unit]
+        for prefix in ["", "type ", "trait "] { if unit.scope.has(prefix + name) { return true } }
+        unit.scope.has(name + "()") || unit.spaces.has(name) || PRELUDE.has(unmarked(name)) || is_builtin_name(unmarked(name))
+    }
+
+    /// Code that a function gave runs where it is put. A function that makes code itself passes it on.
+    put(@self, value: _, at: Expr) : _ {
+        if self.keeps_code || !self.goes_on() || what(value) != "code" { return value }
+        @self.eval(@self.literal(value, at))
+    }
+
+    /// A place of its own for new code at `at`.
+    new_place(@self, at: i64) : i64 {
+        self.marks += 1
+        marked_place(at, self.marks)
+    }
+
+    /// Code with `value` as its result, for the place of `at` in this file.
+    literal(@self, value: _, at: Expr) : Expr {
+        lo = @self.new_place(at.lo)
+        hi = @self.new_place(at.hi)
+        kind = when what(value) {
+            "none" => ExprKind.Absent
+            "bool" => ExprKind.Bool(value)
+            "i64" => ExprKind.Int(value)
+            "f64" => ExprKind.Float(float_text(value))
+            "duration" => ExprKind.Duration(Expr{kind: ExprKind.Int(nanoseconds(value)), lo, hi}, "ns")
+            "str" => ExprKind.Text(in_quotes(value))
+            "array" => ExprKind.Array(@self.literals(value, at))
+            "range" => {
+                ends = @self.literals([first_of(value), first_of(value) + len(value)], at)
+                ExprKind.Range(ends[0], ends[1])
+            }
+            "map" => @self.map_literal(value, at)
+            "made" => {
+                if value.at < 0 {
+                    fields = []
+                    parts = @self.literals(value.parts, at)
+                    for part in parts {
+                        @fields.push(FieldValue{name: value.names[index], value: part, lo: part.lo, hi: part.hi})
+                    }
+                    ExprKind.Struct(none, @self.type_name(value.type), fields)
+                } else {
+                    entry = self.program.types[value.type]
+                    ExprKind.Case(@self.type_name(value.type), entry.cases[value.at].name, @self.literals(value.parts, at))
+                }
+            }
+            "code" => { return @self.placed(value, at) }
+            "type" => ExprKind.Name(@self.type_name(value.id))
+            "function" => { return @self.function_code(value, at) }
+            else => {
+                @self.problem(at, "this failed: {value.message}")
+                ExprKind.Absent
+            }
+        }
+        Expr{kind, lo, hi}
+    }
+
+    literals(@self, values: _, at: Expr) : _ {
+        found = []
+        for value in values { @found.push(@self.literal(value, at)) }
+        found
+    }
+
+    map_literal(@self, value: _, at: Expr) : ExprKind {
+        names = []
+        for name in value { @names.push(name) }
+        parts = @self.literals(names.map(value[it]), at)
+        if names.all(is_word(it)) {
+            return ExprKind.Record(parts.map(|part: Expr| => FieldValue{name: names[index], value: part, lo: part.lo, hi: part.hi}))
+        }
+        entries = []
+        for part in parts {
+            @entries.push(Entry{name: names[index], key: none, quoted: true, value: part, lo: part.lo, hi: part.hi})
+        }
+        ExprKind.Map(entries)
+    }
+
+    function_code(@self, value: _, at: Expr) : Expr {
+        when value {
+            Closure => {
+                // The variables that it captured are gone when the program runs; their values are not.
+                outer = [self.unit, self.bound, self.runs]
+                vars = value.vars
+                @vars.remove("#step")
+                @self.frames.push(Frame{vars})
+                @self.go_to(value.unit, value.runs)
+                self.bound = {}
+                code = value.expr
+                code = @self.expr(code)
+                @self.frames.pop()
+                self.bound = outer[1]
+                @self.go_to(outer[0], outer[2])
+                @self.placed(Quoted{code, unit: value.unit}, at)
+            }
+            else => Expr{kind: ExprKind.Name(value.name), lo: at.lo, hi: at.hi}
+        }
+    }
+
+    /// What the type `id` is called in this file.
+    type_name(@self, id: i64) : str {
+        entry = self.program.types[id]
+        if self.type_called(entry.name) == id { return entry.name }
+        name = with_home(entry.key == "" ? entry.name : entry.key, entry.unit)
+        self.program.units[self.unit].scope["type " + name] = Meaning.Type(id)
+        self.names = self.program.units[self.unit].scope
+        name
+    }
+
+    /// Quoted code for this file, with places of its own.
+    placed(@self, value: Quoted, at: Expr) : Expr {
+        gathered = Gathered{}
+        @gathered.expr(value.code)
+        places = gathered.places.keys().map(gathered.places[it]).sorted()
+        moved = {}
+        for place in places {
+            moved["{place}"] = @self.new_place(value.unit == self.unit ? place : at.lo)
+        }
+        self.steps += len(places)
+        mover = Mover{from: self.program.units[value.unit], home: value.unit, is_foreign: value.unit != self.unit, moved}
+        code = @mover.expr(value.code)
+        for name in mover.brought { @self.program.bring(name, self.unit) }
+        self.names = self.program.units[self.unit].scope
+        code
+    }
+}
+
+/// Gives the variables that quoted code introduces names of their own.
+Fresh: Rewrite = {
+    number: i64
+    names: _ = {}
+
+    binder(@self, name: str) : str {
+        if !self.names.has(name) { self.names[name] = "__{unmarked(name)}_q{self.number}" }
+        self.names[name]
+    }
+
+    expr(@self, expr: Expr) : Expr {
+        when expr.kind {
+            // What is filled in is written in names of the function that quotes.
+            ExprKind.Splice { value: _ } => expr
+            ExprKind.Name { name } => {
+                fresh = self.names[name]
+                fresh == none ? expr : Expr{kind: ExprKind.Name(fresh), lo: expr.lo, hi: expr.hi}
+            }
+            else => @self.inside(expr)
+        }
+    }
+}
+
+/// Collects the places in a piece of code.
+Gathered: Rewrite = {
+    places: _ = {}
+
+    at(@self, place: i64) : i64 {
+        self.places["{place}"] = place
+        place
+    }
+}
+
+/// Gives a piece of code new places, and names that mean the same in another file.
+Mover: Rewrite = {
+    from: Unit
+    home: i64
+    is_foreign: bool
+    moved: _
+    /// The names of the file it is from.
+    brought: _ = {}
+
+    at(@self, place: i64) : i64 => self.moved["{place}"] or place
+
+    named(@self, name: str) : str {
+        if !self.is_foreign || home_of(name) >= 0 || !self.from.knows(name) { return name }
+        marked = with_home(name, self.home)
+        self.brought[marked] = true
+        marked
+    }
+}
+
+/// Does `function` give quoted code? Then it only runs while the program is compiled.
++makes_code(function: Function) : bool {
+    result = function.result
+    if result != none {
+        when result.kind {
+            TypeKind.Quoted { inner: _ } => { return true }
+            else => {}
+        }
+    }
+    when function.body {
+        Body.Value { value } => is_quote(value)
+        Body.Steps { block } => {
+            if len(block.stmts) == 0 { return false }
+            when block.stmts[len(block.stmts) - 1].kind {
+                StmtKind.Value { value } => is_quote(value)
+                StmtKind.Return { value } => value != none && is_quote(value)
+                else => false
+            }
+        }
+    }
+}
+
++is_quote(expr: Expr) : bool {
+    when expr.kind {
+        ExprKind.Quote { value: _ } => true
+        else => false
+    }
+}
+
+/// `@x`, but not `@x.pop()`, which is a value.
+is_marked(expr: Expr) : bool {
+    when expr.kind {
+        ExprKind.Unary { op, value } => op == "@" && root(value) != ""
+        else => false
+    }
+}
+
+/// Does what `action` says to the part of `place` that `steps` from `at` on lead to. Says what is wrong.
+changed(@place: _, steps: _, at: i64, action: Change) : str {
+    if at == len(steps) {
+        when action {
+            Change.Store { value } => { place = value }
+            Change.Push { value } => @place.push(value)
+            Change.Append { text } => { place += text }
+        }
+        return ""
+    }
+    step = steps[at]
+    when what(place) {
+        "made" => {
+            slot = step.is_field ? place.slot(step.key) : -1
+            if slot >= 0 { return changed(@place.parts[slot], steps, at + 1, action) }
+        }
+        "map" => {
+            if what(step.key) != "str" { return "the keys of a map are text, not {run_time_kind(step.key)}" }
+            if place.has(step.key) { return changed(@place[step.key], steps, at + 1, action) }
+            if at == len(steps) - 1 {
+                when action {
+                    Change.Store { value } => {
+                        place[step.key] = value
+                        return ""
+                    }
+                    else => {}
+                }
+            }
+        }
+        "range" => {
+            place = listed(place)
+            return changed(@place, steps, at, action)
+        }
+        "array" => {
+            if what(step.key) == "i64" {
+                if step.key < 0 || step.key >= len(place) { return "index {step.key} is out of bounds for length {len(place)}" }
+                return changed(@place[step.key], steps, at + 1, action)
+            }
+        }
+        else => {}
+    }
+    "this part of {named_kind(place)} does not exist"
+}
+
+/// What a value is: a name of `KINDS`.
++what(value: _) : str {
+    kind = host.__kind(value)
+    if kind != "struct" { return kind }
+    when value {
+        Made => "made"
+        Failed => "failed"
+        Quoted => "code"
+        TypeOf => "type"
+        else => "function"
+    }
+}
+
++named_kind(value: _) : str => what(value) == "made" && value.at >= 0 ? "a variant" : KINDS[what(value)]
+
+/// The name that the running program has for this kind of value.
+run_time_kind(value: _) : str {
+    kind = what(value)
+    when kind {
+        "made" => value.at < 0 ? "struct" : "enum"
+        "failed" => "error"
+        "code" => "function"
+        "type" => "function"
+        else => kind
+    }
+}
+
+is_named(value: _) : bool {
+    when value {
+        Named => true
+        else => false
+    }
+}
+
+is_nothing(value: _) : bool => value == none || what(value) == "failed"
+
+is_list(kind: str) : bool => kind == "array" || kind == "range"
+
+is_number(value: _) : bool {
+    kind = host.__kind(value)
+    kind == "i64" || kind == "f64"
+}
+
+/// Does the text of the value need no look at any type?
+is_simple(value: _) : bool {
+    kind = host.__kind(value)
+    kind != "struct" && kind != "array" && kind != "map"
+}
+
+/// A `bool`, or a case without values, as the number that it is in an order and in sums.
+counted(value: _) : _ {
+    when what(value) {
+        "bool" => value ? 1 : 0
+        "made" => value.at >= 0 && len(value.parts) == 0 ? value.at : value
+        else => value
+    }
+}
+
+names_of(things: _) : _ => things.map(it.name)
+
+/// The shape without the conditions that stand before it.
+after_condition(shape: str) : str => shape[0] == "c" ? after_condition(byte_slice(shape, byte_find(shape, ";") + 1, byte_len(shape))) : shape
+
+/// `value` with its numbers as the shape says.
+shaped(value: _, whole: str) : _ {
+    if value == none { return none }
+    shape = after_condition(whole)
+    first = shape[0]
+    rest = shape[1..len(shape)]
+    when first {
+        "?" => shaped(value, rest)
+        "g" => {
+            kind = what(value)
+            kind == "i64" || kind == "f64" ? rounded(value) : value
+        }
+        "i" | "x" | "h" | "w" | "X" | "H" | "W" => what(value) == "made" ? counted(value) : value
+        "f" => what(value) == "i64" ? to_float(value) : value
+        "[" => is_list(what(value)) && has_numbers(rest) && !(what(value) == "range" && !rest.contains("f") && !rest.contains("g")) ? listed(value).map(shaped(it, rest)) : value
+        "\{" => {
+            if what(value) != "map" || !has_numbers(rest) { return value }
+            found = {}
+            for key in value { found[key] = shaped(value[key], rest) }
+            found
+        }
+        else => value
+    }
+}
+
+/// The nearest number that an `f32` can be.
+rounded(value: _) : _ {
+    near: f32 = value
+    near
+}
+
+/// The first whole number in `value` that is too small or too large for this shape, or `none`.
+outside(value: _, whole: str) : _ {
+    if value == none || !["x", "h", "w", "X", "H", "W"].any(whole.contains(it)) { return none }
+    shape = after_condition(whole)
+    rest = shape[1..len(shape)]
+    kind = what(value)
+    when shape[0] {
+        "?" => { return outside(value, rest) }
+        "[" => {
+            if is_list(kind) { for part in listed(value) { if outside(part, rest) != none { return outside(part, rest) } } }
+        }
+        "\{" => {
+            if kind == "map" { for part in value.values() { if outside(part, rest) != none { return outside(part, rest) } } }
+        }
+        else => { if is_whole(shape) && kind == "i64" && !is_within(value, shape) { return value } }
+    }
+    none
+}
+
+/// How well a value goes to a place of this shape: -1 if it does not, 0 if anything does, 1 if it has to
+/// change, and 2 if it is what is asked for.
+fitness(value: _, whole: str) : i64 {
+    shape = after_condition(whole)
+    kind = what(value)
+    rest = shape[1..len(shape)]
+    when shape[0] {
+        "*" => 0
+        "?" => is_nothing(value) ? 1 : fitness(value, rest)
+        "i" | "x" | "h" | "w" | "X" | "H" | "W" => kind == "i64" ? 2 : kind == "made" && what(counted(value)) == "i64" ? 1 : -1
+        "f" | "g" => kind == "f64" ? 2 : kind == "i64" ? 1 : -1
+        "b" => kind == "bool" ? 2 : -1
+        "s" => kind == "str" ? 2 : -1
+        "d" => kind == "duration" ? 2 : -1
+        "n" => kind == "made" && starts_with(rest, "{value.type};") ? 2 : -1
+        "[" => {
+            if !is_list(kind) { return -1 }
+            worst_fit(kind == "range" ? [0] : value, rest)
+        }
+        "\{" => kind == "map" ? worst_fit(value.values(), rest) : -1
+        else => 0
+    }
+}
+
+worst_fit(items: _, shape: str) : i64 {
+    worst = 2
+    for items {
+        one = fitness(it, shape)
+        if one < worst { worst = one }
+    }
+    worst
+}
+
+is_word(name: str) : bool {
+    for 0..byte_len(name) {
+        b = byte_slice(name, it, it + 1)
+        is_letter = b >= "a" && b <= "z" || b >= "A" && b <= "Z" || b == "_"
+        if !is_letter && !(it > 0 && b >= "0" && b <= "9") { return false }
+    }
+    name != ""
+}
+
+/// A float as it is written in a program.
+float_text(value: f64) : str {
+    text = "{value}"
+    if text == "inf" { return "1e999" }
+    if text == "-inf" { return "-1e999" }
+    if text == "NaN" { return "(0.0/0.0)" }
+    // The text of a zero says nothing about its sign.
+    if value == 0.0 && 1.0 / value < 0.0 { return "-0.0" }
+    byte_find(text, ".") < 0 ? text + ".0" : text
+}
+
+test "texts of floats keep what kind of number it is" {
+    assert_eq([float_text(3.0), float_text(-0.5), float_text(-0.0), float_text(1.0 / 0.0)], ["3.0", "-0.5", "-0.0", "1e999"])
+}
+
+test "a value finds its place in a shape" {
+    assert_eq(shaped([1, 2.5], "[f"), [1.0, 2.5])
+    assert_eq([fitness([1], "[i"), fitness([1], "[f"), fitness("a", "i"), fitness(none, "?s")], [2, 1, -1, 1])
+}

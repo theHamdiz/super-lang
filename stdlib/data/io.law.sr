@@ -1,0 +1,137 @@
+//! Laws for `std.data.io`: frames survive CSV text, sheets and workbook bytes, and a sheet column
+//! gets the dtype its cells allow.
+
+use std.core.str
+use std.data.column
+use std.data.expr
+use std.data.frame
+use std.data.plan
+use std.fmt.csv
+use std.fmt.xlsx
+
+law_text(v: i64) : str => ["a", "007", "x,y", "q\"", "two\nlines", "é 🚀", " pad ", "1.5.2", "True story"][(v & 1023) % 9]
+
+/// A frame of all dtypes with nulls; every column has at least one value that shows its dtype.
+law_frame(ks: _) : Frame {
+    n, x, b, s = IntCol.new("n"), FloatCol.new("x,1"), BoolCol.new("b"), StrCol.new("say \"s\"")
+    @n.push(-7)
+    @x.push(0.5)
+    @b.push(true)
+    @s.push("t")
+    for ks {
+        if (it & 3) == 0 { @n.push_null() } else { @n.push(it >> 11) }
+        if (it & 12) == 0 { @x.push_null() } else { @x.push(host.sys_to_float(it >> 20) / 64.0) }
+        if (it & 48) == 0 { @b.push_null() } else { @b.push((it & 64) != 0) }
+        if (it & 384) == 0 { @s.push_null() } else { @s.push(law_text(it >> 9)) }
+    }
+    f = Frame.new()
+    @f.add_int(n)
+    @f.add_float(x)
+    @f.add_bool(b)
+    @f.add_str(s)
+    f
+}
+
+#law("a frame comes back from its CSV text")
+io_csv(ks: _) {
+    f = law_frame(ks)
+    text = frame_to_csv(f)
+    #assert(frame_from_csv(text, true).same_as(f))
+    rows = csv_parse(text)
+    #assert(host.sys_arr_len(rows) == f.nrows + 1 && rows[0] == f.names && rows == frame_to_rows(f, true))
+    bare = frame_from_csv(text, false)
+    #assert(bare.nrows == f.nrows + 1 && bare.names == ["c0", "c1", "c2", "c3"] && bare.kinds == [DT_STR, DT_STR, DT_STR, DT_STR])
+}
+
+#law("a frame comes back from a sheet and from the bytes of a workbook")
+io_sheet(ks: _, i: i64) {
+    f = law_frame(ks)
+    // A sheet holds numbers as floats: ints up to 2^53 are exact.
+    big = f.get_int("n").vals.map(it >> (host.sys_abs(it) > 9007199254740992 ? 10 : 0))
+    @f.add_int(IntCol.{name: "n", vals: big, nulls: f.get_int("n").nulls})
+    sh = frame_to_sheet(f, "S")
+    #assert(sh.height() == f.nrows + 1 && sh.width() == 4 && sh.name == "S")
+    for ci in 0..4 {
+        #assert(sh.get(0, ci).text == f.names[ci])
+        for 0..f.nrows {
+            c = sh.get(it + 1, ci)
+            #assert((c.kind == XL_EMPTY) == f.is_null_at(it, ci) && c.kind == io_cell(f.cell(it, ci)).kind)
+        }
+    }
+    #assert(frame_from_sheet(sh, true).same_as(f))
+    wb = frame_to_workbook(f, "bad/name")
+    #assert(wb.sheet_names() == ["Sheet1"] && frame_from_workbook(wb, 0, true).same_as(f))
+    #assert(frame_from_workbook(wb, i < 0 ? i : i + 1 | 1, true).width() == 0)
+}
+
+#law("workbook bytes are read back by sheet name, or refused")
+io_bytes(ks: _) {
+    // Bytes are slow to write and read; a few rows show as much as many.
+    f = law_frame(ks[0..(host.sys_arr_len(ks) < 6 ? host.sys_arr_len(ks) : 6)])
+    f = f.with_column("n", expr("n % 1000000") or fail_expr())
+    bytes = frame_to_xlsx_bytes(f, "Data") or []
+    for ["", "Data"] {
+        back = frame_from_xlsx_bytes(bytes, it) or Frame.new()
+        #assert(back.same_as(f))
+    }
+    #assert(host.__is_err(frame_from_xlsx_bytes(bytes, "Other")) && host.__is_err(frame_from_xlsx_bytes([1, 2, 3], "")))
+}
+
+#law("a sheet column takes the narrowest dtype that holds all of its cells")
+io_kinds(ks: _, i: i64) {
+    rows = []
+    first = i & 1
+    if first == 1 { rows = [[xl_text("name")]] }
+    ints, floats, flags, texts = 0, 0, 0, 0
+    // Columns without texts are common enough to be seen only when most have none.
+    most = (i >> 1) & 3
+    for ks {
+        what = (it & 15) % (most + 2)
+        cell = xl_empty()
+        if what == 1 {
+            cell = xl_num(host.sys_to_float(it >> 13))
+            ints += host.sys_abs(it >> 13) <= 9007199254740992 ? 1 : 0
+        }
+        if what == 2 {
+            cell = xl_num(host.sys_to_float((it >> 40) * 2 + 1) / 2.0)
+            floats += 1
+        }
+        if what == 3 {
+            cell = xl_bool((it & 16) != 0)
+            flags += 1
+        }
+        if what == 4 {
+            cell = xl_text(law_text(it >> 5))
+            texts += 1
+        }
+        rows = host.sys_arr_push(rows, [cell])
+    }
+    sh = XlSheet.{name: "S", rows}
+    numbers = ints + floats
+    want = DT_STR
+    if texts == 0 && flags == 0 && numbers > 0 { want = floats > 0 ? DT_FLOAT : DT_INT }
+    if texts == 0 && numbers == 0 && flags > 0 { want = DT_BOOL }
+    if host.sys_arr_len(rows) == 0 { return }
+    #assert(io_column_kind(sh, 0, first) == want)
+    f = frame_from_sheet(sh, first == 1)
+    #assert(f.names == [first == 1 ? "name" : "c0"] && f.kinds == [want] && f.nrows == host.sys_arr_len(ks))
+    for 0..f.nrows {
+        c = sh.get(it + first, 0)
+        #assert(f.is_null_at(it, 0) == (c.kind == XL_EMPTY))
+        if c.kind == XL_NUM && want != DT_STR { #assert(f.cell(it, 0).num() == c.num) }
+        if c.kind == XL_BOOL && want == DT_BOOL { #assert(f.cell(it, 0).b == c.flag) }
+        if want == DT_STR { #assert(f.text_at(it, 0) == c.show()) }
+    }
+}
+
+#law("sheet columns get distinct names")
+io_names(ks: _) {
+    head = ks.map(xl_text(["a", "", "a_2", "b", "c1"][(it & 1023) % 5]))
+    ensure host.sys_arr_len(head) > 0 else { return }
+    f = frame_from_sheet(XlSheet.{name: "S", rows: [head]}, true)
+    #assert(f.width() == host.sys_arr_len(head) && f.nrows == 0)
+    for f.names {
+        #assert(f.col_index(it) == index && it != "" && !(f.has_col(io_unique_name(f, it, index))))
+        #assert(head[index].text == "" ? starts_with(it, "c{index}") : starts_with(it, head[index].text))
+    }
+}

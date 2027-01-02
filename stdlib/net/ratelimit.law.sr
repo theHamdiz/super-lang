@@ -1,0 +1,119 @@
+//! Laws for `std.net.ratelimit`: both algorithms give one answer, that answer never exceeds the
+//! rate and never falls short of it, and the times it names are exact.
+
+/// `n` in 0 to `top`, excluded.
+law_pick(n: i64, top: i64) : i64 => (n & 65535) % top
+
+/// A small rate from three numbers.
+law_rate(count: i64, per: i64, burst: i64) : Rate {
+    Rate.new(1 + law_pick(count, 12), Duration.ns(1 + law_pick(per, 12)), 1 + law_pick(burst, 6)) or Rate{}
+}
+
+#law("a rate is the fraction it was given, in lowest terms, and a burst comes back in the time it takes")
+rate_is_exact() {
+    for 0..512 {
+        count, per, burst = 1 + it % 8, 1 + it / 8 % 8, 1 + it / 64
+        rate = Rate.new(count, Duration.ns(per), burst) or Rate{per: 1000}
+        #assert(rate.gain * per == rate.per * count && rate.burst == burst)
+        for 2..9 { #assert(rate.gain % it != 0 || rate.per % it != 0) }
+        refill = rate.refill().ns
+        #assert(refill * count >= burst * per && (refill - 1) * count < burst * per)
+    }
+}
+
+#law("one step of the token bucket and one of the cell rate algorithm agree, whatever was used before")
+rate_bucket_is_gcra() {
+    // 3 requests in 5 ns, at most 3 at once: 15 parts. Every state, and requests up to too many.
+    rate = Rate{gain: 3, per: 5, burst: 3}
+    for used in 0..16 {
+        for n in 0..7 {
+            for now in [0, 1, 2, 1000, 1700000000000000000] {
+                bucket = TokenBucket{rate, used, at_ns: now}
+                gcra = Gcra{rate, full_ns: now + used / 3, full_part: used % 3}
+                #assert(@bucket.take(now, n) == @gcra.take(now, n))
+                #assert(gcra.full_ns - now == bucket.used / 3 && gcra.full_part == bucket.used % 3)
+            }
+        }
+    }
+}
+
+#law("both algorithms agree on every request, and allow what an exact count of parts allows")
+rate_agree(count: i64, per: i64, burst: i64, xs: _) {
+    rate = law_rate(count, per, burst)
+    bucket, gcra = TokenBucket.new(rate), Gcra.new(rate)
+    now, missing = 0, 0
+    for xs {
+        pause, n = law_pick(it, 7), law_pick(it >> 4, 4)
+        now += pause
+        for 0..pause { missing = if missing < rate.gain { 0 } else { missing - rate.gain } }
+        fits = missing + n * rate.per <= rate.burst * rate.per
+        #assert(bucket.peek(now, n) == gcra.peek(now, n))
+        answer = @bucket.take(now, n)
+        #assert(answer == @gcra.take(now, n) && answer.allowed == fits)
+        if fits { missing += n * rate.per }
+        #assert(answer.remaining == rate.burst - (missing + rate.per - 1) / rate.per)
+    }
+}
+
+#law("who always asks gets the burst and then the rate, to the last request")
+rate_never_drifts(count: i64, per: i64, burst: i64, time: i64) {
+    rate = law_rate(count, per, burst)
+    // One request at most comes back in a nanosecond, so that asking once each time is enough, and
+    // what came back in part never meets a full bucket.
+    ensure rate.gain <= rate.per && rate.burst >= 2 else { return }
+    gcra = Gcra.new(rate)
+    got = 0
+    for 0..rate.burst { if @gcra.take(0, 1).allowed { got += 1 } }
+    span = law_pick(time, 200)
+    for 1..(span + 1) { if @gcra.take(it, 1).allowed { got += 1 } }
+    #assert(got == rate.burst + span * rate.gain / rate.per)
+}
+
+#law("a refused request is allowed after exactly the time it was told, and not a nanosecond before")
+rate_retry_is_exact(used: i64, n: i64) {
+    ensure used >= 0 && used <= 21 && n >= 1 && n <= 4 else { return }
+    rate = Rate{gain: 4, per: 7, burst: 3}
+    bucket = TokenBucket{rate, used, at_ns: 100}
+    answer = bucket.peek(100, n)
+    wait = answer.retry_ns or {
+        #assert(n > 3)
+        return
+    }
+    #assert(answer.allowed == (wait == 0) && bucket.peek(100 + wait, n).allowed)
+    if wait > 0 { #assert(!bucket.peek(99 + wait, n).allowed) }
+    #assert(bucket.peek(100 + answer.reset_ns, 3).allowed)
+}
+
+#law("the headers never tell a client to come back too early, nor more than a second too late")
+rate_headers_round_up(retry: i64, reset: i64) {
+    ensure retry >= 0 && retry <= 60000000000 && reset >= retry && reset <= 60000000000 else { return }
+    seconds = whole_seconds(retry)
+    #assert(seconds * 1000000000 >= retry && (seconds - 1) * 1000000000 < retry)
+    #assert(whole_seconds(reset) >= seconds)
+}
+
+#law("a key gets the answers of a limit of its own, however often idle keys are forgotten")
+rate_keys_are_apart(count: i64, per: i64, burst: i64, xs: _) {
+    rate = law_rate(count, per, burst)
+    limits = KeyedLimiter.new(rate, 100)
+    alone = [Gcra.new(rate); 4]
+    now = 0
+    for xs {
+        who, n = law_pick(it, 4), law_pick(it >> 2, 3)
+        now += law_pick(it >> 4, 9)
+        #assert(limits.peek("k{who}", now, n) == alone[who].peek(now, n))
+        #assert(@limits.take("k{who}", now, n) == @alone[who].take(now, n))
+        if law_pick(it >> 8, 3) == 0 { @limits.sweep(now) }
+        #assert(limits.len() <= 4)
+    }
+}
+
+#law("the number of remembered keys stays within its limit")
+rate_keys_are_bounded(most: i64, xs: _) {
+    room = 2 + law_pick(most, 5)
+    limits = KeyedLimiter.new(Rate{per: 1000, burst: 1}, room)
+    for xs {
+        #assert(@limits.take("{it}", index, 1).allowed || xs[0..index].contains(it))
+        #assert(limits.len() <= room && limits.len() >= 1)
+    }
+}

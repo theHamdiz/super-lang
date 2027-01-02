@@ -1,0 +1,510 @@
+//! Certificates (RFC 5280): what one says, and whether somebody who is trusted vouches for it.
+
+use der.{FIRST, INTEGER, NAME, OCTETS, Reader, SECOND, SEQUENCE}
+use pem.{blocks}
+use sign.{algorithm_for, EC, ED, is_signed_with, RSA}
+use wire.{lowered}
+use words.{split}
+
+BOOLEAN = 1
+SHORT_TIME = 23
+LONG_TIME = 24
+EXTENSIONS = 163
+/// The kinds of names: one of a host, an address, and the one of an owner.
+HOST_NAME = 130
+ADDRESS = 135
+OWNER = 164
+
+/// For what the owner of a key uses it (OIDs).
++TO_SERVE = "2b06010505070301"
++TO_ASK = "2b06010505070302"
+
+/// The bit of a key that signs certificates.
+SIGNS = 5
+
++Certificate = {
+    data: _
+    /// The part that is signed.
+    content: _
+    subject: _
+    issuer: _
+    key: _
+    // In seconds since 1970.
+    from: i64
+    until: i64
+    signing: Signing
+    signature: _
+    is_ca: bool = false
+    /// How many more certificates may stand below the next one, or -1.
+    depth: i64 = -1
+    /// Whether its key may sign certificates.
+    may_sign: bool = true
+    purposes: [str] = []
+    names: [str] = []
+    addresses: [_] = []
+    allowed: Scope = Scope{}
+    refused: Scope = Scope{}
+
+    /// The name of the kind of its key, or "".
+    kind(self) : str {
+        r = Reader.of(self.key)
+        all = @r.take(SEQUENCE) or return ""
+        kind = @all.take(SEQUENCE) or return ""
+        name_in(@kind) or ""
+    }
+}
+
+/// The hash of a signature, 0 for one that is not known here.
+Signing = {
+    /// The name of the kind of key that makes it (OID).
+    kind: str
+    hash_size: i64
+    is_salted: bool
+}
+
+/// Names that a certificate may be for: domains, and networks as address and mask.
+Scope = {
+    domains: [str] = []
+    networks: [_] = []
+    /// There are names of owners too.
+    has_owners: bool = false
+}
+
+SIGNINGS = {
+    "2a8648ce3d040302": Signing{kind: EC, hash_size: 32, is_salted: false}
+    "2a8648ce3d040303": Signing{kind: EC, hash_size: 48, is_salted: false}
+    "2a8648ce3d040304": Signing{kind: EC, hash_size: 64, is_salted: false}
+    "2a864886f70d01010b": Signing{kind: RSA, hash_size: 32, is_salted: false}
+    "2a864886f70d01010c": Signing{kind: RSA, hash_size: 48, is_salted: false}
+    "2a864886f70d01010d": Signing{kind: RSA, hash_size: 64, is_salted: false}
+    "2b6570": Signing{kind: ED, hash_size: 64, is_salted: false}
+}
+SALTED = "2a864886f70d01010a"
+HASHES = {"608648016503040201": 32, "608648016503040202": 48, "608648016503040203": 64}
+
+/// The name in hexadecimal digits.
+name_in(@r: Reader) : str? => host.sys_hex_encode((@r.take(NAME) or return none).bytes())
+
+read_signing(r: Reader) : Signing? {
+    name = name_in(@r) or return none
+    if name != SALTED { return SIGNINGS[name] or Signing{kind: "", hash_size: 0, is_salted: false} }
+    list = @r.take(SEQUENCE) or return none
+    // The hash, the same for the mask, and a salt of the same size.
+    hash_size = salted_hash(@list) or 0
+    Signing{kind: RSA, hash_size, is_salted: true}
+}
+
+salted_hash(@list: Reader) : i64? {
+    first = @list.take(160) or return none
+    kind = @first.take(SEQUENCE) or return none
+    size = HASHES[name_in(@kind) or return none] or return none
+    second = @list.take(161) or return none
+    mask = @second.take(SEQUENCE) or return none
+    _ = name_in(@mask) or return none
+    inner = @mask.take(SEQUENCE) or return none
+    if HASHES[name_in(@inner) or return none] != size { return none }
+    third = @list.take(162) or return none
+    salt = @third.number() or return none
+    salt == [size] ? size : none
+}
+
+/// The next part with its tag and length.
+whole(@r: Reader, tag: i64) : _? {
+    from = r.at
+    _ = @r.take(tag) or return none
+    host.sys_bytes_slice(r.data, from, r.at)
+}
+
+/// A time in seconds since 1970.
+time_in(@r: Reader) : i64? {
+    is_long = r.begins(LONG_TIME)
+    text = host.sys_bytes_to_str((@r.take(is_long ? LONG_TIME : SHORT_TIME) or return none).bytes())
+    if !is_long { text = (text < "5" ? "20" : "19") + text }
+    if host.sys_byte_len(text) != 15 || host.sys_byte_at(text, 14) != 90 { return none }
+    for 0..14 {
+        if host.sys_byte_at(text, it) < 48 || host.sys_byte_at(text, it) > 57 { return none }
+    }
+    year, month, day = digits(text, 0, 4), digits(text, 4, 6), digits(text, 6, 8)
+    if month < 1 || month > 12 || day < 1 || day > 31 { return none }
+    // Years begin in March here, so that a leap day is the last one.
+    y = month > 2 ? year : year - 1
+    days = 365 * y + y / 4 - y / 100 + y / 400 + (153 * ((month + 9) % 12) + 2) / 5 + day - 719469
+    86400 * days + 3600 * digits(text, 8, 10) + 60 * digits(text, 10, 12) + digits(text, 12, 14)
+}
+
+digits(text: str, from: i64, to: i64) : i64 {
+    n = 0
+    for from..to { n = 10 * n + host.sys_byte_at(text, it) - 48 }
+    n
+}
+
+/// What the bytes say, or none if they are no certificate, or one with an important part that is not known here. That
+/// does not matter for `is_root`, because the user trusts it as it is.
++read_certificate(data: _, is_root: bool) : Certificate? {
+    r = Reader.of(data)
+    all = @r.take(SEQUENCE) or return none
+    before = all
+    content = whole(@all, SEQUENCE) or return none
+    inside = @before.take(SEQUENCE) or return none
+    outer = whole(@all, SEQUENCE) or return none
+    signature = @all.bits() or return none
+    if !all.is_empty() || !r.is_empty() { return none }
+    version = @inside.take(FIRST) or return none
+    if (@version.number() or return none) != [2] { return none }
+    _ = @inside.take(INTEGER) or return none
+    inner = whole(@inside, SEQUENCE) or return none
+    if inner != outer { return none }
+    kind = Reader.of(outer)
+    signing = read_signing(@kind.take(SEQUENCE) or return none) or return none
+    issuer = whole(@inside, SEQUENCE) or return none
+    times = @inside.take(SEQUENCE) or return none
+    from = time_in(@times) or return none
+    until = time_in(@times) or return none
+    subject = whole(@inside, SEQUENCE) or return none
+    key = whole(@inside, SEQUENCE) or return none
+    c = Certificate{data, content, subject, issuer, key, from, until, signing, signature}
+    // Two numbers that nobody uses may stand here.
+    for [129, 130] {
+        if inside.begins(it) { _ = @inside.take(it) or return none }
+    }
+    if inside.is_empty() { return c }
+    more = @inside.take(EXTENSIONS) or return none
+    list = @more.take(SEQUENCE) or return none
+    if !inside.is_empty() || !more.is_empty() { return none }
+    seen = {}
+    while !list.is_empty() {
+        one = @list.take(SEQUENCE) or return none
+        name = name_in(@one) or return none
+        is_important = false
+        if one.begins(BOOLEAN) { is_important = is_true(@one) or return none }
+        value = @one.take(OCTETS) or return none
+        if seen.has(name) || !one.is_empty() { return none }
+        seen[name] = true
+        is_known = extend(@c, name, value) or return none
+        if is_important && !is_known && !is_root { return none }
+    }
+    c
+}
+
+is_true(@r: Reader) : bool? {
+    b = (@r.take(BOOLEAN) or return none).bytes()
+    len(b) == 1 ? b[0] == 255 : none
+}
+
+/// Adds what an extension says. False for one that is not known, and none for one that is wrong.
+extend(@c: Certificate, name: str, value: Reader) : bool? {
+    when name {
+        "551d13" => {
+            list = @value.take(SEQUENCE) or return none
+            if list.begins(BOOLEAN) { c.is_ca = is_true(@list) or return none }
+            if !list.is_empty() {
+                depth = @list.number() or return none
+                c.depth = len(depth) > 1 ? -1 : depth[0]
+            }
+        }
+        "551d0f" => {
+            bits = (@value.take(3) or return none).bytes()
+            c.may_sign = len(bits) > 1 && (bits[1] >>> 7 - SIGNS & 1) == 1
+        }
+        "551d25" => {
+            list = @value.take(SEQUENCE) or return none
+            while !list.is_empty() { @c.purposes.push(name_in(@list) or return none) }
+        }
+        "551d11" => {
+            list = @value.take(SEQUENCE) or return none
+            while !list.is_empty() {
+                tag = list.data[list.at]
+                one = (@list.take(tag) or return none).bytes()
+                if tag == HOST_NAME { @c.names.push(lowered(host.sys_bytes_to_str(one))) }
+                if tag == ADDRESS { @c.addresses.push(one) }
+            }
+        }
+        "551d1e" => {
+            list = @value.take(SEQUENCE) or return none
+            if list.begins(FIRST) { c.allowed = read_scope(@list.take(FIRST) or return none) or return none }
+            if list.begins(SECOND) { c.refused = read_scope(@list.take(SECOND) or return none) or return none }
+        }
+        // Where to ask whether it has been called back: nobody asks here.
+        "551d1f" => {}
+        else => { return false }
+    }
+    true
+}
+
+read_scope(r: Reader) : Scope? {
+    scope = Scope{}
+    while !r.is_empty() {
+        one = @r.take(SEQUENCE) or return none
+        if one.is_empty() { return none }
+        tag = one.data[one.at]
+        value = (@one.take(tag) or return none).bytes()
+        if tag == HOST_NAME { @scope.domains.push(lowered(host.sys_bytes_to_str(value))) }
+        if tag == ADDRESS { @scope.networks.push(value) }
+        if tag == OWNER { scope.has_owners = true }
+    }
+    scope
+}
+
+// --- names ---
+
+/// The bytes of an address, or none for the name of a host.
++address_of(text: str) : _? {
+    if host.sys_byte_find(text, ":", 0) < 0 { return four_bytes(text) }
+    halves = split(text, "::")
+    if len(halves) > 2 { return none }
+    before = groups(halves[0]) or return none
+    if len(halves) == 1 { return len(before) == 16 ? host.sys_io_array_to_bytes(before) : none }
+    after = groups(halves[1]) or return none
+    if len(before) + len(after) > 14 { return none }
+    host.sys_io_array_to_bytes(before + [0; 16 - len(before) - len(after)] + after)
+}
+
+address_text(address: _) : str {
+    if len(address) == 4 { return (0..4).map("{address[it]}").join(".") }
+    (0..len(address) / 2).map(host.sys_hex_encode(host.sys_bytes_slice(address, 2 * it, 2 * it + 2))).join(":")
+}
+
+four_bytes(text: str) : _? {
+    out: [i64] = []
+    for split(text, ".") {
+        n = number_of_digits(it, 10, 3)
+        if n < 0 || n > 255 || host.sys_byte_len(it) > 1 && host.sys_byte_at(it, 0) == 48 { return none }
+        @out.push(n)
+    }
+    len(out) == 4 ? host.sys_io_array_to_bytes(out) : none
+}
+
+/// The bytes of the groups of an address of 16 bytes. The last one may be written as a short address.
+groups(text: str) : [i64]? {
+    out: [i64] = []
+    if text == "" { return out }
+    parts = split(text, ":")
+    for part in parts {
+        if index + 1 == len(parts) && host.sys_byte_find(part, ".", 0) >= 0 {
+            last = four_bytes(part) or return none
+            for 0..4 { @out.push(last[it]) }
+            continue
+        }
+        n = number_of_digits(part, 16, 4)
+        if n < 0 { return none }
+        @out.push(n >>> 8)
+        @out.push(n & 255)
+    }
+    out
+}
+
+/// -1 if it is no number of at most `most` digits.
+number_of_digits(text: str, base: i64, most: i64) : i64 {
+    size = host.sys_byte_len(text)
+    if size == 0 || size > most { return -1 }
+    n = 0
+    for 0..size {
+        byte = host.sys_byte_at(text, it)
+        digit = byte >= 48 && byte <= 57 ? byte - 48 : (byte | 32) >= 97 && (byte | 32) <= 102 ? (byte | 32) - 87 : 99
+        if digit >= base { return -1 }
+        n = n * base + digit
+    }
+    n
+}
+
+/// Can it be the name of a host?
++is_host_name(name: str) : bool {
+    size = host.sys_byte_len(name)
+    if size == 0 || size > 253 { return false }
+    parts = split(name, ".")
+    last = parts[len(parts) - 1]
+    // Else it could be taken for an address.
+    if (0..host.sys_byte_len(last)).all(host.sys_byte_at(last, it) >= 48 && host.sys_byte_at(last, it) <= 57) { return false }
+    for part in parts {
+        length = host.sys_byte_len(part)
+        if length == 0 || length > 63 || host.sys_byte_at(part, 0) == 45 || host.sys_byte_at(part, length - 1) == 45 { return false }
+        for 0..length {
+            byte = host.sys_byte_at(part, it)
+            is_letter = byte >= 48 && byte <= 57 || (byte | 32) >= 97 && (byte | 32) <= 122 || byte == 45 || byte == 95
+            if !is_letter { return false }
+        }
+    }
+    true
+}
+
+/// Does the name in a certificate stand for that host? A `*` stands for one whole part, the first.
+fits(pattern: str, name: str) : bool {
+    if pattern == name { return true }
+    if host.sys_byte_slice(pattern, 0, 2) != "*." { return false }
+    dot = host.sys_byte_find(name, ".", 0)
+    rest = host.sys_byte_slice(pattern, 1, host.sys_byte_len(pattern))
+    dot > 0 && host.sys_byte_find(rest, ".", 1) > 0 && host.sys_byte_slice(name, dot, host.sys_byte_len(name)) == rest
+}
+
+/// Is the name in the domain? "" holds all names, and one with a dot in front only what is below it.
+is_below(name: str, domain: str) : bool {
+    if domain == "" || name == domain { return true }
+    size, end = host.sys_byte_len(name), host.sys_byte_len(domain)
+    if size <= end || host.sys_byte_slice(name, size - end, size) != domain { return false }
+    host.sys_byte_at(domain, 0) == 46 || host.sys_byte_at(name, size - end - 1) == 46
+}
+
+is_inside(address: _, network: _) : bool {
+    size = len(address)
+    len(network) == 2 * size && (0..size).all(((address[it] ^ network[it]) & network[size + it]) == 0)
+}
+
+// --- who vouches for whom ---
+
+/// Certificates that are trusted, by the names of their owners.
++Roots = {
+    by_name: _ = {}
+
+    add(@self, c: Certificate) {
+        name = host.sys_hex_encode(c.subject)
+        known = self.by_name[name] or []
+        self.by_name[name] = known + [c]
+        none
+    }
+
+    of(self, name: _) : _ => self.by_name[host.sys_hex_encode(name)] or []
+}
+
+/// The certificates in a text, in the order in which they stand there.
++certificates_in(text: str) : [_]? => (blocks(text, ["CERTIFICATE"]) or return none).map(it.data)
+
+/// Trust in all certificates of a text. If it is strict, one that cannot be read is an error, else it is left out.
++roots_in(text: str, is_strict: bool) : Roots! {
+    roots = Roots{}
+    all = certificates_in(text) or { fail "the PEM is not written right" }
+    for all {
+        c = read_certificate(it, true) or {
+            if is_strict { fail "a certificate in the PEM cannot be read" }
+            continue
+        }
+        @roots.add(c)
+    }
+    roots
+}
+
+/// Where systems have the certificates that they trust.
+SYSTEM_FILES = [
+    "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem",
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", "/etc/ssl/cert.pem", "/opt/homebrew/etc/openssl@3/cert.pem",
+]
+
+/// Trust in what this system trusts, or in the file that `SSL_CERT_FILE` names. It is read once.
++system_roots() : Roots {
+    given = host.sys_env_get("SSL_CERT_FILE") or ""
+    name = "roots " + given
+    known = host.__kept(name)
+    if known != none { return known }
+    roots = Roots{}
+    for (given == "" ? SYSTEM_FILES : [given]) {
+        text = host.sys_read_str(it) or { continue }
+        roots = roots_in(text, false) or { continue }
+        break
+    }
+    host.__keep(name, roots)
+    roots
+}
+
++UNKNOWN_ISSUER = "invalid peer certificate: UnknownIssuer"
+EXPIRED = "invalid peer certificate: certificate expired"
+TOO_EARLY = "invalid peer certificate: certificate not valid yet"
+/// How many signatures are checked, and how many names are compared, to find a way.
+MOST_STEPS = 60
+MOST_NAMES = 250000
+
+/// Looks for a way from a certificate to one that is trusted.
+Search = {
+    others: [Certificate]
+    roots: Roots
+    purpose: str
+    now: i64
+    steps: i64 = 0
+    compared: i64 = 0
+    /// The best reason that was found why there is no way.
+    why: str = UNKNOWN_ISSUER
+
+    /// `below` are the certificates from the first one to `c`.
+    reaches(@self, c: Certificate, below: [Certificate]) : bool {
+        if c.from > self.now || c.until < self.now {
+            self.why = c.until < self.now ? EXPIRED : TOO_EARLY
+            return false
+        }
+        if len(c.purposes) > 0 && !c.purposes.any(it == self.purpose) {
+            self.why = "invalid peer certificate: InvalidPurpose"
+            return false
+        }
+        path = below + [c]
+        for self.roots.of(c.issuer) {
+            if @self.vouches(it, c) && @self.allows(it, path) { return true }
+        }
+        if len(path) > 6 { return false }
+        for next in self.others {
+            is_new = path.all(it.data != next.data)
+            // The first one of the path is no CA.
+            fits_here = next.is_ca && next.may_sign && (next.depth < 0 || len(path) - 1 <= next.depth)
+            if !is_new || !fits_here || next.subject != c.issuer { continue }
+            if @self.vouches(next, c) && @self.allows(next, path) && @self.reaches(next, path) { return true }
+        }
+        false
+    }
+
+    /// Has the owner of `issuer` signed `c`? Not for ever: others choose the certificates.
+    vouches(@self, issuer: Certificate, c: Certificate) : bool {
+        self.steps += 1
+        if self.steps > MOST_STEPS || c.signing.hash_size == 0 { return false }
+        a = algorithm_for(issuer.key, c.signing.hash_size, c.signing.is_salted) or return false
+        is_good = a.kind == c.signing.kind && is_signed_with(a, issuer.key, c.content, c.signature)
+        if !is_good { self.why = "invalid peer certificate: BadSignature" }
+        is_good
+    }
+
+    /// May the owner of `c` vouch for all the names in the certificates below?
+    allows(@self, c: Certificate, path: [Certificate]) : bool {
+        rules = len(c.allowed.domains) + len(c.allowed.networks) + len(c.refused.domains) + len(c.refused.networks)
+        for path { self.compared += rules * (len(it.names) + len(it.addresses)) }
+        is_right = self.compared <= MOST_NAMES && holds(c, path)
+        if !is_right { self.why = "invalid peer certificate: NameConstraintViolation" }
+        is_right
+    }
+}
+
+/// Do all the names in the certificates of `path` keep to what `c` allows?
+holds(c: Certificate, path: [Certificate]) : bool {
+    // Rules for the names of owners are not known here, so nobody keeps to them.
+    if c.allowed.has_owners || c.refused.has_owners { return false }
+    for path {
+        for name in it.names {
+            if len(c.allowed.domains) > 0 && !c.allowed.domains.any(is_below(name, it)) { return false }
+            // A name with `*` may stand for the one that is refused.
+            if c.refused.domains.any(is_below(name, it) || fits(name, it)) { return false }
+        }
+        for address in it.addresses {
+            if len(c.allowed.networks) > 0 && !c.allowed.networks.any(is_inside(address, it)) { return false }
+            if c.refused.networks.any(is_inside(address, it)) { return false }
+        }
+    }
+    true
+}
+
+/// The certificate of the other side, which is the first of `chain`, if somebody in `roots` vouches for it.
++trusted(chain: [_], roots: Roots, purpose: str) : Certificate! {
+    ensure len(chain) > 0 else { fail "peer sent no certificates" }
+    first = read_certificate(chain[0], false) or { fail "invalid peer certificate: BadEncoding" }
+    ensure !first.is_ca else { fail "invalid peer certificate: CaUsedAsEndEntity" }
+    others: [Certificate] = []
+    for chain[1..len(chain)] {
+        c = read_certificate(it, false) or { continue }
+        @others.push(c)
+    }
+    search = Search{others, roots, purpose, now: host.sys_unix_ns() / 1000000000}
+    ensure @search.reaches(first, []) else { fail search.why }
+    first
+}
+
+/// Is the certificate for that host? Fails if it is not.
++check_name(c: Certificate, name: str) : bool! {
+    address = address_of(name)
+    is_right = address != none ? c.addresses.any(it == address) : c.names.any(fits(it, name))
+    known = (c.names + c.addresses.map(address_text(it))).join(", ")
+    ensure is_right else { fail "invalid peer certificate: certificate not valid for name \"{name}\"; it is only valid for {known}" }
+    true
+}

@@ -1,0 +1,752 @@
+//! std.sys.ffi — functions of C libraries, their structs, C strings and addresses
+//!
+//! Import with:
+//!   use std.sys.ffi
+//!   use std.sys.mem
+//!
+//!   c = CLib.system() or err { return print(err) }
+//!   length = c.fun("strlen(text: str) : i64") or err { return print(err) }
+//!   n = length.call(["seven"]) or 0                                    // 5
+//!
+//!   sort = c.fun("qsort(base: ptr, n: i64, size: i64, order: (ptr, ptr) : i32)") or err { return print(err) }
+//!   sort.call([block.address(), 3, 4, |a, b| => (mem_i32(a) or 0) - (mem_i32(b) or 0)]) or err { return print(err) }
+//!
+//! A function is declared as Super writes it, with the types of C:
+//!
+//!   i8 u8 i16 u16 i32 u32 i64 u64   whole numbers. `int` is i32. `long` and `size_t` are i64, but
+//!                                   `long` is i32 on Windows
+//!   f32 f64                         `float` and `double`
+//!   bool                            `_Bool`
+//!   str                             a text; C gets a copy that lives until the function returns
+//!   str?                            the same, or none for a null pointer
+//!   ptr                             any other address, as an i64
+//!   (ptr, i32) : i32                a function that C calls back, only as a parameter
+//!
+//! **The declaration has to be right.** Nothing can check it against the library: a wrong one, like
+//! a wrong address, ends the program or changes something else, as it does in C.
+//!
+//! A callback works until the function that got it returns; C must not keep it. It runs in the task
+//! that made the call, while the C function runs on a thread of its own. On Windows a callback cannot
+//! take f32 or f64. Structs are passed by address: `CLayout` places their fields in a `MemBuffer`.
+//! Functions with `...` and structs passed by value need a few lines of C between.
+//!
+//! Calls work on x86-64 and, but for Windows, on 64-bit ARM. A program that is linked statically can
+//! open no library, and WebAssembly has none.
+//!
+//! Public helpers are prefixed `ffi_` because modules merge flat.
+
+use std.sys.mem
+
+/// `FFI_NULL` is the null address (`0`).
++FFI_NULL = 0
+
+/// An open library. It is closed when nobody holds it any more, which is not before the last of
+/// its functions is gone.
+CHandle: Drop = {
+    id: i64 = 0
+
+    drop(@self) {
+        if self.id != 0 { _ = host.sys_ffi_close(self.id) }
+    }
+}
+
+/// A shared library.
++CLib = {
+    -handle: CHandle
+
+    /// Load the library `name`: a path, or a name that the system looks up, such as `libz.so.1`,
+    /// `libz.dylib` or `zlib1.dll`. Loading runs the code that a library has for its start.
+    open(name: str) : CLib! {
+        ensure name != "" else { fail "ffi: a library needs a name" }
+        id = host.sys_ffi_open(name) or err { fail err }
+        CLib{handle: CHandle{id}}
+    }
+
+    /// The C library of the system.
+    system() : CLib! {
+        name = host.sys_os_name() == "windows" ? "ucrtbase.dll" : ""
+        id = host.sys_ffi_open(name) or err { fail err }
+        CLib{handle: CHandle{id}}
+    }
+
+    /// The address of the function or variable `name`.
+    address(self, name: str) : i64! => host.sys_ffi_symbol(self.handle.id, name)
+
+    /// The function that `declaration` describes, such as `"hypot(x: f64, y: f64) : f64"`. Without
+    /// a type at the end it answers nothing.
+    fun(self, declaration: str) : CFun! {
+        read = ffi_declaration(declaration) or err { fail err }
+        address = self.address(read.name) or err { fail err }
+        CFun{lib: self.handle, address, declared: read}
+    }
+}
+
+/// A function of a library, ready to be called.
++CFun = {
+    /// Keeps the library open.
+    -lib: CHandle
+    address: i64
+    declared: CDeclaration
+
+    /// Call it. Fails when an argument does not fit the declaration, when a callback fails, and when
+    /// C answers a null pointer where the declaration says `str`.
+    call(self, args: _) : _! {
+        read = self.declared
+        if host.sys_arr_len(read.callbacks) == 0 {
+            return host.sys_ffi_call(self.address, read.params, read.result, args) or err { fail err }
+        }
+        ensure host.sys_arr_len(args) == host.sys_byte_len(read.params) else {
+            fail "ffi: {host.sys_arr_len(args)} arguments for a function that takes {host.sys_byte_len(read.params)}"
+        }
+        functions = []
+        values = []
+        for args {
+            is_function = host.sys_byte_at(read.params, index) == FFI_CALLBACK
+            if is_function { functions = host.sys_arr_push(functions, it) }
+            values = host.sys_arr_push(values, is_function ? 0 : it)
+        }
+        id = host.sys_ffi_start(self.address, read.params, read.result, values, read.callbacks) or err { fail err }
+        ffi_serve(CCall{id}, functions) or err { fail err }
+    }
+}
+
+/// `errno` after the last `CFun.call` of this task; on Windows what `GetLastError` said. It means
+/// something only when the result of the function says that it failed.
++ffi_last_error() : i64 => host.sys_ffi_error()
+
+/// A C function that runs. When the program gives up on it, it is still waited for, because it uses
+/// the memory of its arguments.
+CCall: Drop = {
+    id: i64
+
+    drop(@self) { _ = host.sys_ffi_finish(self.id) }
+}
+
+/// Answers callbacks until C returns. After a callback has failed, the others answer 0.
+ffi_serve(call: CCall, functions: _) : _! {
+    problem = ""
+    while true {
+        event = host.sys_ffi_next(call.id) or err {
+            fail problem == "" ? "{err}" : problem
+        }
+        if host.sys_arr_len(event) == 1 {
+            ensure problem == "" else { fail problem }
+            return event[0]
+        }
+        answer = 0
+        if problem == "" {
+            answer = ffi_apply(functions[event[0]], event[1]) or err {
+                problem = "ffi: a callback failed: {err}"
+                0
+            }
+        }
+        _ = host.sys_ffi_reply(call.id, answer) or err {
+            if problem == "" { problem = "{err}" }
+            host.sys_ffi_reply(call.id, 0) or false
+        }
+    }
+    none
+}
+
+ffi_apply(f: _, a: _) : _! {
+    when host.sys_arr_len(a) {
+        0 => f()
+        1 => f(a[0])
+        2 => f(a[0], a[1])
+        3 => f(a[0], a[1], a[2])
+        4 => f(a[0], a[1], a[2], a[3])
+        5 => f(a[0], a[1], a[2], a[3], a[4])
+        6 => f(a[0], a[1], a[2], a[3], a[4], a[5])
+        7 => f(a[0], a[1], a[2], a[3], a[4], a[5], a[6])
+        8 => f(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7])
+        else => { fail "a callback takes at most 8 arguments" }
+    }
+}
+
+// --- declarations ------------------------------------------------------------------------
+
+/// The letter of a parameter that is a function, `c`.
+FFI_CALLBACK = 99
+
+/// The types of a declaration, each with the letter that the host knows it by, and its size.
+FFI_TYPES = [
+    ["bool", "?"], ["i8", "b"], ["u8", "B"], ["i16", "h"], ["u16", "H"], ["i32", "i"], ["u32", "I"],
+    ["i64", "l"], ["u64", "l"], ["ptr", "l"], ["f32", "f"], ["f64", "d"], ["str", "s"], ["str?", "z"],
+]
+
+/// What a declaration says.
++CDeclaration = {
+    name: str
+    /// One letter for each parameter.
+    params: str = ""
+    /// The letter of the result, `v` for none.
+    result: str = "v"
+    /// The parameters and the result of each callback, one after the other.
+    callbacks: [str] = []
+}
+
+/// The letter of the type `name`, or "" when there is no such type.
+ffi_letter(name: str) : str {
+    for FFI_TYPES { if it[0] == name { return it[1] } }
+    ""
+}
+
+/// `text` without the spaces around it.
+ffi_trim(text: str) : str {
+    lo = 0
+    hi = host.sys_byte_len(text)
+    while lo < hi && host.sys_byte_at(text, lo) <= 32 { lo += 1 }
+    while hi > lo && host.sys_byte_at(text, hi - 1) <= 32 { hi -= 1 }
+    host.sys_byte_slice(text, lo, hi)
+}
+
+/// Is `name` made of letters, digits and `_`, with no digit first?
+ffi_is_name(name: str) : bool {
+    n = host.sys_byte_len(name)
+    ensure n > 0 else { return false }
+    for 0..n {
+        c = host.sys_byte_at(name, it)
+        letter = c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 95
+        digit = c >= 48 && c <= 57 && it > 0
+        ensure letter || digit else { return false }
+    }
+    true
+}
+
+/// Where the parenthesis that opens at `start` is closed, or -1.
+ffi_closing(text: str, start: i64) : i64 {
+    depth = 0
+    for start..host.sys_byte_len(text) {
+        c = host.sys_byte_at(text, it)
+        if c == 40 { depth += 1 }
+        if c == 41 {
+            depth -= 1
+            if depth == 0 { return it }
+        }
+    }
+    -1
+}
+
+/// The parts of `text` between commas that are not inside of parentheses.
+ffi_parts(text: str) : [str] {
+    out: [str] = []
+    ensure ffi_trim(text) != "" else { return out }
+    depth = 0
+    start = 0
+    for 0..host.sys_byte_len(text) {
+        c = host.sys_byte_at(text, it)
+        if c == 40 { depth += 1 }
+        if c == 41 { depth -= 1 }
+        if c == 44 && depth == 0 {
+            out = host.sys_arr_push(out, ffi_trim(host.sys_byte_slice(text, start, it)))
+            start = it + 1
+        }
+    }
+    host.sys_arr_push(out, ffi_trim(host.sys_byte_slice(text, start, host.sys_byte_len(text))))
+}
+
+/// The letter of the type after the `)` of a declaration.
+ffi_result(rest: str) : str! {
+    text = ffi_trim(rest)
+    ensure text != "" else { return "v" }
+    ensure host.sys_byte_at(text, 0) == 58 else { fail "ffi: `:` and a type are expected, not `{text}`" }
+    name = ffi_trim(host.sys_byte_slice(text, 1, host.sys_byte_len(text)))
+    letter = ffi_letter(name)
+    ensure letter != "" else { fail "ffi: there is no type `{name}`" }
+    letter
+}
+
+/// Read a declaration such as `"hypot(x: f64, y: f64) : f64"`. The names of the parameters can be left
+/// out.
++ffi_declaration(text: str) : CDeclaration! {
+    open = host.sys_byte_find(text, "(", 0)
+    ensure open > 0 else { fail "ffi: `{text}` is not a declaration like `name(x: i32) : i32`" }
+    name = ffi_trim(host.sys_byte_slice(text, 0, open))
+    ensure ffi_is_name(name) else { fail "ffi: `{name}` is not the name of a function" }
+    close = ffi_closing(text, open)
+    ensure close > 0 else { fail "ffi: a `)` is missing in `{text}`" }
+    result = ffi_result(host.sys_byte_slice(text, close + 1, host.sys_byte_len(text))) or err { fail err }
+    params = ""
+    callbacks: [str] = []
+    for ffi_parts(host.sys_byte_slice(text, open + 1, close)) {
+        kind = it
+        colon = host.sys_byte_find(it, ":", 0)
+        paren = host.sys_byte_find(it, "(", 0)
+        if colon >= 0 && (paren < 0 || colon < paren) {
+            ensure ffi_is_name(ffi_trim(host.sys_byte_slice(it, 0, colon))) else { fail "ffi: `{it}` is not a parameter" }
+            kind = ffi_trim(host.sys_byte_slice(it, colon + 1, host.sys_byte_len(it)))
+        }
+        if host.sys_byte_len(kind) > 0 && host.sys_byte_at(kind, 0) == 40 {
+            inner = ffi_declaration("callback{kind}") or err { fail err }
+            ensure host.sys_arr_len(inner.callbacks) == 0 else { fail "ffi: a callback cannot take a callback" }
+            ensure inner.result != "s" && inner.result != "z" else { fail "ffi: a callback cannot answer a text" }
+            callbacks = host.sys_arr_push(host.sys_arr_push(callbacks, inner.params), inner.result)
+            params = params + "c"
+            continue
+        }
+        letter = ffi_letter(kind)
+        ensure letter != "" else {
+            fail kind == "..." ? "ffi: a function with `...` cannot be called" : "ffi: there is no type `{kind}`"
+        }
+        params = params + letter
+    }
+    CDeclaration{name, params, result, callbacks}
+}
+
+// --- structs -------------------------------------------------------------------------------
+
+/// A field of a `CLayout`.
++CField = {
+    name: str
+    /// As in a declaration: `i32`, `f64`, `ptr`, …
+    kind: str
+    offset: i64
+    size: i64
+}
+
+/// Where C puts the fields of a struct:
+///
+///   point = CLayout.of("x: i32, y: i32, weight: f64") or err { return print(err) }
+///   one = point.new({x: 3, y: 4, weight: 0.5}) or err { return print(err) }    // a MemBuffer
+///   w = point.get(one, 0, "weight") or 0.0
++CLayout = {
+    fields: [CField]
+    /// With the unused bytes at its end, so that structs can follow one another.
+    size: i64
+    align: i64
+
+    /// Read the fields: names and types as in a declaration, but no texts, which would belong to
+    /// nobody. Use `ptr` for them.
+    of(text: str) : CLayout! {
+        fields: [CField] = []
+        at = 0
+        align = 1
+        for ffi_parts(text) {
+            colon = host.sys_byte_find(it, ":", 0)
+            name = colon < 0 ? "" : ffi_trim(host.sys_byte_slice(it, 0, colon))
+            ensure ffi_is_name(name) else { fail "ffi: `{it}` is not a field like `x: i32`" }
+            for fields { ensure it.name != name else { fail "ffi: there are two fields `{name}`" } }
+            kind = ffi_trim(host.sys_byte_slice(it, colon + 1, host.sys_byte_len(it)))
+            size = ffi_size(kind)
+            ensure size > 0 else { fail "ffi: `{kind}` cannot be in a struct" }
+            at = ffi_ptr_align_up(at, size)
+            fields = host.sys_arr_push(fields, CField{name, kind, offset: at, size})
+            at += size
+            if size > align { align = size }
+        }
+        ensure host.sys_arr_len(fields) > 0 else { fail "ffi: a struct needs fields" }
+        CLayout{fields, size: ffi_ptr_align_up(at, align), align}
+    }
+
+    /// The field `name`.
+    field(self, name: str) : CField! {
+        for self.fields { if it.name == name { return it } }
+        fail "ffi: the struct has no field `{name}`"
+    }
+
+    /// A struct with these values. Fields that `values` does not have are 0.
+    new(self, values: _) : MemBuffer! {
+        made = MemBuffer.new(self.size) or err { fail err }
+        _ = self.fill(made, 0, values) or err { fail err }
+        made
+    }
+
+    /// Structs one after another, as C arrays have them.
+    list(self, rows: _) : MemBuffer! {
+        made = MemBuffer.new(self.size * host.sys_arr_len(rows)) or err { fail err }
+        for rows { _ = self.fill(made, index, it) or err { fail err } }
+        made
+    }
+
+    -fill(self, to: MemBuffer, at: i64, values: _) : bool! {
+        for values.keys() {
+            _ = self.set(to, at, it, values[it]) or err { fail err }
+        }
+        true
+    }
+
+    /// The value of the field `name` of the struct number `at` in `from`.
+    get(self, from: MemBuffer, at: i64, name: str) : _! {
+        f = self.field(name) or err { fail err }
+        address = from.place(at * self.size + f.offset, f.size) or err { fail err }
+        ffi_load(address, f.kind) or err { fail err }
+    }
+
+    /// Change the field `name` of the struct number `at` in `to`.
+    set(self, to: MemBuffer, at: i64, name: str, value: _) : bool! {
+        f = self.field(name) or err { fail err }
+        address = to.place(at * self.size + f.offset, f.size) or err { fail err }
+        host.sys_mem_store(address, ffi_stored(f.kind), f.kind == "bool" ? (value ? 1 : 0) : value) or err { fail err }
+    }
+
+    /// The value of the field `name` of a struct that is not in a block of this program.
+    get_at(self, address: i64, name: str) : _! {
+        f = self.field(name) or err { fail err }
+        ffi_load(address + f.offset, f.kind) or err { fail err }
+    }
+}
+
+/// How `std.sys.mem` calls what is stored for the type `kind`.
+ffi_stored(kind: str) : str {
+    when kind {
+        "bool" => "u8"
+        "ptr" => "i64"
+        "u64" => "i64"
+        else => kind
+    }
+}
+
+ffi_load(address: i64, kind: str) : _! {
+    value = host.sys_mem_load(address, ffi_stored(kind)) or err { fail err }
+    kind == "bool" ? value != 0 : value
+}
+
+/// The bytes that a value of the type `kind` takes in a struct, or 0 when it cannot be in one.
++ffi_size(kind: str) : i64 {
+    when kind {
+        "bool" => 1
+        "i8" => 1
+        "u8" => 1
+        "i16" => 2
+        "u16" => 2
+        "i32" => 4
+        "u32" => 4
+        "f32" => 4
+        "i64" => 8
+        "u64" => 8
+        "f64" => 8
+        "ptr" => 8
+        else => 0
+    }
+}
+
+// --- C strings -----------------------------------------------------------------------
+
+/// `CStr` is a borrowed view of a NUL-terminated string inside a byte array.
++CStr = {
+    /// Backing bytes. Defaults to `[]`.
+    buf: _ = []
+    /// Offset of the first character. Defaults to `0`.
+    off: i64 = 0
+    /// Length in bytes, not counting the terminator. Defaults to `0`.
+    size: i64 = 0
+
+    /// Byte `i` of the string (0 when out of range).
+    at(self, i: i64) : i64 {
+        if i < 0 { return 0 }
+        if i >= self.size { return 0 }
+        self.buf[self.off + i]
+    }
+
+    /// The text of the view (UTF-8, lossy on invalid bytes).
+    text(self) : str {
+        out = []
+        for 0..self.size { out = host.sys_arr_push(out, self.buf[self.off + it]) }
+        host.sys_bytes_to_str(out)
+    }
+
+    /// True when the view has no characters.
+    is_empty(self) : bool => self.size == 0
+}
+
+/// Bytes from `off` up to (not including) the first 0, or to the end of `buf` when unterminated.
++ffi_cstr_len(buf: _, off: i64) : i64 {
+    n = host.sys_arr_len(buf)
+    if off < 0 { return 0 }
+    i = off
+    while i < n {
+        if buf[i] == 0 { break }
+        i += 1
+    }
+    i - off
+}
+
+/// True when a 0 byte terminates the string that starts at `off`.
++ffi_cstr_terminated(buf: _, off: i64) : bool {
+    n = host.sys_arr_len(buf)
+    ensure off >= 0 else { return false }
+    ensure off + ffi_cstr_len(buf, off) < n else { return false }
+    true
+}
+
+/// View of the C string at `off`.
++ffi_cstr_view(buf: _, off: i64) : CStr {
+    start = off
+    if start < 0 { start = 0 }
+    CStr.{buf, off: start, size: ffi_cstr_len(buf, start)}
+}
+
+/// Text of the C string at `off`.
++ffi_cstr_to_str(buf: _, off: i64) : str => ffi_cstr_view(buf, off).text()
+
+/// `buf` with the bytes of `s` and a 0 terminator written at `off` (zero-extends the array when
+/// needed). Fails for a negative `off`, and for a text with a NUL, which a reader would cut there.
++ffi_cstr_write(buf: _, off: i64, s: str) : _! {
+    ensure off >= 0 else {
+        fail "ffi: negative offset"
+    }
+    ensure host.sys_byte_find(s, host.sys_chr(0), 0) < 0 else {
+        fail "ffi: text with a NUL is no C string"
+    }
+    out = []
+    for buf { out = host.sys_arr_push(out, it) }
+    data = host.sys_str_to_bytes(s)
+    need = off + host.sys_arr_len(data) + 1
+    while host.sys_arr_len(out) < need {
+        out = host.sys_arr_push(out, 0)
+    }
+    for 0..host.sys_arr_len(data) { out = host.sys_arr_set(out, off + it, data[it]) }
+    host.sys_arr_set(out, off + host.sys_arr_len(data), 0)
+}
+
+/// Offset just past the terminator of the string at `off`: where the next packed C string starts.
++ffi_cstr_next(buf: _, off: i64) : i64 => off + ffi_cstr_len(buf, off) + 1
+
+/// Number of packed C strings in `buf` (a trailing unterminated tail counts as one).
++ffi_cstr_count(buf: _) : i64 {
+    n = host.sys_arr_len(buf)
+    c = 0
+    i = 0
+    while i < n {
+        c += 1
+        i = ffi_cstr_next(buf, i)
+    }
+    c
+}
+
+// --- pointer arithmetic ------------------------------------------------------------------
+
+/// True for the null address.
++ffi_ptr_is_null(p: i64) : bool => p == FFI_NULL
+
+/// `p` advanced by `n` bytes.
++ffi_ptr_add(p: i64, n: i64) : i64 => p + n
+
+/// `p` moved back by `n` bytes.
++ffi_ptr_sub(p: i64, n: i64) : i64 => p - n
+
+/// Byte distance from `b` to `a` (`a - b`).
++ffi_ptr_diff(a: i64, b: i64) : i64 => a - b
+
+/// Address of element `index` of an array of `stride`-byte elements starting at `base`.
++ffi_ptr_elem(base: i64, index: i64, stride: i64) : i64 => base + index * stride
+
+/// Address of a struct field at byte offset `field_off` inside the struct at `base`.
++ffi_ptr_field(base: i64, field_off: i64) : i64 => base + field_off
+
+/// Smallest address at or above `p` that is a multiple of `align` (`align` must be positive).
++ffi_ptr_align_up(p: i64, align: i64) : i64 {
+    ensure align > 0 else { return p }
+    rem = ffi_ptr_rem(p, align)
+    if rem == 0 { return p }
+    p + (align - rem)
+}
+
+/// How far `p` is above a multiple of `align`, 0 to `align - 1` also for a negative `p` (an
+/// address in the upper half).
+ffi_ptr_rem(p: i64, align: i64) : i64 {
+    rem = p % align
+    if rem < 0 { rem + align } else { rem }
+}
+
+/// Largest address at or below `p` that is a multiple of `align` (`align` must be positive).
++ffi_ptr_align_down(p: i64, align: i64) : i64 {
+    ensure align > 0 else { return p }
+    p - ffi_ptr_rem(p, align)
+}
+
+/// True when `p` is a multiple of `align`.
++ffi_ptr_is_aligned(p: i64, align: i64) : bool {
+    ensure align > 0 else { return false }
+    p % align == 0
+}
+
+/// Padding bytes needed to align `p` to `align`.
++ffi_ptr_padding(p: i64, align: i64) : i64 => ffi_ptr_align_up(p, align) - p
+
+/// True when `[p, p + len)` lies inside `[base, base + size)`.
++ffi_ptr_in_range(p: i64, len: i64, base: i64, size: i64) : bool {
+    ensure len >= 0 else { return false }
+    ensure p >= base else { return false }
+    // Differences: the end of a range near the top of the address space does not fit.
+    skip = p - base
+    skip >= 0 && skip <= size && len <= size - skip
+}
+
+// --- tests ----------------------------------------------------------------------------------
+
+/// The C library, where this program can open one. A statically linked program cannot.
+ffi_test_library() : CLib? {
+    lib = CLib.system() or none
+    lib
+}
+
+test "C functions take and answer numbers and texts" {
+    c = ffi_test_library() or return
+    length = c.fun("strlen(text: str) : i64") or err { panic err }
+    assert_eq(length.call(["naïve"]) or -1, 6)
+    assert_eq(length.call([""]) or -1, 0)
+    absolute = c.fun("abs(n: i32) : i32") or err { panic err }
+    assert_eq(absolute.call([-7]) or 0, 7)
+    round_down = c.fun("floor(x: f64) : f64") or err { panic err }
+    assert_eq(round_down.call([-2.5]) or 0.0, -3.0)
+    power = c.fun("pow(x: f64, y: f64) : f64") or err { panic err }
+    assert_eq(power.call([2.0, 10.0]) or 0.0, 1024.0)
+    scaled = c.fun("ldexp(x: f64, exponent: i32) : f64") or err { panic err }
+    assert_eq(scaled.call([0.75, 4]) or 0.0, 12.0)
+    single = c.fun("floorf(x: f32) : f32") or err { panic err }
+    assert_eq(single.call([1.75]) or 0.0, 1.0)
+    missing = c.fun("getenv(name: str) : str?") or err { panic err }
+    found = missing.call(["SUPER_NO_SUCH_VARIABLE"])
+    #assert(!host.__is_err(found) && found == none)
+    #assert(host.__is_err(c.fun("no_such_function_here()")))
+}
+
+test "a call that does not fit the declaration fails" {
+    c = ffi_test_library() or return
+    length = c.fun("strlen(text: str) : i64") or err { panic err }
+    #assert_err(length.call([]), "ffi: 0 arguments for a function that takes 1")
+    #assert_err(length.call([5]), "ffi: this parameter is a text")
+    #assert_err(length.call(["a" + host.sys_chr(0)]), "ffi: C would cut a text with a NUL in it")
+    #assert(host.__is_err(CLib.open("/no/such/library.so")) && host.__is_err(CLib.open("")))
+}
+
+test "C sorts with a function of Super" {
+    c = ffi_test_library() or return
+    sort = c.fun("qsort(base: ptr, n: i64, size: i64, order: (ptr, ptr) : i32)") or err { panic err }
+    numbers = [5, -1, 9, 3, 3, 0, -8, 40]
+    n = host.sys_arr_len(numbers)
+    block = MemBuffer.new(n * 4) or err { panic err }
+    for numbers { _ = block.set_i32(index * 4, it) or false }
+    _ = sort.call([block.address(), n, 4, |a, b| => (mem_i32(a) or 0) - (mem_i32(b) or 0)]) or err { panic err }
+    sorted = []
+    for 0..n { sorted = host.sys_arr_push(sorted, block.i32(it * 4) or 0) }
+    assert_eq(sorted, [-8, -1, 0, 3, 3, 5, 9, 40])
+    #assert_err(sort.call([block.address(), n, 4, |a, b| => ffi_test_refuse(a + b)]), "ffi: a callback failed: no order")
+}
+
+ffi_test_refuse(n: i64) : i64! {
+    ensure n < 0 else { fail "no order" }
+    0
+}
+
+test "C fills a struct" {
+    c = ffi_test_library() or return
+    // div_t { int quot; int rem; } comes back by value, so take one that is filled in: frexp.
+    split = c.fun("frexp(x: f64, exponent: ptr) : f64") or err { panic err }
+    layout = CLayout.of("exponent: i32") or err { panic err }
+    out = layout.new({}) or err { panic err }
+    assert_eq(split.call([12.0, out.address()]) or 0.0, 0.75)
+    assert_eq(layout.get(out, 0, "exponent") or 0, 4)
+}
+
+test "fields stand where C puts them" {
+    layout = CLayout.of("tag: u8, n: i32, half: i16, at: ptr, ok: bool") or err { panic err }
+    assert_eq(layout.fields.map(it.offset), [0, 4, 8, 16, 24])
+    assert_eq([layout.size, layout.align], [32, 8])
+    rows = layout.list([{tag: 300, n: -5, ok: true}, {half: -2, at: 4096}]) or err { panic err }
+    assert_eq(rows.size, 64)
+    assert_eq(layout.get(rows, 0, "tag") or 0, 44)
+    assert_eq(layout.get(rows, 0, "n") or 0, -5)
+    #assert(layout.get(rows, 0, "ok") or false)
+    assert_eq(layout.get(rows, 1, "half") or 0, -2)
+    assert_eq(layout.get_at(rows.address() + layout.size, "at") or 0, 4096)
+    #assert(!(layout.get(rows, 1, "ok") or true))
+    #assert(host.__is_err(layout.get(rows, 2, "n")) && host.__is_err(layout.get(rows, 0, "x")))
+    #assert_err(layout.new({y: 1}), "ffi: the struct has no field `y`")
+    for ["", "x", "x: str", "x: i32, x: i32", "1x: i32"] { #assert(host.__is_err(CLayout.of(it))) }
+}
+
+test "declarations" {
+    d = ffi_declaration("sum ( a : i32 , f64,s: str? ) : u16") or err { panic err }
+    assert_eq([d.name, d.params, d.result], ["sum", "idz", "H"])
+    d = ffi_declaration("run(f: (ptr, f64) : i32, data: ptr, done: ())") or err { panic err }
+    assert_eq([d.params, d.result], ["clc", "v"])
+    assert_eq(d.callbacks, ["ld", "i", "", "v"])
+    for ["", "x", "x(", "(i32)", "x(i32", "x(int)", "x() int", "x() : int", "x(a b: i32)", "x(i32,)", "printf(str, ...)", "x(f: (g: ()))", "x(f: () : str)", "1x()"] {
+        #assert(host.__is_err(ffi_declaration(it)))
+    }
+}
+
+/// Test that C string length stops at the first zero.
+test "C string length stops at the first zero" {
+    buf = [104, 105, 0, 121, 111, 0, 55]
+    assert_eq(ffi_cstr_len(buf, 0), 2)
+    assert_eq(ffi_cstr_len(buf, 3), 2)
+    assert_eq(ffi_cstr_len(buf, 6), 1)
+    assert_eq(ffi_cstr_len(buf, 2), 0)
+    assert_eq(ffi_cstr_len(buf, -4), 0)
+    assert_eq(ffi_cstr_len(buf, 99), 0)
+    #assert(ffi_cstr_terminated(buf, 0))
+    #assert(!(ffi_cstr_terminated(buf, 6)))
+    #assert(!(ffi_cstr_terminated(buf, -1)))
+    assert_eq(ffi_cstr_next(buf, 0), 3)
+    assert_eq(ffi_cstr_count(buf), 3)
+    assert_eq(ffi_cstr_count([]), 0)
+}
+
+/// Test that C string views read and write text.
+test "C string views read and write text" {
+    buf = [104, 105, 0, 121, 111, 0]
+    v = ffi_cstr_view(buf, 3)
+    assert_eq(v.size, 2)
+    assert_eq(v.at(0), 121)
+    assert_eq(v.at(1), 111)
+    assert_eq(v.at(2), 0)
+    assert_eq(v.at(-1), 0)
+    #assert(!(v.is_empty()))
+    assert_eq(v.text(), "yo")
+    assert_eq(ffi_cstr_to_str(buf, 0), "hi")
+    #assert(ffi_cstr_view(buf, 2).is_empty())
+    written = ffi_cstr_write([], 2, "abc") or []
+    assert_eq(host.sys_arr_len(written), 6)
+    assert_eq(written[0], 0)
+    assert_eq(written[2], 97)
+    assert_eq(written[4], 99)
+    assert_eq(written[5], 0)
+    assert_eq(ffi_cstr_to_str(written, 2), "abc")
+    over = ffi_cstr_write([1, 1, 1, 1, 1, 1], 1, "xy") or []
+    assert_eq(host.sys_arr_len(over), 6)
+    assert_eq(ffi_cstr_to_str(over, 1), "xy")
+    assert_eq(over[4], 1)
+    e = ffi_cstr_to_str(ffi_cstr_write([], 0, "é") or [], 0)
+    assert_eq(e, "é")
+}
+
+/// Test that pointer helpers offset and align.
+test "pointer helpers offset and align" {
+    #assert(ffi_ptr_is_null(0))
+    #assert(!(ffi_ptr_is_null(8)))
+    assert_eq(ffi_ptr_add(100, 28), 128)
+    assert_eq(ffi_ptr_sub(100, 4), 96)
+    assert_eq(ffi_ptr_diff(128, 100), 28)
+    assert_eq(ffi_ptr_elem(1000, 3, 16), 1048)
+    assert_eq(ffi_ptr_field(1000, 8), 1008)
+    assert_eq(ffi_ptr_align_up(13, 8), 16)
+    assert_eq(ffi_ptr_align_up(16, 8), 16)
+    assert_eq(ffi_ptr_align_up(0, 8), 0)
+    assert_eq(ffi_ptr_align_up(5, 0), 5)
+    assert_eq(ffi_ptr_align_down(13, 8), 8)
+    assert_eq(ffi_ptr_align_down(16, 8), 16)
+    #assert(ffi_ptr_is_aligned(24, 8))
+    #assert(!(ffi_ptr_is_aligned(25, 8)))
+    #assert(!(ffi_ptr_is_aligned(25, 0)))
+    assert_eq(ffi_ptr_padding(13, 8), 3)
+    assert_eq(ffi_ptr_padding(16, 8), 0)
+}
+
+/// Test that range checks guard out-of-bounds access.
+test "range checks guard out-of-bounds access" {
+    #assert(ffi_ptr_in_range(100, 28, 100, 64))
+    #assert(ffi_ptr_in_range(100, 64, 100, 64))
+    #assert(!(ffi_ptr_in_range(100, 65, 100, 64)))
+    #assert(!(ffi_ptr_in_range(99, 1, 100, 64)))
+    #assert(ffi_ptr_in_range(120, 0, 100, 64))
+    #assert(!(ffi_ptr_in_range(120, -1, 100, 64)))
+}
+
+/// Test that a text is not cut at a NUL without notice.
+test "a C string has no NUL inside" {
+    assert_eq(ffi_cstr_write([], 0, "a" + host.sys_chr(0) + "b") or [9], [9])
+    assert_eq(ffi_cstr_write([], -1, "a") or [9], [9])
+}

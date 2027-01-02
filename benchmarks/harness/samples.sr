@@ -1,0 +1,225 @@
+//! What the times of a program say: averages, spread, confidence interval, and which languages are
+//! too close to each other to be put in an order.
+//!
+//! The numbers of one program are a `Json` object, as `results.json` has them: older files lack some
+//! of them.
+
+use protocol
+use std.fmt.json
+use std.math.core
+use std.math.stats
+
+/// The mean of `samples` without the `fraction` smallest and the `fraction` largest of them.
++trimmed_mean(samples: [f64], fraction: f64) : f64 {
+    n = len(samples)
+    if n == 0 { return 0.0 }
+    s = samples.sorted()
+    if n < 3 || fraction <= 0.0 { return sum_exact(s) / n }
+    drop = (n * fraction).to_int()
+    if drop * 2 >= n { drop = (n - 1) / 2 }
+    core = s[drop..n - drop]
+    sum_exact(core) / len(core)
+}
+
+/// All numbers about the times `samples` of the timed runs; warm-ups do not belong in here.
+/// `primary` is the one that the estimator of the protocol chooses. The spread is always there: the
+/// standard deviation, the extremes, and a confidence interval of the mean.
++stats(samples: [f64], protocol: Protocol) : Json {
+    n = len(samples)
+    estimator = protocol.estimator.trim().to_lower()
+    if n == 0 {
+        out = Json.object()
+        for ["mean", "median", "trimmed_mean", "primary", "min", "max", "p95", "p99", "stddev", "stderr", "ci_lo", "ci_hi", "n"] { @out.set(it, Json.Float(0.0)) }
+        @out.set("estimator", Json.Str(estimator == "" ? "median" : estimator))
+        return out
+    }
+    s = samples.sorted()
+    mean = sum_exact(s) / n
+    middle = n % 2 == 1 ? s[n / 2] : (s[n / 2 - 1] + s[n / 2]) / 2.0
+    trimmed = trimmed_mean(s, protocol.trim_fraction)
+    primary = when estimator {
+        "trimmed_mean" => trimmed
+        "mean" => mean
+        else => middle
+    }
+    if estimator != "trimmed_mean" && estimator != "mean" { estimator = "median" }
+    stddev = n > 1 ? stddev_exact(s) : 0.0
+    stderr = stddev / n.to_float().sqrt()
+    half = protocol.ci_z * stderr
+    ci_lo = mean - half > 0.0 ? mean - half : 0.0
+    ci_hi = mean + half
+    // `rank_lo` and `rank_hi` are what two languages are compared by. It is the interval of the mean:
+    // one standard deviation around the primary number would call clear leads below 1 ms noise.
+    Json.of([
+        ["mean", Json.Float(mean)],
+        ["median", Json.Float(middle)],
+        ["trimmed_mean", Json.Float(trimmed)],
+        ["primary", Json.Float(primary)],
+        ["min", Json.Float(s[0])],
+        ["max", Json.Float(s[n - 1])],
+        ["p95", Json.Float(s[rank_index(0.95, n)])],
+        ["p99", Json.Float(s[rank_index(0.99, n)])],
+        ["stddev", Json.Float(stddev)],
+        ["stderr", Json.Float(stderr)],
+        ["ci_lo", Json.Float(ci_lo)],
+        ["ci_hi", Json.Float(ci_hi)],
+        ["rank_lo", Json.Float(ci_lo)],
+        ["rank_hi", Json.Float(ci_hi)],
+        ["n", Json.Float(n)],
+        ["estimator", Json.Str(estimator)],
+    ])
+}
+
+/// Where the nearest-rank percentile `part` stands in `n` sorted samples.
+rank_index(part: f64, n: i64) : i64 => (ceil(part * n).to_int() - 1).clamp(0, n - 1)
+
+/// The wall time that counts in `stats`, or the best substitute that an older file has.
++wall_primary(stats: Json, protocol: Protocol) : f64? {
+    for ["primary", protocol.wall_primary(), "median", "trimmed_mean", "mean"] {
+        wall = stats.get(it).float_or(0.0)
+        if wall > 0.0 { return wall }
+    }
+    none
+}
+
+/// The interval by which a language is ranked, `[from, to]`.
++ci_interval(stats: Json) : [f64]? {
+    for [["rank_lo", "rank_hi"], ["ci_lo", "ci_hi"]] {
+        from = stats.get(it[0]).number()
+        to = stats.get(it[1]).number()
+        if from != none && to != none { return [from, to] }
+    }
+    none
+}
+
+/// Do the intervals of two languages overlap? Then their order is noise.
++intervals_overlap(a: Json, b: Json) : bool {
+    x = ci_interval(a) or return false
+    y = ci_interval(b) or return false
+    x[0] <= y[1] && y[0] <= x[1]
+}
+
+/// The languages of the object `stats_by_target`, fastest first, each with those that it cannot be
+/// told apart from.
++ranking_within_noise(stats_by_target: Json, protocol: Protocol) : [Json] {
+    all = stats_by_target.items_or_none()
+    rows: _ = []
+    for target in stats_by_target.keys_or_none() {
+        primary = wall_primary(all[index], protocol)
+        if primary != none { @rows.push({target, primary, stats: all[index]}) }
+    }
+    @rows.sort_by(|a, b| { a.primary < b.primary })
+    out: [Json] = []
+    for row in rows {
+        close: [str] = []
+        for other in rows {
+            if other.target != row.target && intervals_overlap(row.stats, other.stats) { @close.push(other.target) }
+        }
+        @out.push(Json.of([
+            ["rank", Json.Int(index + 1)],
+            ["target", Json.Str(row.target)],
+            ["primary", Json.Float(row.primary)],
+            ["ci_lo", row.stats.get("ci_lo")],
+            ["ci_hi", row.stats.get("ci_hi")],
+            ["stddev", row.stats.get("stddev")],
+            ["within_noise_of", Json.strings(close)],
+            ["hard_order", Json.Bool(len(close) == 0)],
+        ]))
+    }
+    out
+}
+
+/// The times of the timed runs in a list of recorded runs.
++timed_samples_from_raw(raw_runs: [Json]) : [f64] => raw_runs.keep(!it.get("warmup").bool_or(false)).map(it.get("time_s").float_or(0.0)).keep(it > 0.0)
+
+/// `stats` made anew from recorded runs.
++reaggregate_raw_runs(raw_runs: [Json], protocol: Protocol) : Json => stats(timed_samples_from_raw(raw_runs), protocol)
+
+// --- tests ---------------------------------------------------------------------------------------------
+
+number(stats: Json, key: str) : f64 => stats.get(key).float_or(-1.0)
+
+run_of(time_s: f64, warmup: bool) : Json => Json.of([["time_s", Json.Float(time_s)], ["warmup", Json.Bool(warmup)]])
+
+test "no samples" {
+    st = stats([], .{})
+    for ["n", "primary", "median", "mean"] { assert_eq(number(st, it), 0.0) }
+    assert_eq(st.get("estimator").str_or(""), "median")
+}
+
+test "the median of an odd number of samples is the middle one" {
+    st = stats([9.0, 1.0, 5.0, 3.0, 7.0, 2.0, 8.0, 4.0, 6.0], .{})
+    assert_eq(["n", "min", "max", "median", "primary", "mean"].map(number(st, it)), [9.0, 1.0, 9.0, 5.0, 5.0, 5.0])
+    assert_eq(st.get("estimator").str_or(""), "median")
+}
+
+test "the median of an even number of samples is between the two middle ones" {
+    st = stats([10.0, 2.0, 8.0, 4.0], .{})
+    assert_eq(["n", "median", "primary", "mean"].map(number(st, it)), [4.0, 6.0, 6.0, 6.0])
+}
+
+test "one sample" {
+    st = stats([0.042], .{})
+    assert_eq(["median", "mean", "primary", "stddev", "p99"].map(number(st, it)), [0.042, 0.042, 0.042, 0.0, 0.042])
+}
+
+test "an outlier moves the mean and not the median" {
+    st = stats([1.0, 1.1, 1.0, 1.05, 1.02, 1.08, 1.01, 1.03, 50.0], .{})
+    #assert(number(st, "median") < 1.2)
+    #assert(number(st, "mean") > 5.0)
+    assert_eq(number(st, "primary"), number(st, "median"))
+}
+
+test "a trimmed mean leaves out the extremes" {
+    // One of ten is left out at each end.
+    st = stats([100.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0], .{estimator: "trimmed_mean"})
+    assert_eq(st.get("estimator").str_or(""), "trimmed_mean")
+    assert_eq(number(st, "primary"), 1.0)
+    #assert(number(st, "mean") > 10.0)
+}
+
+test "the spread is always there" {
+    st = stats([1.0, 1.1, 0.9, 1.05, 0.95], .{})
+    for ["stddev", "stderr", "ci_lo", "ci_hi", "min", "max"] { #assert(st.has(it)) }
+    #assert(number(st, "ci_lo") <= number(st, "mean") && number(st, "mean") <= number(st, "ci_hi"))
+    #assert(number(st, "stddev") > 0.0)
+}
+
+test "the wall time that counts" {
+    p = Protocol{}
+    st = Json.of([["primary", Json.Float(1.5)], ["median", Json.Float(2.0)], ["mean", Json.Float(3.0)]])
+    assert_eq(wall_primary(st, p), 1.5)
+    assert_eq(wall_primary(Json.of([["median", Json.Float(2.0)], ["mean", Json.Float(3.0)]]), p), 2.0)
+    assert_eq(wall_primary(Json.of([["mean", Json.Int(3)]]), p), 3.0)
+    assert_eq(wall_primary(Json.object(), p), none)
+    assert_eq(wall_primary(Json.Null, p), none)
+}
+
+test "warm-ups do not count" {
+    raw = [run_of(99.0, true), run_of(98.0, true), run_of(1.0, false), run_of(1.1, false), run_of(1.05, false)]
+    assert_eq(timed_samples_from_raw(raw), [1.0, 1.1, 1.05])
+    st = reaggregate_raw_runs(raw, .{})
+    assert_eq(["n", "median", "primary", "max"].map(number(st, it)), [3.0, 1.05, 1.05, 1.1])
+}
+
+test "overlapping intervals are within noise" {
+    p = Protocol{}
+    a = stats([10.0, 10.1, 9.9, 10.05, 9.95, 10.02, 9.98, 10.0, 10.03, 9.97], p)
+    b = stats([10.05, 10.15, 9.95, 10.1, 10.0, 10.08, 9.92, 10.04, 10.06, 9.99], p)
+    #assert(intervals_overlap(a, b))
+    fast = ranking_within_noise(Json.of([["slow", b], ["fast", a]]), p)[0]
+    assert_eq(fast.get("target").str_or(""), "fast")
+    assert_eq(fast.get("within_noise_of").compact(), "[\"slow\"]")
+    assert_eq(fast.get("hard_order").bool_or(true), false)
+}
+
+test "separated intervals have a hard order" {
+    p = Protocol{}
+    fast, slow = stats([1.0, 1.0, 1.0], p), stats([5.0, 5.0, 5.0], p)
+    #assert(!intervals_overlap(fast, slow))
+    #assert(!intervals_overlap(fast, Json.object()))
+    ranks = ranking_within_noise(Json.of([["fast", fast], ["slow", slow]]), p)
+    assert_eq(ranks.map(it.get("target").str_or("")), ["fast", "slow"])
+    assert_eq(ranks[0].get("hard_order").bool_or(false), true)
+    assert_eq(ranks[0].get("within_noise_of").compact(), "[]")
+}

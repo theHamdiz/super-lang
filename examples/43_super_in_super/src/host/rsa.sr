@@ -1,0 +1,258 @@
+//! RSA (RFC 8017) with keys of 2048 to 8192 bits.
+
+use big.{BITS, bit_length, bits_at, difference, divided, from_bytes, is_equal, is_less, is_zero, Modulus, product, shifted}
+use big.{rest, shortened, sum, to_bytes, widened}
+use der.{integer, joined, part, Reader, sequence, SEQUENCE}
+use sha2.{sha1, sha256, sha384, sha512}
+use words.{high_first, is_same}
+
++PublicKey = {
+    n: [i64]
+    e: [i64]
+
+    /// How many bytes a signature has.
+    size(self) : i64 => (bit_length(self.n) + 7) / 8
+
+    /// The number for which `x` is a signature.
+    opened(self, x: [i64]) : [i64] {
+        m = Modulus.of(self.n)
+        m.leave(m.power(m.enter(x), self.e))
+    }
+
+    written(self) : _ => sequence([integer(self.n), integer(self.e)])
+}
+
+/// Reads such a key, if it is one that may be used.
++read_public(r: Reader) : PublicKey? {
+    list = @r.take(SEQUENCE) or return none
+    n = @list.number() or return none
+    e = @list.number() or return none
+    if !list.is_empty() || !r.is_empty() { return none }
+    size = bit_length(n)
+    is_good = size >= 2048 && size <= 8192 && n[0] % 2 == 1 && e[0] % 2 == 1 && bit_length(e) > 1 && bit_length(e) <= 33
+    is_good ? PublicKey{n, e} : none
+}
+
++PrivateKey = {
+    public: PublicKey
+    d: [i64]
+    p: [i64]
+    q: [i64]
+    // d modulo p - 1 and q - 1, and 1 / q modulo p.
+    dp: [i64]
+    dq: [i64]
+    inverse: [i64]
+
+    /// The number that `opened` turns into `x`.
+    signed(self, x: [i64]) : [i64]? {
+        p = Modulus.of(self.p)
+        q = Modulus.of(self.q)
+        a = p.power(p.enter(x), widened(self.dp, len(p.m)))
+        b = q.leave(q.power(q.enter(x), widened(self.dq, len(q.m))))
+        h = p.leave(p.times(p.minus(a, p.enter(b)), p.enter(self.inverse)))
+        made = sum(product(h, self.q), b)
+        // A mistake of the machine here would give the key away.
+        is_equal(self.public.opened(made), x) ? made : none
+    }
+
+    /// Do the numbers belong together?
+    is_sound(self) : bool {
+        one = [1]
+        if self.p[0] % 2 == 0 || self.q[0] % 2 == 0 || !is_equal(product(self.p, self.q), self.public.n) { return false }
+        if bit_length(self.p) < 2 || bit_length(self.q) < 2 || !is_less(self.d, self.public.n) { return false }
+        less_p = shortened(difference(self.p, one))
+        less_q = shortened(difference(self.q, one))
+        if !is_less(self.dp, less_p) || !is_less(self.dq, less_q) || !is_less(self.inverse, self.p) { return false }
+        m = Modulus.of(self.p)
+        if !is_equal(m.leave(m.times(m.enter(self.inverse), m.enter(self.q))), one) { return false }
+        if is_zero(self.d) || is_zero(self.dp) || is_zero(self.dq) { return false }
+        [self.dp, self.d].all(self.undoes(it, less_p)) && [self.dq, self.d].all(self.undoes(it, less_q))
+    }
+
+    /// Is `d` one divided by the public exponent, modulo `m`?
+    undoes(self, d: [i64], m: [i64]) : bool => is_multiple(difference(product(d, self.public.e), [1]), m)
+
+    written(self) : _ {
+        all = [self.public.n, self.public.e, self.d, self.p, self.q, self.dp, self.dq, self.inverse]
+        sequence([integer([0])] + all.map(integer(it)))
+    }
+}
+
++read_private(r: Reader) : PrivateKey? {
+    list = @r.take(SEQUENCE) or return none
+    version = @list.number() or return none
+    if !is_zero(version) { return none }
+    n = []
+    for 0..8 { @n.push(@list.number() or return none) }
+    if !list.is_empty() || !r.is_empty() { return none }
+    head = joined([integer(n[0]), integer(n[1])])
+    public = read_public(Reader.of(part(SEQUENCE, head))) or return none
+    key = PrivateKey{public, d: n[2], p: n[3], q: n[4], dp: n[5], dq: n[6], inverse: n[7]}
+    key.is_sound() ? key : none
+}
+
+/// Does `of`, which may be even, divide `n`?
+is_multiple(n: [i64], of: [i64]) : bool {
+    zeros = 0
+    while bits_at(of, zeros, 1) == 0 { zeros += 1 }
+    for 0..zeros {
+        if bits_at(n, it, 1) == 1 { return false }
+    }
+    odd = shifted(of, zeros)
+    is_zero(Modulus.of(odd).enter(n))
+}
+
+/// The usual public exponent, a prime.
+EXPONENT = 65537
+
+/// `1 / EXPONENT` modulo `m`.
+exponent_inverted(m: [i64]) : [i64] {
+    // The k for which 1 + k m is a multiple of it. 1 / m is m to the power EXPONENT - 2, a number of 16 ones.
+    k = EXPONENT - 1
+    left = rest(m, EXPONENT)
+    for 0..16 {
+        k = k * left % EXPONENT
+        left = left * left % EXPONENT
+    }
+    divided(sum(product(m, [k]), [1]), EXPONENT)
+}
+
+primes_below(limit: i64) : [i64] {
+    is_prime = [true; limit]
+    found = []
+    for n in 3..limit {
+        if n % 2 == 0 || !is_prime[n] { continue }
+        @found.push(n)
+        at = n * n
+        while at < limit {
+            is_prime[at] = false
+            at += n
+        }
+    }
+    found
+}
+
+random(size: i64) : [i64] => from_bytes(host.sys_rand_bytes(size), 0, size, 1)
+
+/// The test of Miller and Rabin, with five random numbers: more than the standard asks for with this size.
+is_prime(n: [i64], size: i64) : bool {
+    m = Modulus.of(n)
+    less = difference(n, [1])
+    zeros = 0
+    while bits_at(less, zeros, 1) == 0 { zeros += 1 }
+    odd = shifted(less, zeros)
+    minus_one = m.minus([0; len(n)], m.one)
+    for 0..5 {
+        x = m.power(m.enter(random(size)), odd)
+        is_good = is_equal(x, m.one) || is_equal(x, minus_one)
+        for 1..zeros {
+            if is_good { break }
+            x = m.times(x, x)
+            is_good = is_equal(x, minus_one)
+        }
+        if !is_good { return false }
+    }
+    true
+}
+
+/// A new prime of `size` bytes, whose two highest bits are ones: so the product of two has all its bits.
+new_prime(size: i64) : [i64] {
+    small = primes_below(4096)
+    while true {
+        n = random(size)
+        n[0] = n[0] | 1
+        for [8 * size - 1, 8 * size - 2] { n[it / BITS] = n[it / BITS] | 1 << it % BITS }
+        if rest(n, EXPONENT) != 1 && small.all(rest(n, it) != 0) && is_prime(n, size) { return n }
+    }
+    []
+}
+
+/// A new key of 3072 bits.
++new_key() : PrivateKey {
+    p = new_prime(192)
+    q = new_prime(192)
+    if is_less(p, q) { p, q = q, p }
+    less_p = difference(p, [1])
+    less_q = difference(q, [1])
+    m = Modulus.of(p)
+    PrivateKey{
+        public: PublicKey{n: product(p, q), e: [EXPONENT]}, d: exponent_inverted(product(less_p, less_q)), p, q,
+        dp: exponent_inverted(less_p), dq: exponent_inverted(less_q), inverse: m.leave(m.inverted(m.enter(q)))
+    }
+}
+
+/// The hash of `size` bytes, by which all of them differ.
++hash_of(data: _, size: i64) : _ => size == 20 ? sha1(data) : size == 32 ? sha256(data) : size == 48 ? sha384(data) : sha512(data)
+
+/// The bytes that are signed for a hash of `hash_size` bytes: ones up to its name.
+filled(message: _, hash_size: i64, size: i64) : _ {
+    // The name of the hash: SHA-256, SHA-384 or SHA-512.
+    name = host.sys_hex_decode("3031300d060960864801650304020105000420")
+    name[1] = 17 + hash_size
+    name[14] = hash_size / 16 - 1
+    name[18] = hash_size
+    end = joined([name, hash_of(message, hash_size)])
+    out = host.sys_bytes_new(size - len(end))
+    out[1] = 1
+    for 2..len(out) - 1 { out[it] = 255 }
+    joined([out, end])
+}
+
+/// Changes the bytes with a stream that comes from `seed` and hashes of `hash_size` bytes.
+masked(data: _, seed: _, hash_size: i64) : _ {
+    out = data
+    for block in 0..(len(data) + hash_size - 1) / hash_size {
+        hash = hash_of(joined([seed, high_first([block], 4)]), hash_size)
+        from = hash_size * block
+        for 0..(len(data) - from < hash_size ? len(data) - from : hash_size) { out[from + it] = out[from + it] ^ hash[it] }
+    }
+    out
+}
+
+/// The same with a salt (PSS), which is as long as the hash, for a number of `count` bits.
+salted(message: _, salt: _, hash_size: i64, count: i64) : _ {
+    size = (count + 7) / 8
+    hash = hash_of(joined([host.sys_bytes_new(8), hash_of(message, hash_size), salt]), hash_size)
+    room = host.sys_bytes_new(size - 2 * hash_size - 1)
+    room[len(room) - 1] = 1
+    first = masked(joined([room, salt]), hash, hash_size)
+    first[0] = first[0] & 255 >>> 8 * size - count
+    end = host.sys_bytes_new(1)
+    end[0] = 188
+    joined([first, hash, end])
+}
+
++sign(key: PrivateKey, message: _, hash_size: i64, is_salted: bool) : _? {
+    size = key.public.size()
+    count = bit_length(key.public.n) - 1
+    text = is_salted ? salted(message, host.sys_rand_bytes(hash_size), hash_size, count) : filled(message, hash_size, size)
+    x = key.signed(from_bytes(text, 0, len(text), 1)) or return none
+    to_bytes(x, size)
+}
+
++is_signed(key: PublicKey, message: _, signature: _, hash_size: i64, is_salted: bool) : bool {
+    size = key.size()
+    x = from_bytes(signature, 0, len(signature), 1)
+    if len(signature) != size || !is_less(x, key.n) { return false }
+    opened = to_bytes(key.opened(x), size)
+    if !is_salted { return is_same(opened, filled(message, hash_size, size)) }
+    count = bit_length(key.n) - 1
+    text = host.sys_bytes_slice(opened, size - (count + 7) / 8, size)
+    if len(text) < size && opened[0] != 0 { return false }
+    // The salt follows from the hash behind it.
+    end = len(text) - hash_size - 1
+    first = masked(host.sys_bytes_slice(text, 0, end), host.sys_bytes_slice(text, end, end + hash_size), hash_size)
+    is_same(text, salted(message, host.sys_bytes_slice(first, end - hash_size, end), hash_size, count))
+}
+
+/// A short message that only the owner of the key can read (OAEP with SHA-1), or none if it is too long.
++sealed_for(key: PublicKey, message: _) : _? {
+    size = key.size()
+    if len(message) > size - 42 { return none }
+    room = host.sys_bytes_new(size - 42 - len(message) + 1)
+    room[len(room) - 1] = 1
+    seed = host.sys_rand_bytes(20)
+    data = masked(joined([sha1(host.sys_bytes_new(0)), room, message]), seed, 20)
+    text = joined([host.sys_bytes_new(1), masked(seed, data, 20), data])
+    to_bytes(key.opened(from_bytes(text, 0, size, 1)), size)
+}

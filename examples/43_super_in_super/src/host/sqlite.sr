@@ -1,0 +1,578 @@
+//! SQLite: the library of the system, so files are ordinary databases that any tool can open.
+//!
+//! The library would wait for the locks of others without letting anything else happen. So it never waits here, and a
+//! statement that finds a lock is tried again while other tasks run.
+
+use data.{sys_text_or_bytes}
+use pool.{Client, closed, held_by, kept, put_back, taken}
+use wire.{lowered, mistaken}
+
+DRIVER = "sqlite"
+
+// Windows brings its own along. A `sqlite3.dll` in the path belongs to some other program.
+NAMES = ["libsqlite3.so.0", "libsqlite3.so", "libsqlite3.dylib", "winsqlite3.dll", "sqlite3.dll"]
+
+/// How long to wait for a lock, in milliseconds.
+PATIENCE = 5000
+MOST_STATEMENTS = 128
+
+// What the library answers.
+OK = 0
+BUSY = 5
+LOCKED = 6
+CANTOPEN = 14
+ROW = 100
+DONE = 101
+/// What was read has been changed by another one, so waiting does not help.
+BUSY_SNAPSHOT = 517
+
+/// What a value is.
+IS_INTEGER = 1
+IS_FLOAT = 2
+IS_TEXT = 3
+IS_BLOB = 4
+
+/// The functions of the library, and what they take and give.
+FUNCTIONS = {
+    initialize: " i"
+    open_v2: "alil i", close_v2: "l i", errmsg: "l s", extended_errcode: "l i", error_offset: "l i"
+    prepare_v3: "llilll i", finalize: "l i", reset: "l i", clear_bindings: "l i", step: "l i"
+    bind_parameter_count: "l i", bind_parameter_name: "li z"
+    bind_null: "li i", bind_int64: "lil i", bind_double: "lid i", bind_text: "liail i", bind_blob: "liail i"
+    column_count: "l i", column_name: "li s", column_decltype: "li z", column_type: "li i"
+    column_int64: "li l", column_double: "li d", column_text: "li l", column_blob: "li l", column_bytes: "li i"
+    changes64: "l l", total_changes64: "l l", last_insert_rowid: "l l", get_autocommit: "l i", txn_state: "lz i"
+    libversion: " s"
+    backup_init: "lsls l", backup_step: "li i", backup_finish: "l i"
+}
+
+/// What older versions have in place of some of them, or "" for nothing.
+BEFORE = {changes64: "changes", total_changes64: "total_changes", error_offset: ""}
+
+/// One of them.
+Function = {
+    at: i64
+    takes: str
+    gives: str
+}
+
+Statement = {
+    at: i64
+    /// The names of its parameters, with the sign before them, or "" for a `?`.
+    names: [str]
+    used: i64
+}
+
+functions_of(library: i64) : _! {
+    functions = {}
+    for name in FUNCTIONS.keys() {
+        types = FUNCTIONS[name]
+        before = BEFORE[name] or name
+        at = host.sys_ffi_symbol(library, "sqlite3_" + name) or 0
+        if at == 0 && before == "" { continue }
+        if at == 0 {
+            at = host.sys_ffi_symbol(library, "sqlite3_" + before) or err { fail err }
+            // These count with 32 bits.
+            if before != name { types = "l i" }
+        }
+        gap = host.sys_byte_find(types, " ", 0)
+        functions[name] = Function{at, takes: host.sys_byte_slice(types, 0, gap), gives: host.sys_byte_slice(types, gap + 1, len(types))}
+    }
+    functions
+}
+
+Connection: Client = {
+    library: i64
+    functions: _
+    /// Where the connection is, and room for an address that the library gives.
+    at: i64 = 0
+    room: i64
+    statements: _ = {}
+    clock: i64 = 0
+    patience: i64 = PATIENCE
+    /// Another connection that has the same file open as long as this one.
+    keeper: _ = none
+
+    /// Loads the library.
+    new() : Connection! {
+        why = "this system has no library libsqlite3"
+        for name in NAMES {
+            library = host.sys_ffi_open(name) or 0
+            if library == 0 { continue }
+            functions = functions_of(library) or err {
+                why = "{err}"
+                host.sys_ffi_close(library)
+                continue
+            }
+            made = Connection{library, functions, room: host.sys_mem_new(16)}
+            // Most copies do this themselves, but some are built without that, and end the program if it is missing.
+            if made.call("initialize", []) == OK { return made }
+            why = "the library {name} does not start"
+            @made.close()
+        }
+        fail why
+    }
+
+    call(self, name: str, args: _) : _ {
+        it: Function = self.functions[name]
+        host.__ffi_call(it.at, it.takes, it.gives, args)
+    }
+
+    /// The address that the library has written there.
+    given(self) : i64 => host.sys_mem_load(self.room, "i64")
+
+    open(@self, path: str, flags: i64) : bool! {
+        zero = host.sys_byte_find(path, "\u{0}", 0)
+        if zero >= 0 {
+            @self.close()
+            fail "nul byte found in provided data at position: {zero}"
+        }
+        found = self.call("open_v2", [path + "\u{0}", self.room, flags, 0])
+        self.at = self.given()
+        ensure found == OK else {
+            why = self.why() + (found == CANTOPEN ? ": " + path : "")
+            @self.close()
+            fail why
+        }
+        true
+    }
+
+    why(self) : str => self.call("errmsg", [self.at])
+
+    // A file does not go away, and nobody gets the connection of another one.
+    is_broken(self) : bool => false
+    is_alive(@self, _seconds: i64) : bool => true
+    reset(@self, _was_held: bool) : bool! => true
+
+    close(@self) {
+        if self.keeper != none {
+            // It goes first. The last one to close a file tidies it up, if it may write.
+            keeper: Connection = self.keeper
+            @keeper.close()
+            self.keeper = none
+        }
+        if self.at != 0 {
+            for sql in self.statements.keys() { self.call("finalize", [self.statements[sql].at]) }
+            self.call("close_v2", [self.at])
+        }
+        host.sys_mem_free(self.room)
+        host.sys_ffi_close(self.library)
+        self.at = 0
+        none
+    }
+
+    /// The first statement in the text at that address, which begins at byte `before` of `sql`, and what comes behind it.
+    /// It may have to wait for a lock too, because it reads what tables there are.
+    prepare(self, from: i64, sql: str, before: i64) : Prepared! {
+        waiting = self.waiting()
+        while self.call("prepare_v3", [self.at, from, -1, 0, self.room, self.room + 8]) != OK {
+            if @self.waits(@waiting) { continue }
+            why = self.why()
+            at = self.functions.has("error_offset") ? self.call("error_offset", [self.at]) : -1
+            fail at < 0 ? why : "{why} in {sql} at offset {before + at}"
+        }
+        Prepared{at: self.given(), end: host.sys_mem_load(self.room + 8, "i64")}
+    }
+
+    /// The time that a statement has for locks begins.
+    waiting(self) : Waiting => Waiting{end: host.sys_mono_ns() + self.patience * 1000000}
+
+    /// Waits a little if the last call has met a lock that may go away. False if it is of no use to try again.
+    waits(@self, @waiting: Waiting) : bool {
+        code = self.call("extended_errcode", [self.at])
+        // Two that have read, and both wait to write, would wait forever.
+        is_stuck = code == BUSY_SNAPSHOT || self.call("get_autocommit", [self.at]) == 0 && self.call("txn_state", [self.at, none]) == 1
+        if (code & 255) != BUSY || is_stuck || host.sys_mono_ns() >= waiting.end { return false }
+        host.sys_sleep_ms(waiting.pause)
+        if waiting.pause < 16 { waiting.pause *= 2 }
+        true
+    }
+
+    /// Goes on with a statement: `ROW`, `DONE`, or `BUSY` if it has met a lock and begins again. The rows that it gave
+    /// before are void then.
+    step(@self, statement: i64, @waiting: Waiting) : i64! {
+        found = self.call("step", [statement])
+        if found == ROW || found == DONE { return found }
+        ensure @self.waits(@waiting) else { fail self.why() }
+        self.call("reset", [statement])
+        BUSY
+    }
+
+    /// Runs statements with `;` between them.
+    run_all(@self, sql: str) : bool! {
+        // The library is given addresses in this text.
+        text = host.sys_io_array_to_bytes(sql + "\u{0}")
+        start = host.__address(text)
+        at = start
+        while host.sys_mem_load(at, "u8") != 0 {
+            one = self.prepare(at, sql, at - start) or err { fail err }
+            at = one.end
+            if one.at == 0 { continue }
+            waiting = self.waiting()
+            state = ROW
+            while state != DONE {
+                state = @self.step(one.at, @waiting) or err {
+                    self.call("finalize", [one.at])
+                    fail err
+                }
+            }
+            self.call("finalize", [one.at])
+        }
+        // This keeps the text until here.
+        len(text) > 0
+    }
+
+    /// The statement for that text, which is prepared once.
+    statement(@self, sql: str) : Statement! {
+        self.clock += 1
+        known = self.statements[sql]
+        if known != none {
+            self.statements[sql].used = self.clock
+            return known
+        }
+        text = host.sys_io_array_to_bytes(sql + "\u{0}")
+        one = self.prepare(host.__address(text), sql, 0) or err { fail err }
+        end = one.end - host.__address(text)
+        if one.at == 0 { fail "there is no statement in it" }
+        if self.has_more(text, end) {
+            self.call("finalize", [one.at])
+            fail "Multiple statements provided"
+        }
+        if len(self.statements) >= MOST_STATEMENTS { @self.forget_oldest() }
+        names: [str] = []
+        for 0..self.call("bind_parameter_count", [one.at]) { @names.push(self.call("bind_parameter_name", [one.at, it + 1]) or "") }
+        made = Statement{at: one.at, names, used: self.clock}
+        self.statements[sql] = made
+        made
+    }
+
+    /// Is there another statement from `at` on?
+    has_more(self, text: _, at: i64) : bool {
+        more = self.prepare(host.__address(text) + at, "", 0) or { return true }
+        if more.at != 0 { self.call("finalize", [more.at]) }
+        more.at != 0
+    }
+
+    forget_oldest(@self) {
+        oldest = ""
+        used = self.clock + 1
+        for sql in self.statements.keys() {
+            if self.statements[sql].used < used {
+                used = self.statements[sql].used
+                oldest = sql
+            }
+        }
+        self.call("finalize", [self.statements[oldest].at])
+        @self.statements.remove(oldest)
+        none
+    }
+
+    /// Gives a parameter its value.
+    bind(self, statement: i64, at: i64, value: _) : bool! {
+        found = OK
+        when host.__kind(value) {
+            "none" => found = self.call("bind_null", [statement, at])
+            "bool" => found = self.call("bind_int64", [statement, at, value ? 1 : 0])
+            "i64" => found = self.call("bind_int64", [statement, at, value])
+            "f64" => found = self.call("bind_double", [statement, at, value])
+            // The library makes a copy of it (-1).
+            "str" => found = self.call("bind_text", [statement, at, value, host.sys_byte_len(value), -1])
+            "bytes" => found = self.call("bind_blob", [statement, at, value, len(value), -1])
+            "error" => fail "a parameter is an error value: {value}"
+            else => {
+                ensure ["map", "struct", "array"].any(it == host.__kind(value)) else { fail "cannot bind {value}" }
+                return self.bind(statement, at, host.sys_json_encode(value))
+            }
+        }
+        ensure found == OK else { fail self.why() }
+        true
+    }
+
+    /// Gives all parameters their values: a list by position (`?`, or `$2` for its second value), or a map by name
+    /// (`:name`, `@name`, `$name`).
+    bind_all(self, statement: Statement, params: _) : bool! {
+        kind = host.__kind(params)
+        if kind == "map" || kind == "struct" {
+            named = host.__map(params)
+            for name in statement.names {
+                ensure name != "" else { fail "named parameters were given but the SQL uses `?`" }
+                key = host.sys_byte_slice(name, 1, host.sys_byte_len(name))
+                ensure host.sys_map_has(named, key) else { fail "no value for parameter {name}" }
+                self.bind(statement.at, index + 1, named[key]) or err { fail err }
+            }
+            return true
+        }
+        values = kind == "none" ? [] : kind == "array" ? params : [params]
+        // For the library `$2` is only a name, which it counts by where it first appears.
+        places: [i64] = []
+        wanted = 0
+        for name in statement.names {
+            place = host.sys_byte_at(name, 0) == 36 ? number_behind(name, index + 1) : index + 1
+            @places.push(place)
+            if place > wanted { wanted = place }
+        }
+        ensure len(values) == wanted && places.all(it > 0) else { fail "the statement takes {wanted} parameter(s), got {len(values)}" }
+        for places { self.bind(statement.at, index + 1, values[it - 1]) or err { fail err } }
+        true
+    }
+
+    /// A value of the row.
+    column(self, statement: i64, at: i64, is_bool: bool) : _ {
+        kind = self.call("column_type", [statement, at])
+        if kind == IS_INTEGER {
+            n: i64 = self.call("column_int64", [statement, at])
+            if is_bool && (n == 0 || n == 1) { return n == 1 }
+            return n
+        }
+        if kind == IS_FLOAT { return self.call("column_double", [statement, at]) }
+        if kind != IS_TEXT && kind != IS_BLOB { return none }
+        // Asking for the bytes comes first: it may move them.
+        from = self.call(kind == IS_TEXT ? "column_text" : "column_blob", [statement, at])
+        size = self.call("column_bytes", [statement, at])
+        data = size == 0 ? host.sys_bytes_new(0) : host.sys_mem_read(from, size)
+        kind == IS_TEXT ? sys_text_or_bytes(data) : data
+    }
+
+    query(@self, sql: str, params: _) : Found! {
+        statement = @self.statement(sql) or err { fail err }
+        found = @self.rows(statement, params) or err {
+            self.finished(statement)
+            fail err
+        }
+        self.finished(statement)
+        found
+    }
+
+    /// Ends what the statement did, which gives up its locks.
+    finished(self, statement: Statement) {
+        self.call("reset", [statement.at])
+        if len(statement.names) > 0 { self.call("clear_bindings", [statement.at]) }
+    }
+
+    rows(@self, prepared: Statement, params: _) : Found! {
+        self.bind_all(prepared, params) or err { fail err }
+        statement = prepared.at
+        names: [str] = []
+        are_bool: [bool] = []
+        is_new = true
+        before = self.call("total_changes64", [self.at])
+        rows = []
+        waiting = self.waiting()
+        while true {
+            state = @self.step(statement, @waiting) or err { fail err }
+            if state == BUSY {
+                rows = []
+                is_new = true
+                continue
+            }
+            // The first step takes notice of tables that have changed, so columns are of use after it only.
+            if is_new {
+                names = []
+                are_bool = []
+                for 0..self.call("column_count", [statement]) {
+                    @names.push(self.call("column_name", [statement, it]))
+                    declared = lowered(self.call("column_decltype", [statement, it]) or "")
+                    @are_bool.push(declared == "boolean" || declared == "bool")
+                }
+                is_new = false
+            }
+            if state == DONE { break }
+            row = []
+            for are_bool { @row.push(self.column(statement, index, it)) }
+            @rows.push(row)
+        }
+        // The number stays at what the last INSERT, UPDATE or DELETE did if this was another statement.
+        is_changed = self.call("total_changes64", [self.at]) != before
+        Found{names, rows, changed: is_changed ? self.call("changes64", [self.at]) : 0}
+    }
+}
+
+/// How long to wait for locks still.
+Waiting = {
+    end: i64
+    pause: i64 = 1
+}
+
+Prepared = {
+    at: i64
+    end: i64
+}
+
+Found = {
+    names: [str]
+    rows: _
+    changed: i64
+}
+
+/// The number behind the first sign, or `none_there`.
+number_behind(name: str, none_there: i64) : i64 {
+    n = 0
+    size = host.sys_byte_len(name)
+    if size < 2 || size > 10 { return none_there }
+    for 1..size {
+        digit = host.sys_byte_at(name, it) - 48
+        if digit < 0 || digit > 9 { return none_there }
+        n = n * 10 + digit
+    }
+    n
+}
+
+// What a file is opened for.
+READS = 1
+WRITES = 2
+CREATES = 4
+/// One thread at a time uses a connection.
+NO_LOCK = 0x8000
+
+/// What a connection is opened with.
+Settings = {
+    path: str
+    flags: i64
+
+    in_memory(self) : bool => self.path == "" || self.path == ":memory:"
+
+    opened(self, flags: i64) : Connection! {
+        client = Connection.new() or err { fail mistaken(DRIVER, err) }
+        @client.open(self.in_memory() ? ":memory:" : self.path, flags) or err { fail mistaken(DRIVER, err) }
+        client
+    }
+
+    connected(self) : Connection! {
+        client = self.opened(self.in_memory() ? NO_LOCK | WRITES | CREATES : self.flags) or err { fail err }
+        if (self.flags & READS) != 0 && !self.in_memory() && host.sys_os_name() == "macos" {
+            @client.run_all("PRAGMA schema_version") or false
+            // The library of macOS cannot read a file with such a journal unless somebody else has it open who may
+            // write. So somebody has, who only looks.
+            if (client.call("extended_errcode", [client.at]) & 255) == CANTOPEN {
+                @client.close()
+                keeper = self.opened(NO_LOCK | WRITES) or err { fail err }
+                @keeper.run_all("PRAGMA schema_version") or err {
+                    @keeper.close()
+                    fail mistaken(DRIVER, err)
+                }
+                client = self.opened(self.flags) or err {
+                    @keeper.close()
+                    fail err
+                }
+                client.keeper = keeper
+            }
+        }
+        // With this journal readers run beside a writer, and `NORMAL` survives a crash.
+        has_journal = !self.in_memory() && (self.flags & WRITES) != 0
+        @client.run_all("PRAGMA foreign_keys = 1;" + (has_journal ? "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;" : "")) or err {
+            @client.close()
+            fail mistaken(DRIVER, err)
+        }
+        client
+    }
+}
+
++sys_sqlite_open(path: str, mode: str) : _! {
+    flags = NO_LOCK
+    when mode {
+        "" => flags = flags | WRITES | CREATES
+        "rwc" => flags = flags | WRITES | CREATES
+        "rw" => flags = flags | WRITES
+        "ro" => flags = flags | READS
+        else => fail mistaken(DRIVER, "open mode `{mode}` is not rwc, rw or ro")
+    }
+    client = Settings{path, flags}.connected() or err { fail err }
+    kept(DRIVER, client, 0)
+}
+
++sys_sqlite_close(id: i64) : bool => closed(DRIVER, id)
+
+/// Any number of statements with `;` between them.
++sys_sqlite_exec(id: i64, sql: str) : _! {
+    held = held_by(DRIVER, id) or err { fail err }
+    client: Connection = taken(held, -1) or err { fail err }
+    @client.run_all(sql) or err {
+        put_back(held, client, false)
+        fail mistaken(DRIVER, err)
+    }
+    put_back(held, client, false)
+    true
+}
+
+run(id: i64, sql: str, params: _) : Found! {
+    held = held_by(DRIVER, id) or err { fail err }
+    client: Connection = taken(held, -1) or err { fail err }
+    found = @client.query(sql, params) or err {
+        put_back(held, client, false)
+        fail mistaken(DRIVER, err)
+    }
+    put_back(held, client, false)
+    found
+}
+
++sys_sqlite_query(id: i64, sql: str, params: _) : _! {
+    found = run(id, sql, params) or err { fail err }
+    rows = []
+    for row in found.rows {
+        named = {}
+        for row { named[found.names[index]] = it }
+        @rows.push(named)
+    }
+    rows
+}
+
++sys_sqlite_table(id: i64, sql: str, params: _) : _! {
+    found = run(id, sql, params) or err { fail err }
+    {cols: found.names, rows: found.rows, affected: found.changed, last_id: 0}
+}
+
++sys_sqlite_run(id: i64, sql: str, params: _) : _! {
+    found = run(id, sql, params) or err { fail err }
+    found.changed
+}
+
++sys_sqlite_status(id: i64) : _! {
+    held = held_by(DRIVER, id) or err { fail err }
+    client: Connection = taken(held, -1) or err { fail err }
+    found = {
+        last_id: client.call("last_insert_rowid", [client.at]), changes: client.call("changes64", [client.at])
+        in_tx: client.call("get_autocommit", [client.at]) == 0, version: client.call("libversion", [])
+    }
+    put_back(held, client, false)
+    found
+}
+
+/// How many milliseconds a statement waits for a lock.
++sys_sqlite_busy_timeout(id: i64, limit: i64) : _! {
+    held = held_by(DRIVER, id) or err { fail err }
+    client: Connection = taken(held, -1) or err { fail err }
+    client.patience = limit < 0 ? 0 : limit
+    put_back(held, client, false)
+    true
+}
+
+/// Copies the database to `path`, also while it is in use.
++sys_sqlite_backup(id: i64, path: str) : _! {
+    held = held_by(DRIVER, id) or err { fail err }
+    client: Connection = taken(held, -1) or err { fail err }
+    why = copied(client, path)
+    put_back(held, client, false)
+    ensure why == "" else { fail mistaken(DRIVER, why) }
+    true
+}
+
+/// What went wrong, or "".
+copied(client: Connection, path: str) : str {
+    to = Connection.new() or err { return err }
+    @to.open(path, NO_LOCK | WRITES | CREATES) or err { return err }
+    why = ""
+    copy = client.call("backup_init", [to.at, "main", client.at, "main"])
+    if copy == 0 {
+        why = to.why()
+    } else {
+        found = OK
+        while found == OK || found == BUSY || found == LOCKED {
+            found = client.call("backup_step", [copy, 256])
+            if found != OK && found != DONE { host.sys_sleep_ms(5) }
+        }
+        client.call("backup_finish", [copy])
+        if found != DONE { why = to.why() }
+    }
+    @to.close()
+    why
+}

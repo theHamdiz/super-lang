@@ -1,0 +1,380 @@
+// 20_end_to_end_lakehouse_service — lakehouse pipeline.
+use std.core.bitset
+use std.core.bytes
+use std.sec.sha2
+use std.fmt.compress
+MOD, NCUST, NPROD, NREG, NTIER, NGRP = 1000000007, 500, 50, 8, 4, 32
+BATCHES, ROWS_PB, NREQ, NCLIENT, ITERS = 6, 4000, 3000, 8, 400
+P = 2147483647
+LANES = 32 // random numbers drawn side by side
+
+text(s: str) : _ {
+    b = bytes_fixed(byte_len(s))
+    for i in 0..byte_len(s) { b[i] = byte_at(s, i) }
+    b
+}
+
+// The fixed parts of all texts
+HEX, ID, REGION, TIER = text("0123456789abcdef"), text("\{\"id\":"), text(",\"region\":"), text(",\"tier\":")
+END_ROW, COLUMNS, GET = text("}\n"), text("order_id,cust_id,product,qty,price_cents\n"), text("GET /v1/product/")
+IN_REGION, HOST = text("?region="), text(" HTTP/1.1\r\nHost: lake\r\nX-Client: ")
+AUTH, END_HEAD, PRODUCT = text("\r\nAuthorization: Bearer "), text("\r\n\r\n"), text("\{\"product\":")
+ORDERS, REVENUE, REGION_REVENUE = text(",\"orders\":"), text(",\"revenue\":"), text(",\"region_revenue\":")
+FORECAST, ROOT, END_BODY = text(",\"forecast\":"), text(",\"root\":\""), text("\"}")
+NOT_FOUND, UNAUTHORIZED = text("\{\"error\":\"not found\"}"), text("\{\"error\":\"unauthorized\"}")
+BAD_REQUEST, CLIENT, BEARER = text("\{\"error\":\"bad request\"}"), text("X-Client: "), text("Bearer ")
+HEAD_200, HEAD_404 = text("HTTP/1.1 200 OK\r\nContent-Length: "), text("HTTP/1.1 404 Not Found\r\nContent-Length: ")
+HEAD_401 = text("HTTP/1.1 401 Unauthorized\r\nContent-Length: ")
+HEAD_400 = text("HTTP/1.1 400 Bad Request\r\nContent-Length: ")
+
+// a * b modulo P = 2^31 - 1: the bits above the 31st count once more from below.
+#inline
+mulmod(a: i64, b: i64) : i64 {
+    r = (a * b & P) + (a * b >> 31)
+    if r < (P) { r } else { r - P }
+}
+
+// The numbers at hand, then how many of them are used up, then the factor that leads to those after them.
+seed(s: i64) : [i64] {
+    rng = [0; LANES + 2]
+    jump = 1
+    for l in 0..LANES {
+        s = mulmod(s, 48271)
+        rng[l] = s
+        jump = mulmod(jump, 48271)
+    }
+    rng[LANES + 1] = jump
+    rng
+}
+
+refill(@rng: [i64]) {
+    jump = rng[LANES + 1]
+    for l in 0..LANES { rng[l] = mulmod(rng[l], jump) }
+    rng[LANES] = 0
+}
+
+#inline
+roll(@rng: [i64]) : i64 {
+    if rng[LANES] == LANES { refill(@rng) }
+    at = rng[LANES]
+    rng[LANES] = at + 1
+    rng[at]
+}
+
+// Texts as bytes, which are copied many at a time.
+#inline
+put(@buf: [u8], pos: i64, part) : i64 {
+    n = len(part)
+    for i in 0..n { buf[pos + i] = part[i] }
+    pos + n
+}
+
+// Eight bytes as one number, the first one lowest.
+#inline
+load8(buf, at: i64) : i64 {
+    x = 0
+    for i in 0..8 { x = x | (buf[at + i] << 8 * i) }
+    x
+}
+
+// Writes v >= 0, eight digits at a time, so the buffer has 8 bytes to spare.
+put_int(@buf: [u8], pos: i64, v: i64) : i64 {
+    end = 1 << 56 // where the count of zeros in front, which are left out, stops at the latest
+    if v >= 100000000 {
+        pos = put_int(@buf, pos, v / 100000000)
+        v %= 100000000
+        end = 1
+    }
+    x = v / 10000 | (v % 10000 << 32) // two halves, then four pairs, then eight digits
+    q = (x * 10486 >> 20) & 0x7f0000007f
+    x = q | (x - q * 100 << 16)
+    q = (x * 103 >> 10) & 0x000f000f000f000f
+    x = q | (x - q * 10 << 8)
+    zeros = bs_ctz(x | end) >> 3
+    x = (x | 0x3030303030303030) >> 8 * zeros
+    for i in 0..8 { buf[pos + i] = x >> 8 * i & 255 }
+    pos + 8 - zeros
+}
+
+put_hex(@buf: [u8], pos: i64, d, n: i64) : i64 {
+    for i in 0..n {
+        buf[pos + 2 * i] = HEX[d[i] >> 4]
+        buf[pos + 2 * i + 1] = HEX[d[i] & 15]
+    }
+    pos + 2 * n
+}
+
+// The number of at most 7 digits at `at`, which moves behind it; -1 if there is none. Looks at 8 bytes at once.
+#inline
+scan_int(buf, @at: i64) : i64 {
+    x = load8(buf, at) ^ 0x3030303030303030
+    other = ((x & 0x7f7f7f7f7f7f7f7f) + 0x7676767676767676 | x) >> 7 & 0x0101010101010101 // a one for all but digits
+    before = (other & -other) - 1 & 0x0101010101010101 // a one for each byte before the first of them
+    n = before * 0x0101010101010101 >> 56
+    at += n
+    x = x << 64 - 8 * n
+    x = (x * 10 + (x >> 8)) & 0x00ff00ff00ff00ff // pairs, then halves, then all of it
+    x = (x * 100 + (x >> 16)) & 0x0000ffff0000ffff
+    if n > 0 { x * 10000 + (x >> 32) & 0xffffffff } else { -1 }
+}
+
+match_at(buf, blen: i64, part, at: i64) : bool {
+    if at + len(part) > blen { return false }
+    for j in 0..len(part) { if buf[at + j] != part[j] { return false } }
+    true
+}
+
+index_of(buf, blen: i64, part, from: i64) : i64 {
+    first = part[0]
+    for i in from..blen { if buf[i] == first && match_at(buf, blen, part, i) { return i } }
+    -1
+}
+
+// Gradient descent for y = w * x + bias in fixed point (w has 16 bits behind the point).
+fit_line(xs, ys, n: i64, iters: i64) : _ {
+    w = 0
+    bias = 0
+    for 0..iters {
+        gw = 0
+        gb = 0
+        for i in 0..n {
+            err = w * xs[i] / 65536 + bias - ys[i]
+            gw += err * xs[i]
+            gb += err
+        }
+        w -= gw * 65536 / (n * 8000)
+        bias -= gb / (n * 4)
+    }
+    loss = 0
+    for i in 0..n {
+        err = w * xs[i] / 65536 + bias - ys[i]
+        loss += err * err
+    }
+    .{w, bias, loss}
+}
+
++main() {
+    rng = seed(20020)
+    cs = 0
+    cbuf = bytes_fixed(24064)
+    clen = 0
+    for i in 0..NCUST {
+        id = i * 7919 % NCUST
+        r = roll(@rng) % NREG
+        t = roll(@rng) % NTIER
+        clen = put(@cbuf, clen, ID)
+        clen = put_int(@cbuf, clen, id)
+        clen = put(@cbuf, clen, REGION)
+        clen = put_int(@cbuf, clen, r)
+        clen = put(@cbuf, clen, TIER)
+        clen = put_int(@cbuf, clen, t)
+        clen = put(@cbuf, clen, END_ROW)
+    }
+    region_of, tier_of = [-1; NCUST], [-1; NCUST]
+    ncust, cur = 0, 0
+    while cur < clen {
+        while cur < clen && (cbuf[cur] < 48 || cbuf[cur] > 57) { cur += 1 }
+        id = scan_int(cbuf, @cur)
+        while cbuf[cur] < 48 || cbuf[cur] > 57 { cur += 1 }
+        r = scan_int(cbuf, @cur)
+        while cbuf[cur] < 48 || cbuf[cur] > 57 { cur += 1 }
+        t = scan_int(cbuf, @cur)
+        region_of[id] = r
+        tier_of[id] = t
+        ncust += 1
+        while cur < clen && cbuf[cur] != 10 { cur += 1 }
+        cur += 1
+    }
+    grp_cnt, grp_qty, grp_rev = [0; 32], [0; 32], [0; 32]
+    prod_cnt, prod_rev, prod_price = [0; 50], [0; 50], [0; 50]
+    reg_prod_rev = [0; 400]
+    obuf = bytes_fixed(160128)
+    oid, rows, null_cust, bad_qty, valid = 0, 0, 0, 0, 0
+    for 0..BATCHES {
+        olen = put(@obuf, 0, COLUMNS)
+        for 0..ROWS_PB {
+            nf = roll(@rng) % 100
+            c = roll(@rng) % NCUST
+            p = roll(@rng) % NPROD
+            q = roll(@rng) % 9
+            pr = 100 + p * 37 + roll(@rng) % 200
+            olen = put_int(@obuf, olen, oid)
+            obuf[olen] = 44
+            olen += 1
+            if nf != 0 { olen = put_int(@obuf, olen, c) }
+            for v in [p, q, pr] {
+                obuf[olen] = 44
+                olen = put_int(@obuf, olen + 1, v)
+            }
+            obuf[olen] = 10
+            olen += 1
+            oid += 1
+        }
+        cur = 0
+        while obuf[cur] != 10 { cur += 1 }
+        cur += 1
+        f = [0; 5]
+        while cur < olen {
+            for k in 0..5 {
+                f[k] = scan_int(obuf, @cur)
+                cur += 1
+            }
+            rows += 1
+            if f[1] < 0 {
+                null_cust += 1
+            } else {
+                if f[3] <= 0 {
+                    bad_qty += 1
+                } else {
+                    valid += 1
+                    rev = f[3] * f[4]
+                    g = region_of[f[1]] * NTIER + tier_of[f[1]]
+                    grp_cnt[g] += 1
+                    grp_qty[g] += f[3]
+                    grp_rev[g] += rev
+                    prod_cnt[f[2]] += 1
+                    prod_rev[f[2]] += rev
+                    prod_price[f[2]] += f[4]
+                    reg_prod_rev[region_of[f[1]] * NPROD + f[2]] += rev
+                }
+            }
+        }
+    }
+    xs, ys, n = [0; NPROD], [0; NPROD], 0
+    for p in 0..NPROD {
+        if prod_cnt[p] > 0 {
+            xs[n] = prod_price[p] / prod_cnt[p] / 16
+            ys[n] = prod_rev[p] / prod_cnt[p] / 16
+            n += 1
+        }
+    }
+    fit = fit_line(xs, ys, n, ITERS)
+    w, bias, loss = fit.w, fit.bias, fit.loss
+    pred_cents = [0; 50]
+    for p in 0..NPROD {
+        x = if prod_cnt[p] > 0 { prod_price[p] / prod_cnt[p] / 16 } else { 0 }
+        y = w * x / 65536 + bias
+        pred_cents[p] = if y > 0 { y * 16 } else { 0 }
+    }
+    lv = bytes_fixed(1024)
+    leaf = bytes_fixed(32)
+    for g in 0..NGRP {
+        vals = [g, grp_cnt[g], grp_qty[g], grp_rev[g]]
+        for k in 0..4 {
+            for j in 0..8 { leaf[k * 8 + j] = (vals[k] >> (56 - 8 * j)) & 255 }
+        }
+        d = sha2_256_range(leaf, 0, 32)
+        bytes_copy_range(@lv, g * 32, d, 0, 32)
+    }
+    m = NGRP
+    while m > 1 {
+        m = m / 2
+        for 0..m { bytes_copy_range(@lv, it * 32, sha2_256_range(lv, it * 64, it * 64 + 64), 0, 32) }
+    }
+    root_hex = bytes_fixed(64)
+    _ = put_hex(@root_hex, 0, lv, 32)
+    tokens = bytes_fixed(128)
+    th = bytes_fixed(16)
+    for k in 0..NCLIENT {
+        d = sha2_256([107, 101, 121, 45, 48 + k])
+        _ = put_hex(@th, 0, d, 8)
+        for j in 0..16 { tokens[k * 16 + j] = th[j] }
+    }
+    ok200, un401, nf404, total_bytes, resp_cs = 0, 0, 0, 0, 0
+    req, body, resp = bytes_fixed(512), bytes_fixed(512), bytes_fixed(1024)
+    for 0..NREQ {
+        k = roll(@rng) % NCLIENT
+        p = roll(@rng) % 60
+        rg = roll(@rng) % NREG
+        bad = roll(@rng) % 100
+        at = roll(@rng) % 16
+        rl = put(@req, 0, GET)
+        rl = put_int(@req, rl, p)
+        rl = put(@req, rl, IN_REGION)
+        rl = put_int(@req, rl, rg)
+        rl = put(@req, rl, HOST)
+        rl = put_int(@req, rl, k)
+        rl = put(@req, rl, AUTH)
+        tpos = rl
+        for j in 0..16 { req[rl + j] = tokens[k * 16 + j] }
+        rl += 16
+        if bad < 8 { req[tpos + at] = 122 }
+        rl = put(@req, rl, END_HEAD)
+        status, pp, rr = 400, -1, -1
+        if rl > 16 && match_at(req, rl, GET, 0) {
+            cur = 16
+            pp = scan_int(req, @cur)
+            cur += 8
+            rr = scan_int(req, @cur)
+            xc = index_of(req, rl, CLIENT, cur)
+            bt = index_of(req, rl, BEARER, cur)
+            if xc >= 0 && bt >= 0 {
+                cur = xc + 10
+                kk = scan_int(req, @cur)
+                good = 0
+                if kk >= 0 && kk < NCLIENT && bt + 7 + 16 <= rl {
+                    good = 1
+                    ki = kk % NCLIENT
+                    for j in 0..16 {
+                        if req[bt + 7 + j] != tokens[ki * 16 + j] { good = 0 }
+                    }
+                }
+                if good == 1 {
+                    status = if pp >= 0 && pp < NPROD && rr >= 0 && rr < NREG && prod_cnt[pp] > 0 { 200 } else { 404 }
+                } else {
+                    status = 401
+                }
+            }
+        }
+        bl = 0
+        when status {
+            200 => {
+                bl = put(@body, 0, PRODUCT)
+                bl = put_int(@body, bl, pp)
+                bl = put(@body, bl, REGION)
+                bl = put_int(@body, bl, rr)
+                bl = put(@body, bl, ORDERS)
+                bl = put_int(@body, bl, prod_cnt[pp])
+                bl = put(@body, bl, REVENUE)
+                bl = put_int(@body, bl, prod_rev[pp])
+                bl = put(@body, bl, REGION_REVENUE)
+                bl = put_int(@body, bl, reg_prod_rev[rr * NPROD + pp])
+                bl = put(@body, bl, FORECAST)
+                bl = put_int(@body, bl, pred_cents[pp])
+                bl = put(@body, bl, ROOT)
+                for j in 0..64 { body[bl + j] = root_hex[j] }
+                bl += 64
+                bl = put(@body, bl, END_BODY)
+                ok200 += 1
+            }
+            404 => {
+                bl = put(@body, 0, NOT_FOUND)
+                nf404 += 1
+            }
+            401 => {
+                bl = put(@body, 0, UNAUTHORIZED)
+                un401 += 1
+            }
+            else => bl = put(@body, 0, BAD_REQUEST)
+        }
+        ol = when status {
+            200 => put(@resp, 0, HEAD_200)
+            404 => put(@resp, 0, HEAD_404)
+            401 => put(@resp, 0, HEAD_401)
+            else => put(@resp, 0, HEAD_400)
+        }
+        ol = put_int(@resp, ol, bl)
+        ol = put(@resp, ol, END_HEAD)
+        for j in 0..bl { resp[ol + j] = body[j] }
+        ol += bl
+        total_bytes += ol
+        resp_cs = (resp_cs * 131 + crc32_bytes_range(resp, 0, ol)) % MOD
+    }
+    for v in [ncust, rows, null_cust, bad_qty, valid] { cs = (cs * 131 + v) % MOD }
+    for g in 0..NGRP { for v in [grp_cnt[g], grp_qty[g], grp_rev[g]] { cs = (cs * 131 + v) % MOD } }
+    for p in 0..NPROD { for v in [prod_cnt[p], prod_rev[p]] { cs = (cs * 131 + v) % MOD } }
+    for v in [w, bias, loss] { cs = (cs * 131 + v) % MOD }
+    for j in 0..32 { cs = (cs * 131 + lv[j]) % MOD }
+    for v in [ok200, un401, nf404, total_bytes, resp_cs] { cs = (cs * 131 + v) % MOD }
+    print("CHECKSUM={cs}")
+}

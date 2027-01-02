@@ -1,0 +1,252 @@
+//! `xs.keep(a).map(b).sum()` is a loop where the elements and all that is made of them are numbers, `bool`s or flat
+//! structs. Then nothing in between needs a tag, and what holds for loops holds for it.
+
+use std.core.str.{replace}
+use checker
+use lending.{Lender}
+use program
+use tree
+use walk
+
++PIPES = {
+    all: 1, any: 1, keep: 1, map: 1, max: 0, mean: 0, min: 0, product: 0, sum: 0, variance: 0
+}
+
+/// The loop for the pipeline `expr`, or none if it is something else or has values with tags.
++loop_for(lender: Lender, expr: Expr) : Expr? {
+    when expr.kind {
+        ExprKind.Method { base, name, args } => {
+            how = replace(name, "par_", "")
+            if PIPES[how] == none || len(args) > PIPES[how] || len(args) == 0 && (how == "map" || how == "keep") { return none }
+            pipe = Pipe{lender, expr, source: base, stages: []}
+            if how == "map" || how == "keep" { pipe.stages = [Stage{how, step: args[0]}] }
+            while pipe.is_stage(pipe.source) { @pipe.take_stage() }
+            @pipe.stages.reverse()
+            pipe.loop_to(how, args)
+        }
+        else => none
+    }
+}
+
+Stage = {
+    how: str
+    step: Expr
+}
+
+Pipe = {
+    lender: Lender
+    expr: Expr
+    source: Expr
+    /// Array of `Stage`, in the order in which an element goes through them.
+    stages: _
+
+    /// Is it a `map` or `keep` of a list?
+    is_stage(self, expr: Expr) : bool {
+        when expr.kind {
+            ExprKind.Method { base, name, args } => (name == "map" || name == "keep") && len(args) == 1 && self.item_in(base) != UNKNOWN
+            else => false
+        }
+    }
+
+    take_stage(@self) {
+        when self.source.kind {
+            ExprKind.Method { base, name, args } => {
+                @self.stages.push(Stage{how: name, step: args[0]})
+                self.source = base
+            }
+            else => {}
+        }
+    }
+
+    kind(self, expr: Expr) : i64 {
+        found = self.lender.kinds()[place_key(expr)]
+        if found != none { return found }
+        when expr.kind {
+            ExprKind.Int { value: _ } => WHOLE
+            ExprKind.Float { text: _ } => FRACTION
+            ExprKind.Bool { value: _ } => BOOL
+            else => UNKNOWN
+        }
+    }
+
+    /// The kind of the elements that the value of `expr` has, if they need no tags.
+    item_in(self, expr: Expr) : i64 {
+        when expr.kind {
+            ExprKind.Range { from, to } => { return self.kind(from) == WHOLE && self.kind(to) == WHOLE ? WHOLE : UNKNOWN }
+            else => {}
+        }
+        item = item_in(self.kind(expr), {})
+        item == UNKNOWN ? UNKNOWN : widened(item)
+    }
+
+    /// Is it an expression with a value that needs no tag, which changes nothing?
+    is_plain(self, step: Expr) : bool => is_raw(self.kind(step)) && !changes(step)
+
+    /// `how` is the end of the pipeline, with `args`.
+    loop_to(self, how: str, args: _) : Expr? {
+        item = self.item_in(self.source)
+        if item == UNKNOWN || changes(self.source) { return none }
+        steps = self.stages.map(it.step) + (how == "any" || how == "all" ? args : [])
+        if !steps.all(self.is_plain(it)) { return none }
+        // Behind a `keep`, `index` counts what it lets through.
+        kept = false
+        for self.stages {
+            if kept && mentions(it.step, "index") > 0 { return none }
+            if it.how == "keep" { kept = true }
+            item = it.how == "map" ? self.kind(it.step) : item
+        }
+        if kept && args.any(mentions(it, "index") > 0) { return none }
+        gives = self.kind(self.expr)
+        when how {
+            "map" => is_list_of(gives, item) ? self.list(item_in(gives, {}), kept) : none
+            "keep" => is_list_of(gives, item) ? self.list(item_in(gives, {}), true) : none
+            "any" => self.test(args, false, item)
+            "all" => self.test(args, true, item)
+            "sum" => gives == item && item != BOOL ? self.total("+=", item, 0) : none
+            "product" => gives == item && item != BOOL ? self.total("*=", item, 1) : none
+            "min" => gives == item && item != BOOL ? self.end_of_range("<", item) : none
+            "max" => gives == item && item != BOOL ? self.end_of_range(">", item) : none
+            "mean" => item == BOOL ? none : self.mean(false)
+            else => item == BOOL ? none : self.mean(true)
+        }
+    }
+
+    // --- code ---
+
+    node(self, kind: ExprKind) : Expr => Expr{kind, lo: self.expr.lo, hi: self.expr.lo}
+
+    /// A variable that no code of the program has.
+    own(self, name: str) : Expr => self.node(ExprKind.Name("{name}__{self.expr.lo}_{self.expr.hi}"))
+
+    stmt(self, kind: StmtKind) : Stmt => Stmt{kind, lo: self.expr.lo, hi: self.expr.lo}
+
+    does(self, expr: Expr) : Stmt => self.stmt(StmtKind.Value(expr))
+
+    set(self, op: str, place: Expr, value: Expr) : Stmt => self.does(self.node(ExprKind.Assign(op, place, value)))
+
+    bind(self, place: Expr, type: TypeExpr?, value: Expr) : Stmt {
+        self.stmt(StmtKind.Bind(Binding{name: variable(place), type, value, lo: self.expr.lo, hi: self.expr.lo}))
+    }
+
+    block(self, stmts: _) : Block => Block{stmts, lo: self.expr.lo, hi: self.expr.lo}
+
+    when_true(self, cond: Expr, stmts: _) : Stmt => self.does(self.node(ExprKind.If(cond, self.block(stmts), none)))
+
+    binary(self, op: str, left: Expr, right: Expr) : Expr => self.node(ExprKind.Binary(op, left, right))
+
+    number(self, kind: i64, value: i64) : Expr => self.node(kind == FRACTION ? ExprKind.Float("{value}.0") : ExprKind.Int(value))
+
+    /// The whole pipeline: `before`, the loop, and the value of `result`.
+    whole(self, before: _, source: Expr, body: _, result: Expr) : Expr {
+        walk = For{changes: false, parallel: false, items: source, names: [], body: self.block(body)}
+        stmts = before + [self.stmt(StmtKind.For(walk)), self.does(result)]
+        Expr{kind: ExprKind.Block(self.block(stmts)), lo: self.expr.lo, hi: self.expr.hi}
+    }
+
+    /// What happens to an element from the stage `at` on: `last` gives the statements at the end for its `value`.
+    from_stage(self, at: i64, value: Expr, last: _) : _ {
+        if at == len(self.stages) { return last(value) }
+        step = self.stages[at].step
+        if !is_element(value) && names_element(step) {
+            // The arms of a `when` have what it looks at as `it`.
+            body = self.node(ExprKind.Block(self.block(self.from_stage(at, self.node(ExprKind.It), last))))
+            arm = Arm{pattern: Pattern.Else, body, lo: self.expr.lo, hi: self.expr.lo}
+            return [self.stmt(StmtKind.When([value], [arm]))]
+        }
+        if self.stages[at].how == "map" { return self.from_stage(at + 1, step, last) }
+        [self.when_true(step, self.from_stage(at + 1, value, last))]
+    }
+
+    steps(self, last: _) : _ => self.from_stage(0, self.node(ExprKind.It), last)
+
+    total(self, op: str, item: i64, start: i64) : Expr {
+        total = self.own("total")
+        body = self.steps(|value| => [self.set(op, total, value)])
+        self.whole([self.bind(total, none, self.number(item, start))], self.source, body, total)
+    }
+
+    test(self, args: _, is_all: bool, item: i64) : Expr? {
+        if len(args) == 0 && item != BOOL || len(args) == 1 && self.kind(args[0]) != BOOL { return none }
+        found = self.own("found")
+        ends = |value| => {
+            cond = is_all ? self.node(ExprKind.Unary("!", value)) : value
+            [self.when_true(cond, [self.set("=", found, self.node(ExprKind.Bool(!is_all))), self.stmt(StmtKind.Break)])]
+        }
+        if len(args) == 1 { @self.stages.push(Stage{how: "map", step: args[0]}) }
+        self.whole([self.bind(found, none, self.node(ExprKind.Bool(is_all)))], self.source, self.steps(ends), found)
+    }
+
+    end_of_range(self, op: str, item: i64) : Expr {
+        best, count, one = self.own("best"), self.own("count"), self.own("one")
+        ends = |value| => {
+            is_better = self.binary("||", self.binary("==", count, self.number(WHOLE, 0)), self.binary(op, one, best))
+            [self.bind(one, none, value), self.when_true(is_better, [self.set("=", best, one)]), self.set("+=", count, self.number(WHOLE, 1))]
+        }
+        before = [self.bind(best, none, self.number(item, 0)), self.bind(count, none, self.number(WHOLE, 0))]
+        self.whole(before, self.source, self.steps(ends), best)
+    }
+
+    mean(self, is_spread: bool) : Expr {
+        mean, count, spread, one, distance = self.own("mean"), self.own("count"), self.own("spread"), self.own("one"), self.own("distance")
+        zero = self.number(FRACTION, 0)
+        ends = |value| => {
+            found = [
+                self.bind(one, none, value), self.set("+=", count, self.number(WHOLE, 1)),
+                self.bind(distance, none, self.binary("-", one, mean)), self.set("+=", mean, self.binary("/", distance, count)),
+            ]
+            is_spread ? found + [self.set("+=", spread, self.binary("*", distance, self.binary("-", one, mean)))] : found
+        }
+        before = [self.bind(mean, none, zero), self.bind(count, none, self.number(WHOLE, 0)), self.bind(spread, none, zero)]
+        is_empty = self.binary("==", count, self.number(WHOLE, 0))
+        result = is_spread ? self.node(ExprKind.Choice(is_empty, zero, self.binary("/", spread, count))) : mean
+        self.whole(before, self.source, self.steps(ends), result)
+    }
+
+    /// A list of what comes out: with room for all of it at once if nothing is left out.
+    list(self, item: i64, is_shorter: bool) : Expr {
+        out = self.own("out")
+        if is_shorter {
+            push = |value| => [self.does(self.node(ExprKind.Unary("@", self.node(ExprKind.Method(out, "push", [value])))))]
+            return self.whole([self.bind(out, type_of_list(item), self.node(ExprKind.Array([])))], self.source, self.steps(push), out)
+        }
+        from, to = self.own("from"), self.own("to")
+        before = []
+        source = self.source
+        count = when source.kind {
+            ExprKind.Range { from: first, to: last } => {
+                before = [self.bind(from, none, first), self.bind(to, none, last)]
+                source = self.node(ExprKind.Range(from, to))
+                self.binary("-", to, from)
+            }
+            else => {
+                if path_of(source) == "" {
+                    before = [self.bind(from, none, source)]
+                    source = from
+                }
+                self.node(ExprKind.Method(source, "len", []))
+            }
+        }
+        empty = self.node(item == BOOL ? ExprKind.Bool(false) : self.number(widened(item), 0).kind)
+        @before.push(self.bind(out, type_of_list(item), self.node(ExprKind.Repeat(empty, count))))
+        store = |value| => [self.set("=", self.node(ExprKind.Index(out, self.node(ExprKind.Position))), value)]
+        self.whole(before, source, self.steps(store), out)
+    }
+}
+
+/// Do lists of this kind hold values of the kind `item` without tags?
+is_list_of(list: i64, item: i64) : bool => item_in(list, {}) != UNKNOWN && widened(item_in(list, {})) == item
+
+type_of_list(item: i64) : TypeExpr {
+    small = SMALL.keys().keep(SMALL[it] == item)
+    name = len(small) > 0 ? small[0] : item == WHOLE ? "i64" : item == FRACTION ? "f64" : "bool"
+    TypeExpr{kind: TypeKind.List(TypeExpr{kind: TypeKind.Named(name), lo: 0, hi: 0}), lo: 0, hi: 0}
+}
+
+is_element(value: Expr) : bool {
+    when value.kind {
+        ExprKind.It => true
+        else => false
+    }
+}
+
+names_element(step: Expr) : bool => mentions(step, "it") > 0

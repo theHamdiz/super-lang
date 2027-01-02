@@ -1,0 +1,273 @@
+// 04_json_serde: 10k orders written as one JSON text and parsed again. Strings are decoded where they
+// stand in the text, as they never get longer, so an order needs no memory of its own for its note.
+use std.core.bytes
+use std.core.collections
+use std.core.str
+
+N = 10_000
+PIECE = 16
+WORDS = ["plain text", "say \"hi\"", "C:\\temp\\", "line\nbreak", "tab\there", "café au lait", "a/b & <c>", "\u{1}mark"]
+HEX = "0123456789abcdef"
+
+/// The bytes `from` to before `to` of a buffer.
+Span = { from: i64, to: i64 }
+
+/// The note is a span of the buffer that holds all of them.
+Order = { id: i64, note: Span, qty: i64, total: i64 }
+
+/// A short text as bytes, with zeros behind it.
+piece(s: str) {
+    out = bytes_fixed(PIECE)
+    for 0..byte_len(s) { out[it] = byte_at(s, it) }
+    out
+}
+
+// --- writing: each function writes at `at` and leaves it behind that
+
+/// Copying the whole piece is faster than copying the right number of bytes.
+put(@text: [u8], @at: i64, piece, size: i64) {
+    for 0..PIECE { text[at + it] = piece[it] }
+    at += size
+}
+
+put_int(@text: [u8], @at: i64, value: i64) {
+    size, rest = 1, value / 10
+    while rest > 0 {
+        size += 1
+        rest /= 10
+    }
+    rest = value
+    for 1..size + 1 {
+        text[at + size - it] = 48 + rest % 10
+        rest /= 10
+    }
+    at += size
+}
+
+/// The letter behind the backslash for a byte that has a short escape, or 0.
+escape_of(c: i64) : i64 {
+    when c {
+        34 => 34
+        92 => 92
+        10 => 110
+        9 => 116
+        13 => 114
+        8 => 98
+        12 => 102
+        else => 0
+    }
+}
+
+put_string(@text: [u8], @at: i64, bytes, span: Span, hex) {
+    text[at] = 34
+    at += 1
+    for i in span.from..span.to {
+        c = bytes[i]
+        if c < 32 || c == 34 || c == 92 {
+            text[at] = 92
+            letter = escape_of(c)
+            text[at + 1] = letter == 0 ? 117 : letter
+            at += 2
+            if letter == 0 {
+                text[at], text[at + 1], text[at + 2], text[at + 3] = 48, 48, hex[c >> 4], hex[c & 15]
+                at += 4
+            }
+        } else {
+            text[at] = c
+            at += 1
+        }
+    }
+    text[at] = 34
+    at += 1
+}
+
+/// Writes the orders to `text`, which has room for them, and returns the length.
+encode(@text: [u8], orders: [Order], notes) : i64 {
+    id, note, qty = piece("\{\"id\":"), piece(",\"note\":"), piece(",\"qty\":")
+    total, hex, at = piece(",\"total\":"), str_to_bytes(HEX), 0
+    put(@text, @at, piece("\{\"orders\":["), 11)
+    for i in 0..orders.len {
+        if i > 0 {
+            text[at] = 44
+            at += 1
+        }
+        put(@text, @at, id, 6)
+        put_int(@text, @at, orders[i].id)
+        put(@text, @at, note, 8)
+        put_string(@text, @at, notes, orders[i].note, hex)
+        put(@text, @at, qty, 7)
+        put_int(@text, @at, orders[i].qty)
+        put(@text, @at, total, 9)
+        put_int(@text, @at, orders[i].total)
+        text[at] = 125
+        at += 1
+    }
+    put(@text, @at, piece("]}"), 2)
+    at
+}
+
+// --- reading: each function reads what begins at `at` and leaves it behind that; a zero ends the text
+
+skip_space(text, @at: i64) {
+    while text[at] <= 32 && (text[at] == 32 || text[at] == 10 || text[at] == 9 || text[at] == 13) { at += 1 }
+}
+
+/// Whether `c` comes next; if so, it is read.
+next_is(text, @at: i64, c: i64) : bool {
+    skip_space(text, @at)
+    found = text[at] == c
+    if found { at += 1 }
+    found
+}
+
+expect(text, @at: i64, c: i64) {
+    ensure next_is(text, @at, c) else { panic "invalid JSON: unexpected character" }
+}
+
+read_int(text, @at: i64) : i64 {
+    skip_space(text, @at)
+    value, from = 0, at
+    while text[at] >= 48 && text[at] <= 57 {
+        value = value * 10 + text[at] - 48
+        at += 1
+    }
+    ensure at > from && at < from + 19 else { panic "invalid JSON: expected a number" }
+    value
+}
+
+read_hex4(text, @at: i64) : i64 {
+    value = 0
+    for 0..4 {
+        c = text[at]
+        digit = if c >= 48 && c <= 57 { c - 48 } else { (c | 32) - 87 }
+        ensure digit >= 0 && digit < 16 && (c <= 57 || digit > 9) else { panic "invalid JSON: bad escape" }
+        value = value * 16 + digit
+        at += 1
+    }
+    value
+}
+
+/// Reads the digits of a \u escape and writes the character at `to`.
+read_unicode(@text: [u8], @at: i64, @to: i64) {
+    code = read_hex4(text, @at)
+    if code >= 0xD800 && code < 0xE000 {
+        is_pair = code < 0xDC00 && text[at] == 92 && text[at + 1] == 117
+        at += 2
+        low = is_pair ? read_hex4(text, @at) : 0
+        ensure low >= 0xDC00 && low < 0xE000 else { panic "invalid JSON: lone surrogate" }
+        code = 0x10000 + (code - 0xD800) * 1024 + low - 0xDC00
+    }
+    more = if code < 0x80 { 0 } else if code < 0x800 { 1 } else if code < 0x10000 { 2 } else { 3 }
+    text[to] = if more == 0 { code } else { (0xFF00 >> (more + 1) & 0xFF) | code >> 6 * more }
+    for 1..more + 1 { text[to + it] = 0x80 | (code >> 6 * (more - it) & 63) }
+    to += more + 1
+}
+
+read_string(@text: [u8], @at: i64) : Span {
+    expect(text, @at, 34)
+    from, to = at, at
+    while true {
+        c = text[at]
+        at += 1
+        if c >= 32 && c != 34 && c != 92 {
+            text[to] = c
+            to += 1
+            continue
+        }
+        break if c == 34
+        ensure c == 92 else { panic "invalid JSON: string without an end" }
+        c = text[at]
+        at += 1
+        if c == 117 {
+            read_unicode(@text, @at, @to)
+            continue
+        }
+        text[to] = when c {
+            34 => 34
+            92 => 92
+            47 => 47
+            110 => 10
+            116 => 9
+            114 => 13
+            98 => 8
+            102 => 12
+            else => panic "invalid JSON: unknown escape"
+        }
+        to += 1
+    }
+    Span.{from, to}
+}
+
+is_key(text, span: Span, key) : bool {
+    if span.to - span.from != key.len { return false }
+    for 0..key.len { if text[span.from + it] != key[it] { return false } }
+    true
+}
+
+/// The orders of the `size` bytes of `text`, which holds their notes afterwards.
+decode(@text: [u8], size: i64) : [Order] {
+    id_key, note_key, qty_key = str_to_bytes("id"), str_to_bytes("note"), str_to_bytes("qty")
+    total_key, orders, at = str_to_bytes("total"), [], 0
+    expect(text, @at, 123)
+    first = read_string(@text, @at)
+    ensure is_key(text, first, str_to_bytes("orders")) else { panic "invalid JSON: unknown key" }
+    expect(text, @at, 58)
+    expect(text, @at, 91)
+    more = !next_is(text, @at, 93)
+    while more {
+        id, note, qty, total = 0, Span.{from: 0, to: 0}, 0, 0
+        expect(text, @at, 123)
+        field = !next_is(text, @at, 125)
+        while field {
+            key = read_string(@text, @at)
+            expect(text, @at, 58)
+            if is_key(text, key, id_key) {
+                id = read_int(text, @at)
+            } else if is_key(text, key, note_key) {
+                note = read_string(@text, @at)
+            } else if is_key(text, key, qty_key) {
+                qty = read_int(text, @at)
+            } else {
+                ensure is_key(text, key, total_key) else { panic "invalid JSON: unknown key" }
+                total = read_int(text, @at)
+            }
+            field = next_is(text, @at, 44)
+            if !field { expect(text, @at, 125) }
+        }
+        @orders.push(Order.{id, note, qty, total})
+        more = next_is(text, @at, 44)
+        if !more { expect(text, @at, 93) }
+    }
+    expect(text, @at, 125)
+    skip_space(text, @at)
+    ensure at == size else { panic "invalid JSON: text after the end" }
+    orders
+}
+
+add_word(@notes: [u8], @end: i64, word) {
+    bytes_copy_range(@notes, end, word, 0, word.len)
+    end += word.len
+}
+
+main() {
+    rng, words = LcgGlibc.{s: 4861952}, WORDS.map(str_to_bytes(it))
+    orders: [Order] = []
+    notes, end = bytes_fixed(32 * N), 0
+    for 0..N {
+        id, total, qty = @rng.roll() % 1000000, @rng.roll() % 100000, @rng.roll() % 8 + 1
+        from = end
+        add_word(@notes, @end, words[@rng.pick(8)])
+        notes[end], notes[end + 1] = 44, 32
+        end += 2
+        add_word(@notes, @end, words[@rng.pick(8)])
+        @orders.push(.{id, note: Span.{from, to: end}, qty, total})
+    }
+    // An order takes at most 64 bytes and 6 for each byte of the note.
+    text = bytes_fixed(64 * N + 6 * end + PIECE)
+    size = encode(@text, orders, notes)
+    cs = size
+    for decode(@text, size) {
+        cs += 2 * (it.id + it.total + it.qty * 17) + it.note.to - it.note.from + text[it.note.to - 1]
+    }
+    print("CHECKSUM={cs}")
+}

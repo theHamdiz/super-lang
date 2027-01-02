@@ -1,0 +1,337 @@
+//! What a program can touch outside of itself: `#uses(files, net)` before a function says that a call of it
+//! touches nothing else.
+//!
+//! A function answers for every function that it names: those that it calls, and those that it hands on, keeps or
+//! gives back as a value. Who calls such a value later answers for nothing, because the one who made it does.
+
+use std.core.str.{byte_len, byte_slice, contains, split, starts_with, to_i64}
+use host_table.{is_host_path}
+use lexer
+use pods
+use program
+use token
+
+/// The names, in the order in which they are listed.
++SERVICES = ["files", "net", "env", "process", "clock", "random", "console", "screen", "native"]
+
+/// The functions of the host whose service the first word of their name does not tell.
+ONES = {
+    fd_local_addr: ["net"], fd_peer_addr: ["net"], fd_close: [], fd_close_after: [], fd_raw: []
+    exists: ["files"], is_dir: ["files"], is_file: ["files"], is_link: ["files"], list_dir: ["files"], mkdir: ["files"]
+    mkdir_all: ["files"], read_bytes: ["files"], read_str: ["files"], write_bytes: ["files"], write_str: ["files"]
+    copy_file: ["files"], remove: ["files"], rename: ["files"], metadata: ["files"], mtime_unix: ["files"]
+    file_size: ["files"], watch_dir_snapshot: ["files"], mmap_file: ["files"], mmap_named: ["files"], mmap_sync: ["files"]
+    dns_lookup: ["net"], net_poll2: ["net"], db_url: ["env"], args: ["env"], cwd: ["env"], chdir: ["env"]
+    temp_dir: ["env"], env_all: ["env"], env_get: ["env"], env_set: ["env"], wants_color: ["env"], exit: ["process"]
+    pid: ["process"], spawn_process: ["process"], mono_ns: ["clock"], unix_ns: ["clock"], sleep_ms: ["clock"]
+    sleep_ns: ["clock"], rand_bytes: ["random"], argon2id_hash: ["random"], bcrypt_hash: ["random"]
+    mlkem768_keygen: ["random"], mlkem768_encaps: ["random"], mldsa65_keygen: ["random"], mldsa65_sign: ["random"]
+    hybrid_kem_keygen: ["random"], hybrid_kem_encaps: ["random"], hbs_keygen: ["random"], sign_new: ["random"]
+    sign: ["random"], isatty_fd: ["console"], tui_plain: ["console"], framebuffer_clear: ["screen"]
+}
+
+/// The same by the first word.
+GROUPS = {
+    fd: ["files"], sqlite: ["files"], iouring: ["files", "net"], epoll: ["files", "net"], poll: ["files", "net"]
+    tcp: ["net"], udp: ["net"], tls: ["net"], srv: ["net"], socket: ["net"], conn: ["net"], pg: ["net"], mysql: ["net"]
+    clickhouse: ["net"], child: ["process"], signal: ["process"], stdin: ["console"], stdout: ["console"]
+    stderr: ["console"], stdio: ["console"], term: ["console"], gui: ["screen"], window: ["screen"], audio: ["screen"]
+    ffi: ["native"], mem: ["native"], mmap: ["native"]
+}
+
+/// What the host function `name` touches.
++runtime_parts(name: str) : _ {
+    if name == "print" || name == "println" { return ["console"] }
+    if !starts_with(name, "sys_") { return [] }
+    short = byte_slice(name, 4, byte_len(name))
+    ONES[short] or GROUPS[split(short, "_")[0]] or []
+}
+
+/// Do functions of the runtime with these names touch the network, windows or other libraries?
++needs_system(names: _) : bool {
+    names.any(|name| {
+        short = starts_with(name, "host_") ? byte_slice(name, 5, byte_len(name)) : name
+        runtime_parts(short).any(["net", "screen", "native"].contains(it))
+    })
+}
+
+/// Code names something: `f3` is the function with this number, `g2` a value of a module, `d4.at` the value that the
+/// field `at` of a type has by itself, `!sys_pid` a function of the host, and `?sys_pid` one that a file outside of the
+/// library calls. `v5` is the type with this number, of which a value is made, and `msend` the method `send` of a
+/// value of unknown type.
++Link = {
+    to: str
+    lo: i64
+    hi: i64
+    /// Is it part of a function that is a value, or such a value? The others that make the value of a module are not
+    /// the affair of those who read it.
+    stays: bool
+}
+
+/// The functions that touch more than their `#uses(…)` names. `links` has maps of `Link` for what the checker calls
+/// a node.
++overused(program: Program, links: _) : _ {
+    search = usage_of(program, links)
+    troubles = []
+    seen = {}
+    for entry in program.functions {
+        id = index
+        for attribute in entry.item.attributes {
+            place = "{entry.unit} {attribute.lo}"
+            // The copies of a pattern have it as well.
+            if attribute.name != "uses" || seen.has(place) { continue }
+            allowed = attribute.args
+            for service in SERVICES {
+                if allowed.contains(service) || !search.touches("f{id}", service) { continue }
+                seen[place] = true
+                way = search.way("f{id}", service)
+                name = search.name("f{id}")
+                declared = allowed.join(", ")
+                message = "`{name}` uses `{service}`, but declares `#uses({declared})`: {way.text}"
+                @troubles.push(Trouble{unit: entry.unit, problem: Problem{lo: way.lo, hi: way.hi, message}})
+            }
+        }
+    }
+    for program.packages { @troubles.extend(ungranted(program, search, it)) }
+    troubles
+}
+
+/// The services that the functions of a package use without a word of `Pod.toml` about them.
+ungranted(program: Program, search: Usage, package: Package) : _ {
+    troubles = []
+    allowed = package.uses or return []
+    own = (0..len(program.functions)).keep(starts_with(program.units[program.functions[it].unit].path, package.sources + "/"))
+    used = SERVICES.keep(|service| => own.any(search.touches("f{it}", service)))
+    for service in used {
+        if allowed.contains(service) { continue }
+        best: Way? = none
+        from = -1
+        for id in own {
+            if !search.touches("f{id}", service) { continue }
+            way = search.way("f{id}", service)
+            if best != none && best.steps <= way.steps { continue }
+            best, from = way, id
+        }
+        way = best or continue
+        wanted = SERVICES.keep(allowed.contains(it) || used.contains(it)).map("\"{it}\"").join(", ")
+        name = search.name("f{from}")
+        message = "the pod `{package.name}` uses `{service}`, which `Pod.toml` does not grant it: `{name}` → {way.text}"
+        help = "; if you want that, write `uses = [{wanted}]` at `{package.name}` in `[dependencies]`"
+        @troubles.push(Trouble{unit: program.functions[from].unit, problem: Problem{lo: way.lo, hi: way.hi, message: message + help}})
+    }
+    troubles
+}
+
+/// The name of each function that is not in the library, and the services that it uses, in the order of the files.
++used_by_each(program: Program, links: _) : _ {
+    search = usage_of(program, links)
+    found = []
+    for entry in program.functions {
+        name = entry.item.name
+        // `limit.contract` is the law of a contract and `__default_3` what a field begins with: nobody wrote them.
+        if entry.from >= 0 || entry.like >= 0 || contains(name, ".") || starts_with(name, "_") { continue }
+        if is_of_library(program, entry.unit) { continue }
+        @found.push([entry.unit, place_in(entry.item.lo), index])
+    }
+    @found.sort()
+    found.map(search.line(it[2]))
+}
+
+is_of_library(program: Program, unit: i64) : bool {
+    path = program.units[unit].path
+    is_host_path(path) || starts_with(path, program.library + "/")
+}
+
+usage_of(program: Program, links: _) : Usage {
+    search = Usage{program, links: with_receivers(program, links)}
+    for search.links { @search.own(it) }
+    @search.spread()
+    search
+}
+
+/// `links` with the methods that stand for each call of a value of unknown type. Only values that the program makes can
+/// be there: those of types that its own functions make, and what these call.
+with_receivers(program: Program, links: _) : _ {
+    open = []
+    for links {
+        function = number_of(it, "f")
+        if function < 0 || !is_of_library(program, program.functions[function].unit) { @open.push(it) }
+    }
+    seen, types, methods = {}, {}, {}
+    while len(open) > 0 {
+        node = @open.pop() or ""
+        if seen.has(node) { continue }
+        seen[node] = true
+        for key in links[node] or {} {
+            to = links[node][key].to
+            if starts_with(to, "v") && !types.has(to) {
+                types[to] = true
+                for methods { @open.extend(methods_at(program, to, it)) }
+            } else if starts_with(to, "m") && !methods.has(to) {
+                methods[to] = true
+                for types { @open.extend(methods_at(program, it, to)) }
+            } else {
+                @open.push(to)
+            }
+        }
+    }
+    for node in links.keys() {
+        found = {}
+        for key in links[node] {
+            link = links[node][key]
+            if starts_with(link.to, "v") { continue }
+            if !starts_with(link.to, "m") {
+                found[key] = link
+                continue
+            }
+            for type in types {
+                for to in methods_at(program, type, link.to) { found["{to} {link.lo}"] = Link{to, lo: link.lo, hi: link.hi, stays: link.stays} }
+            }
+        }
+        links[node] = found
+    }
+    links
+}
+
+/// The functions that `msend` stands for with a value of the type `v5`.
+methods_at(program: Program, type: str, method: str) : _ {
+    program.methods_of(number_of(type, "v"), byte_slice(method, 1, byte_len(method))).map("f{it}")
+}
+
+/// 5 for `v5` if `kind` is `v`, and -1 for anything else.
+number_of(node: str, kind: str) : i64 {
+    if !starts_with(node, kind) { return -1 }
+    to_i64(split(byte_slice(node, 1, byte_len(node)), ".")[0]) or -1
+}
+
+Way = {
+    lo: i64
+    hi: i64
+    text: str
+    steps: i64
+}
+
+/// A place on the way from a function to what it touches.
+Step = {
+    node: str
+    /// The link with which the way left the function.
+    left: _
+    names: _
+}
+
+Usage = {
+    program: Program
+    links: _
+    /// The services of each node, as the keys of a map.
+    all: _ = {}
+    /// The nodes that name each node.
+    named_by: _ = {}
+
+    /// The name of a function, and the services that it uses.
+    line(self, id: i64) : _ => [self.name("f{id}"), SERVICES.keep(self.touches("f{id}", it)).join(", ")]
+
+    touches(self, node: str, service: str) : bool => (self.all[node] or {}).has(service)
+
+    /// The links of `node` that count for `from`.
+    counted(self, node: str) : _ {
+        links = self.links[node] or {}
+        found = []
+        for links {
+            link = links[it]
+            if link.stays || !starts_with(node, "g") { @found.push(link) }
+        }
+        found
+    }
+
+    /// What `node` touches itself, and whom it names.
+    own(@self, node: str) {
+        services = {}
+        for link in self.counted(node) {
+            if is_of_host(link.to) {
+                for services_at(link) { services[it] = true }
+            } else {
+                by = self.named_by[link.to] or {}
+                by[node] = true
+                self.named_by[link.to] = by
+            }
+        }
+        self.all[node] = services
+    }
+
+    /// Everything flows from the named to those that name it.
+    spread(@self) {
+        open = self.all.keys()
+        while len(open) > 0 {
+            node = @open.pop() or ""
+            services = self.all[node] or {}
+            for user in self.named_by[node] or {} {
+                known = self.all[user] or {}
+                before = len(known)
+                for services { known[it] = true }
+                if len(known) == before { continue }
+                self.all[user] = known
+                @open.push(user)
+            }
+        }
+    }
+
+    name(self, node: str) : str {
+        if !starts_with(node, "f") { return "" }
+        entry = self.program.functions[to_i64(byte_slice(node, 1, byte_len(node))) or 0]
+        owner = entry.owner < 0 ? "" : self.program.types[entry.owner].name + "."
+        owner + entry.item.name
+    }
+
+    /// The shortest way from `node` to something that touches `service`.
+    way(self, node: str, service: str) : Way {
+        open = [Step{node, left: none, names: []}]
+        seen = {[node]: true}
+        at = 0
+        while at < len(open) {
+            step = open[at]
+            at += 1
+            for link in self.counted(step.node) {
+                left = step.left or link
+                if is_of_host(link.to) {
+                    if !services_at(link).contains(service) { continue }
+                    name = byte_slice(link.to, 1, byte_len(link.to))
+                    called = starts_with(name, "sys_") ? "host." + name : name
+                    return Way{lo: left.lo, hi: left.hi, text: shown(step.names + [called]), steps: len(step.names)}
+                }
+                if seen.has(link.to) || !self.touches(link.to, service) { continue }
+                seen[link.to] = true
+                name = self.name(link.to)
+                @open.push(Step{node: link.to, left, names: name == "" ? step.names : step.names + [name]})
+            }
+        }
+        Way{lo: 0, hi: 0, text: "", steps: 0}
+    }
+}
+
+is_of_host(node: str) : bool => starts_with(node, "!") || starts_with(node, "?")
+
+services_at(link: Link) : _ {
+    services = runtime_parts(byte_slice(link.to, 1, byte_len(link.to)))
+    starts_with(link.to, "?") ? services + ["native"] : services
+}
+
+/// `a → b → c`, without the middle of a long one.
+shown(names: _) : str {
+    quoted = names.map("`{it}`")
+    if len(quoted) > 6 { quoted = quoted[0..3] + ["…"] + quoted[len(quoted) - 2..len(quoted)] }
+    quoted.join(" → ")
+}
+
+test "host functions have their services" {
+    assert_eq(runtime_parts("sys_tcp_connect"), ["net"])
+    assert_eq(runtime_parts("sys_fd_write"), ["files"])
+    assert_eq(runtime_parts("sys_fd_close"), [])
+    assert_eq(runtime_parts("sys_poll_wait"), ["files", "net"])
+    assert_eq(runtime_parts("sys_sha256"), [])
+    assert_eq(runtime_parts("print"), ["console"])
+}
+
+test "long ways are cut" {
+    assert_eq(shown(["a", "b"]), "`a` → `b`")
+    assert_eq(shown(["a", "b", "c", "d", "e", "f", "g"]), "`a` → `b` → `c` → … → `f` → `g`")
+}

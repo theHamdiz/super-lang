@@ -1,0 +1,160 @@
+//! Laws for `std.ai.client`: request bodies read back with `std.fmt.json`, and replies built from
+//! arbitrary text in every provider's shape.
+
+use std.fmt.json
+
+/// Text with everything a JSON string has to escape.
+law_text(ks: _) : str {
+    letters = ["a", "\"", "\\", "\n", "\t", "é", "🚀", "/", ":", " ", "}", chr(1), "text", "\",\"text\":\"x", "u0041", "\r"]
+    out = ""
+    for ks { out = out + letters[it & 15] }
+    out
+}
+
+/// The JSON text `s` with white space around its colons and commas (strings stay as they are).
+law_spaced(s: str) : str {
+    out = ""
+    inside = false
+    skip = false
+    for 0..host.sys_str_len(s) {
+        c = s[it]
+        out = out + c
+        if !inside && (c == ":" || c == ",") { out = out + " \n" }
+        if c == "\"" && !skip { inside = !inside }
+        skip = inside && c == "\\" && !skip
+    }
+    out
+}
+
+#law("a request body is JSON that holds every message, tool and setting")
+client_body(ks: _, js: _, i: i64) {
+    msgs = []
+    for 0..(i & 3) { msgs = host.sys_arr_push(msgs, AiMessage.{role: law_text(js), content: "{it}" + law_text(ks), name: it == 1 ? "n" : ""}) }
+    req = ai_chat_req(law_text(ks), msgs, i)
+    if (i & 4) != 0 { req.system = "s" + law_text(js) }
+    if (i & 8) != 0 { req.stop = [law_text(ks), "x"] }
+    if (i & 16) != 0 { req.tools = [AiTool.{name: law_text(js), description: law_text(ks), parameters_json: "\{\"type\":\"object\"\}"}, AiTool.{name: "b"}] }
+    req.stream = (i & 32) != 0
+    if (i & 64) != 0 { req.extra_json = "\"seed\":{i}" }
+    req.temperature = host.sys_to_float(i & 7) / 8.0
+    body = AiClient.new("p", "u", "k").chat_body(req)
+    doc = json_parse(body) or err {
+        #assert(false)
+        return
+    }
+    #assert(doc.model == req.model && doc.max_tokens == i && doc.temperature == req.temperature && doc.top_p == 1.0)
+    lead = req.system == "" ? 0 : 1
+    #assert(host.sys_arr_len(doc.messages) == host.sys_arr_len(msgs) + lead)
+    if lead == 1 { #assert(doc.messages[0].role == "system" && doc.messages[0].content == req.system) }
+    for msgs {
+        got = doc.messages[index + lead]
+        #assert(got.role == it.role && got.content == it.content && json_get_str(json_encode(got), "name") == (it.name == "" ? none : it.name))
+    }
+    #assert((json_get_raw_or(body, "stop", "") != "") == ((i & 8) != 0) && (json_get_raw_or(body, "tools", "") != "") == ((i & 16) != 0))
+    if (i & 8) != 0 { #assert(doc.stop == req.stop) }
+    if (i & 16) != 0 {
+        f = doc.tools[0].function
+        #assert(host.sys_arr_len(doc.tools) == 2 && f.name == req.tools[0].name && f.description == req.tools[0].description && f.parameters.type == "object")
+    }
+    #assert((json_get_bool(body, "stream") or false) == req.stream && (json_get_int(body, "seed") or 0) == ((i & 64) != 0 ? i : 0))
+}
+
+#law("the text of a reply arrives as it was written, whatever the provider and the spacing")
+client_text(ks: _, js: _, i: i64) {
+    a = law_text(ks)
+    b = law_text(js)
+    qa = ai_json_str(a)
+    qb = ai_json_str(b)
+    parts = "[\{\"type\":\"text\",\"text\":{qa}\},\{\"type\":\"other\"\},\{\"text\":{qb}\}]"
+    usage = "\"usage\":\{\"prompt_tokens\":{i},\"completion_tokens\":7\}"
+    plain = "\{{usage},\"choices\":[\{\"finish_reason\":\"stop\",\"message\":\{\"role\":\"assistant\",\"content\":{qa}\}\},\{\"message\":\{\"content\":\"no\"\}\}]\}"
+    req = AiRequest.{model: "m"}
+    for [plain, law_spaced(plain)] {
+        r = ai_parse_response("openai", req, 200, it)
+        #assert(r.ok && r.text == a && r.finish == "stop" && r.usage_out == 7 && r.usage_in == (i > 0 ? i : 0) && r.json == it)
+        #assert(ai_openai_text(it) == a && ai_usage_int(it, "prompt_tokens") == i)
+    }
+    #assert(ai_openai_text(law_spaced("\{\"choices\":[\{\"message\":\{\"content\":{parts}\}\}]\}")) == a + b)
+    #assert(ai_openai_text("\{\"choices\":[\{\"text\":{qa}\}]\}") == a)
+    #assert(ai_claude_text(law_spaced("\{\"id\":\"text\",\"content\":{parts}\}")) == a + b)
+    #assert(ai_gemini_text(law_spaced("\{\"candidates\":[\{\"content\":\{\"parts\":{parts}\}\}]\}")) == a + b)
+    #assert(ai_extract_text("\{\"content\":\"c\",\"text\":{qa}\}") == (a == "" ? "c" : a) && ai_extract_text("no JSON {i}") == "no JSON {i}")
+}
+
+#law("a field is found at any depth by its whole name, and only as a string")
+client_field(ks: _, js: _, i: i64) {
+    a = law_text(ks)
+    key = "k" + law_text(js)
+    longer = ai_json_str(key + "z")
+    other = ai_json_str("z" + key)
+    doc = "\{\"x\":[{longer},\{{other}:\"no\"\}],{ai_json_str(key)}:{i},\"y\":[\{{ai_json_str(key)}:{ai_json_str(a)}\}]\}"
+    for [doc, law_spaced(doc)] {
+        #assert(json_valid(it) && ai_field(it, key) == a && ai_usage_int(it, key) == i && ai_field(it, "none") == "")
+        // A reply that was cut off has the field whole or not at all.
+        cut = host.sys_byte_len(it) * (i & 63) / 64
+        got = ai_field(host.sys_byte_slice(it, 0, cut), key)
+        #assert(got == a || got == "")
+    }
+    #assert(ai_unquote(ai_json_str(a)) == a && ai_json_str(a) == json_quote(a) && ai_unquote("{i}") == "{i}")
+}
+
+#law("only a status of the 200s is a success, and a failure has a message")
+client_status(ks: _, status: i64) {
+    why = "w" + law_text(ks)
+    req = AiRequest.{model: "m", modality: AI_STT}
+    r = ai_parse_response("x", req, status, "\{\"error\":\{\"message\":{ai_json_str(why)}\},\"transcript\":\"t\"\}")
+    #assert(r.ok == (status == 0 || (status >= 200 && status <= 299)) && r.error == (r.ok ? "" : why))
+    #assert(r.status == status && r.model == "m" && r.provider == "x" && r.text == "t")
+    short = ai_parse_response("x", req, status, "\{\"error\":{ai_json_str(why)}\}")
+    #assert(short.error == (r.ok ? "" : why))
+    #assert(ai_parse_response("x", req, status, "").error == (r.ok ? "" : "ai: http {status}"))
+}
+
+#law("tool calls and embeddings are taken out whole")
+client_payload(ks: _, js: _) {
+    calls = "["
+    nums = []
+    for ks {
+        if index > 0 { calls = calls + "," }
+        calls = calls + "\{\"id\":{ai_json_str(law_text(js))},\"n\":[{it}]\}"
+        nums = host.sys_arr_push(nums, host.sys_to_float(it >> 12) / 1024.0)
+    }
+    calls = calls + "]"
+    req = AiRequest.{model: "m", modality: AI_EMBED}
+    list = json_encode(nums)
+    for ["\"embedding\":{list}", "\"embedding\":\{\"values\":{list}\}", "\"data\":[\{\"embedding\":{list}\},\{\"embedding\":[1]\}]"] {
+        r = ai_parse_response("p", req, 200, "\{\"tool_calls\":{calls},{it}\}")
+        #assert(r.embedding == nums && r.tool_calls == calls)
+        #assert(host.sys_arr_len(ai_parse_response("p", AiRequest.{model: "m"}, 200, "\{{it}\}").embedding) == 0)
+    }
+}
+
+#law("offline replies come back in the order they were queued, then a default one")
+client_mocks(ks: _) {
+    c = AiClient.new("p", "https://h", "k")
+    for ks { #assert(@c.push_mock("\{\"text\":\"{it}\"\}") == index + 1) }
+    req = AiRequest.{model: "m"}
+    for ks {
+        r = @c.request("/v{index}", req, "b{index}")
+        #assert(r.ok && r.text == "{it}" && c.last_url == "https://h/v{index}" && c.last_body == "b{index}" && c.last_status == 200)
+    }
+    #assert(@c.take_mock() == "" && @c.complete("/", req, "").text == "offline-p")
+}
+
+#law("the key goes where the provider expects it and nowhere else")
+client_auth(i: i64) {
+    styles = [AI_AUTH_BEARER, AI_AUTH_X_API_KEY, AI_AUTH_XI_API_KEY, AI_AUTH_QUERY, AI_AUTH_ARK]
+    names = ["Authorization", "x-api-key", "xi-api-key", "", "Authorization"]
+    k = (i % 5).abs()
+    key = (i & 8) != 0 ? "" : "K{i & 1023}"
+    c = AiClient.with_auth("p", "https://h", key, styles[k])
+    @c.set_headers(["X-A", "1"])
+    hs = c.auth_headers()
+    n = host.sys_arr_len(hs)
+    sent = key != "" && names[k] != ""
+    #assert(n == (sent ? 8 : 6) && hs[n - 2] == "X-A" && hs[n - 1] == "1" && hs[0] == "Content-Type" && hs[2] == "Accept")
+    if sent { #assert(hs[4] == names[k] && hs[5] == (names[k] == "Authorization" ? "Bearer " + key : key)) }
+    asks = key != "" && styles[k] == AI_AUTH_QUERY
+    #assert(c.resolve_url("/m") == (asks ? "https://h/m?key=" + key : "https://h/m"))
+    #assert(c.resolve_url("/m?a=1") == (asks ? "https://h/m?a=1&key=" + key : "https://h/m?a=1"))
+}

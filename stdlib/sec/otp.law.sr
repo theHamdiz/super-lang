@@ -1,0 +1,142 @@
+//! Laws for `std.sec.otp`: SHA-1 and HMAC against the host's, dynamic truncation, the time
+//! window, and the WebAuthn text checks.
+
+use std.sec.encoding
+use std.sec.hash
+
+law_bytes(xs: _) : _ {
+    out = []
+    for xs { out = host.sys_arr_push(out, it & 255) }
+    out
+}
+
+/// `n` bytes of text.
+law_text(n: i64) : str {
+    s = ""
+    for 0..n { s = s + host.sys_chr(97 + it % 26) }
+    s
+}
+
+#law("SHA-1 written in Super is the host's, across the block sizes")
+otp_sha1_two_ways(s: str, n: i64) {
+    ensure n >= 0 && n <= 130 else { return }
+    for [s, law_text(n)] { #assert(base64_encode_bytes(otp_sha1(otp_bytes_of(it))) == sha1_base64(it)) }
+}
+
+#law("padding ends a block with the length in bits")
+otp_sha1_padding(xs: _) {
+    msg = law_bytes(xs)
+    n = host.sys_arr_len(msg)
+    p = otp_sha1_pad(msg)
+    m = host.sys_arr_len(p)
+    #assert(m % 64 == 0 && m >= n + 9 && m < n + 73 && p[0..n] == msg && p[n] == 128)
+    bits = 0
+    for (m - 8)..m { bits = bits * 256 + p[it] }
+    #assert(bits == n * 8)
+    for (n + 1)..(m - 8) { #assert(p[it] == 0) }
+}
+
+#law("rotation is a rotation of 32 bits")
+otp_rotation(x: i64, n: i64) {
+    ensure n >= 1 && n <= 31 else { return }
+    v = x & OTP_MASK32
+    r = otp_rotl(v, n)
+    #assert(r >= 0 && r <= OTP_MASK32 && otp_rotl(r, 32 - n) == v)
+    #assert((r & ((1 << n) - 1)) == (v >> (32 - n)))
+}
+
+#law("HMAC-SHA1 is the construction of RFC 2104, long keys included")
+otp_hmac(key: str, msg: str, long: bool) {
+    k = otp_bytes_of(if long { key + law_text(65) } else { key })
+    short = if host.sys_arr_len(k) > 64 { otp_sha1(k) } else { k }
+    inner = []
+    outer = []
+    for 0..64 {
+        b = if it < host.sys_arr_len(short) { short[it] } else { 0 }
+        inner = host.sys_arr_push(inner, b ^ 0x36)
+        outer = host.sys_arr_push(outer, b ^ 0x5c)
+    }
+    inner = inner + otp_bytes_of(msg)
+    outer = outer + otp_sha1(inner)
+    #assert(otp_hmac_sha1(k, otp_bytes_of(msg)) == otp_sha1(outer))
+}
+
+#law("a counter is eight bytes, the highest first")
+otp_counter(c: i64) {
+    bytes = otp_counter_bytes(c)
+    v = 0
+    for bytes {
+        #assert(it >= 0 && it <= 255)
+        v = (v << 8) | it
+    }
+    #assert(host.sys_arr_len(bytes) == 8 && v == c && otp_bytes_of_hex(otp_counter_hex(c)) == bytes)
+}
+
+#law("truncation takes 31 bits at the offset in the last byte")
+otp_truncation(at: i64, value: i64, digits: i64) {
+    ensure at >= 0 && at <= 15 && value >= 0 && value <= 4294967295 && digits >= 1 && digits <= 9 else { return }
+    mac = host.sys_arr_new(32, 255)
+    mac[31] = 240 + at
+    for 0..4 { mac[at + it] = (value >> (24 - 8 * it)) & 255 }
+    #assert(otp_truncate(mac, digits) == (value % 2147483648) % otp_pow10(digits))
+    #assert(otp_truncate(mac[0..19], digits) == 0)
+}
+
+#law("a time code is good inside its window of steps, and there only")
+otp_window(secs: i64, off: i64, window: i64) {
+    ensure secs >= 0 && secs < 4000000000 && window >= 0 && window <= 1 && off >= -2 && off <= 2 else { return }
+    key = "12345678901234567890"
+    now = secs + 1000
+    code = otp_totp_sha1(key, now + off * 30, 30, 9)
+    #assert(host.sys_str_len(code) == 9)
+    #assert(otp_verify_totp(key, code, now, 30, 9, window) == (off >= -window && off <= window))
+    #assert(!otp_verify_totp(key, code + "0", now, 30, 9, 2) && !otp_verify_totp(key, code[1..9], now, 30, 9, 2))
+    #assert(!otp_verify_totp(key, code, now, 30, 9, -1))
+}
+
+#law("a code holds for the whole step")
+otp_step(secs: i64, step: i64) {
+    ensure secs >= 0 && secs < 4000000000 && step >= 1 && step <= 100000 else { return }
+    first = secs - secs % step
+    #assert(otp_counter_at(first, step) == otp_counter_at(secs, step) && otp_counter_at(first + step - 1, step) == otp_counter_at(secs, step))
+    #assert(otp_counter_at(first + step, step) == otp_counter_at(secs, step) + 1 && otp_counter_at(secs, 0) == 0)
+}
+
+#law("resynchronising finds the counter within reach")
+otp_resync(counter: i64, ahead: i64) {
+    ensure counter >= 0 && counter < 1000000 && ahead >= 0 && ahead <= 2 else { return }
+    code = otp_hotp_code("a key", counter + ahead, 9)
+    #assert(otp_resync_hotp("a key", code, counter, 2, 9) == counter + ahead)
+    if ahead > 0 { #assert(otp_resync_hotp("a key", code, counter, ahead - 1, 9) == -1) }
+}
+
+#law("a provisioning URI holds each value encoded, so none can add a parameter")
+otp_uri_fields(issuer: str, account: str, secret: str) {
+    uri = otp_uri(issuer, account, secret, 6, 30)
+    q = host.sys_str_find(uri, "?")
+    want = "?secret=" + url_encode(secret) + "&issuer=" + url_encode(issuer) + "&algorithm=SHA1&digits=6&period=30"
+    #assert(uri[q..host.sys_str_len(uri)] == want)
+    label = uri["otpauth://totp/".len..q]
+    #assert((url_decode(label) or "ERR") == issuer + ":" + account)
+}
+
+#law("a challenge is unpadded base64url of 16 to 1024 bytes")
+otp_challenge(n: i64, xs: _) {
+    ensure n >= 0 && n <= 1100 else { return }
+    c = base64url_encode_bytes(host.sys_arr_new(n, 251))
+    #assert(otp_b64url_decoded_len(host.sys_str_len(c)) == n)
+    #assert((otp_webauthn_check_challenge(c) or false) == (n >= 16 && n <= 1024))
+    ensure n >= 16 && n <= 64 else { return }
+    #assert(otp_webauthn_verify(c, c) && !otp_webauthn_verify(c, c + "AAAA") && !(otp_webauthn_check_challenge(c + "=") or false))
+    #assert(!(otp_webauthn_check_challenge(" " + c) or false) && !(otp_webauthn_check_challenge("+" + c[1..host.sys_str_len(c)]) or false))
+    other = base64url_encode_bytes(law_bytes(xs) + host.sys_arr_new(16, 7))
+    #assert(otp_webauthn_verify(c, other) == (c == other))
+    #assert(otp_webauthn_client_data("webauthn.get", c, "webauthn.get", c) && !otp_webauthn_client_data("webauthn.get", c, "webauthn.create", c))
+}
+
+#law("alphabet lookup and comparison are exact")
+otp_small_helpers(a: str, b: str, i: i64) {
+    #assert(otp_ct_eq(a, b) == (a == b) && !otp_ct_eq(a, a + "x"))
+    ensure i >= 0 && i < 64 else { return }
+    #assert(otp_b64url_index(OTP_B64URL[i]) == i && otp_b64url_index("+") == -1 && otp_b64url_index("") == -1)
+}

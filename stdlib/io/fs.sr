@@ -1,0 +1,615 @@
+//! std.io.fs — file I/O driven by std.sys.io_uring (batched, async-ready)
+//!
+//! Import with:
+//!   use std.io.fs
+//!
+//! `IoFile` wraps a raw descriptor handle (the same handles std.sys.io_uring operates on).
+//! On Linux the `io_*` helpers run through a short-lived ring: several reads share one submit,
+//! and the epoll bridge keeps the behaviour identical where native io_uring is unavailable.
+//! Other systems have no ring; there the helpers read and write one step after the other.
+//!
+//!   text = io_read_file("app.toml") or "port = 8080"
+//!   n = io_write_file("out.txt", body) or err { return }
+//!   both = io_read_many(["a.txt", "b.txt"]) or err { return }   // one batched submit
+//!
+//! For plain synchronous helpers (exists, mkdir, list_dir, MemFs) see std.sys.fs.
+
+use std.sys.io_uring
+use std.io.stdio
+
+/// Does this system have a ring?
+#cfg(target_os = "linux")
+IO_HAS_RING = true
+#cfg(not(target_os = "linux"))
+IO_HAS_RING = false
+
+/// Per-read chunk used by `io_read_file` / `io_copy_file`.
++IO_CHUNK = 65536
+
+/// `IoFile` is an open file descriptor with size, sync, and close.
++IoFile: Drop = {
+    /// Fd on `IoFile` (`i64`). Defaults to `-1`.
+    fd: i64 = -1
+
+    /// mode: "r" read, "w" create/truncate, "a" append, "rw" read+write (create),
+    ///       "w+" read+write truncating, "x" create new (fails if present).
+    open(path: str, mode: str) : IoFile! {
+        fd = host.sys_fd_open(path, mode) or err {
+            fail "{err}"
+        }
+        IoFile.{fd}
+    }
+
+    /// Size on this `IoFile`. Returns `i64`, or fails.
+    size(self) : i64! {
+        host.sys_fd_size(self.fd) or err { fail "{err}" }
+    }
+
+    /// Blocking positional read of up to `len` bytes; offset -1 reads at the current position.
+    read_at(self, len: i64, offset: i64) : _! {
+        ensure len > 0 else { return host.sys_bytes_slice("", 0, 0) }
+        host.sys_fd_read(self.fd, len, offset) or err { fail "{err}" }
+    }
+
+    /// Blocking positional write; offset -1 writes at the current position.
+    write_at(self, data: _, offset: i64) : i64! {
+        host.sys_fd_write(self.fd, data, offset) or err { fail "{err}" }
+    }
+
+    /// Sync on this `IoFile`. Returns `bool`, or fails.
+    sync(self) : bool! {
+        host.sys_fd_sync(self.fd) or err { fail "{err}" }
+    }
+
+    /// Truncate on this `IoFile` (`len`). Returns `bool`, or fails.
+    truncate(self, len: i64) : bool! {
+        host.sys_fd_truncate(self.fd, len) or err { fail "{err}" }
+    }
+
+    /// Close this `IoFile` and release the underlying resource.
+    close(@self) : bool {
+        ensure self.fd >= 0 else { return false }
+        old = self.fd
+        self.fd = -1
+        host.sys_fd_close(old)
+    }
+
+    /// A forgotten file is closed when its last holder goes away.
+    drop(@self) { @self.close() }
+}
+
+/// Io exists (`path`).
++io_exists(path: str) : bool => host.sys_exists(path) or false
+
+/// One caller's way to the disk: a ring where the system has one, elsewhere calls that wait.
+IoWay = {
+    ring: IoUring? = none
+
+    open() : IoWay! {
+        ensure IO_HAS_RING else { return IoWay{} }
+        ring = IoUring.new() or err { fail "{err}" }
+        IoWay{ring}
+    }
+
+    /// Wait for the one operation that was put into `ring`.
+    await_one(self, ring: IoUring, queued: bool) : _! {
+        ensure queued else { fail "io.fs: the ring is full" }
+        done = ring.wait(1, 5000) or err { fail "{err}" }
+        ensure host.sys_arr_len(done) == 1 else { fail "io.fs: no answer in time" }
+        ensure done[0].result >= 0 else { fail "io.fs: errno {0 - done[0].result}" }
+        done[0]
+    }
+
+    /// Up to `len` bytes from `offset` on; none at the end of the file.
+    read(self, file: i64, len: i64, offset: i64) : _! {
+        ring = self.ring or {
+            return host.sys_fd_read(file, len, offset) or err { fail "{err}" }
+        }
+        queued = @ring.prep_read(file, len, offset, 1) or false
+        done = self.await_one(ring, queued) or err { fail err }
+        done.data
+    }
+
+    /// How much of `data` was written at `offset`.
+    write(self, file: i64, data: _, offset: i64) : i64! {
+        ring = self.ring or {
+            return host.sys_fd_write(file, data, offset) or err { fail "{err}" }
+        }
+        queued = @ring.prep_write(file, data, offset, 1) or false
+        done = self.await_one(ring, queued) or err { fail err }
+        done.result
+    }
+
+    sync(self, file: i64) : bool! {
+        ring = self.ring or {
+            return host.sys_fd_sync(file) or err { fail "{err}" }
+        }
+        queued = @ring.prep_fsync(file, 1) or false
+        self.await_one(ring, queued) or err { fail err }
+        true
+    }
+
+    close(self) {
+        ring = self.ring or { return }
+        @ring.close()
+    }
+}
+
+/// The whole text of the file `path`, or fail.
++io_read_file(path: str) : str! {
+    ensure path != "" else {
+        fail "io.fs: empty path"
+    }
+    file = host.sys_fd_open(path, "r") or err {
+        fail "io.fs: cannot open {path}"
+    }
+    way = IoWay.open() or err {
+        host.sys_fd_close(file)
+        fail err
+    }
+    out = ""
+    offset = 0
+    failed = false
+    for 0..1048576 {
+        data = way.read(file, IO_CHUNK, offset) or err {
+            failed = true
+            break
+        }
+        got = data.len
+        if got == 0 { break }
+        // A character cut by the end of the read is read again with the next one.
+        whole = stdio_text_end(data)
+        if whole == 0 { whole = got }
+        out = out + host.sys_bytes_to_str(host.sys_bytes_slice(data, 0, whole))
+        offset += whole
+    }
+    host.sys_fd_close(file)
+    way.close()
+    ensure !failed else {
+        fail "io.fs: cannot read {path}"
+    }
+    out
+}
+
+/// The first `max` bytes of the file `path` (at most 64 MiB), or fail.
++io_read_bytes(path: str, max: i64) : _! {
+    file = host.sys_fd_open(path, "r") or err {
+        fail "io.fs: cannot open {path}"
+    }
+    way = IoWay.open() or err {
+        host.sys_fd_close(file)
+        fail err
+    }
+    failed = false
+    data = way.read(file, max, 0) or err {
+        failed = true
+        ""
+    }
+    host.sys_fd_close(file)
+    way.close()
+    ensure !failed else {
+        fail "io.fs: cannot read {path}"
+    }
+    // The system reads at least one byte.
+    host.sys_bytes_slice(data, 0, max)
+}
+
+/// Write all of `data` to `path`, opened in `mode`, from `offset` on.
+io_put(path: str, mode: str, data: _, offset: i64, durable: bool) : i64! {
+    ensure path != "" else {
+        fail "io.fs: empty path"
+    }
+    file = host.sys_fd_open(path, mode) or err {
+        fail "io.fs: cannot open {path}"
+    }
+    way = IoWay.open() or err {
+        host.sys_fd_close(file)
+        fail err
+    }
+    size = data.len
+    n = way.write(file, data, offset) or -1
+    done = n
+    // A write can stop early, as on a disk that is nearly full; the next one then tells why.
+    while n > 0 && done < size {
+        rest = host.sys_bytes_slice(data, done, size)
+        n = way.write(file, rest, offset < 0 ? offset : offset + done) or -1
+        if n > 0 { done += n }
+    }
+    if durable && done == size && !(way.sync(file) or false) { n = -1 }
+    host.sys_fd_close(file)
+    way.close()
+    ensure n >= 0 && done == size else {
+        fail "io.fs: cannot write {path}"
+    }
+    size
+}
+
+/// Create/truncate `path` and write `data` (str, bytes or byte array). Returns bytes written.
++io_write_file(path: str, data: _) : i64! => io_put(path, "w", data, 0, false)
+
+/// Like `io_write_file`, then fsync before returning.
++io_write_file_durable(path: str, data: _) : i64! => io_put(path, "w", data, 0, true)
+
+/// Append `data` to `path` (created if missing). Returns bytes written.
++io_append_file(path: str, data: _) : i64! => io_put(path, "a", data, IORING_CUR_POS, false)
+
+/// Read several files; with a ring in ONE submit: every read is queued, then the batch is waited on.
+/// Returns the contents in input order. A file over 1 MiB takes further reads of its own.
++io_read_many(paths: _) : _! {
+    n = host.sys_arr_len(paths)
+    results = []
+    ensure n > 0 else { return results }
+    ensure IO_HAS_RING else {
+        for paths { results = host.sys_arr_push(results, io_read_file(it) or err { fail err }) }
+        return results
+    }
+    entries = n
+    if entries < 8 { entries = 8 }
+    ring = IoUring.with_entries(entries) or err {
+        fail "{err}"
+    }
+    files = []
+    bad = ""
+    for paths {
+        f = host.sys_fd_open(it, "r") or -1
+        files = host.sys_arr_push(files, f)
+        if f < 0 && bad == "" { bad = it }
+    }
+    texts = []
+    if bad == "" {
+        queued = 0
+        for 0..n { if @ring.prep_read(files[it], 1048576, 0, it) or false { queued += 1 } }
+        done = @ring.submit_and_wait(queued, n, 5000) or false
+        texts = host.sys_arr_new(n, "")
+        if host.sys_arr_len(done) == n {
+            for done {
+                if it.result < 0 { bad = "token {it.token}" }
+                text = host.sys_bytes_to_str(it.data)
+                if it.result == 1048576 {
+                    path = paths[it.token]
+                    text = io_read_file(path) or err {
+                        bad = path
+                        ""
+                    }
+                }
+                texts = host.sys_arr_set(texts, it.token, text)
+            }
+        } else {
+            bad = "timeout"
+        }
+    }
+    for files {
+        if it >= 0 { host.sys_fd_close(it) }
+    }
+    @ring.close()
+    ensure bad == "" else {
+        fail "io.fs: cannot read {bad}"
+    }
+    texts
+}
+
+/// Copy `src` to `dst` chunk by chunk. Returns bytes copied. A file cannot be copied onto itself.
++io_copy_file(src: str, dst: str) : i64! {
+    // Opening the target empties it.
+    ensure !io_same_file(src, dst) else {
+        fail "io.fs: {src} and {dst} are the same file"
+    }
+    input = host.sys_fd_open(src, "r") or err {
+        fail "io.fs: cannot open {src}"
+    }
+    output = host.sys_fd_open(dst, "w") or err {
+        host.sys_fd_close(input)
+        fail "io.fs: cannot open {dst}"
+    }
+    way = IoWay.open() or err {
+        host.sys_fd_close(input)
+        host.sys_fd_close(output)
+        fail err
+    }
+    total = 0
+    failed = false
+    while true {
+        data = way.read(input, IO_CHUNK, total) or err {
+            failed = true
+            break
+        }
+        got = data.len
+        if got == 0 { break }
+        if (way.write(output, data, total) or -1) != got {
+            failed = true
+            break
+        }
+        total += got
+    }
+    host.sys_fd_close(input)
+    host.sys_fd_close(output)
+    way.close()
+    ensure !failed else {
+        fail "io.fs: copy failed {src} -> {dst}"
+    }
+    total
+}
+
+/// Whether two paths lead to one existing file, also through links.
+io_same_file(a: str, b: str) : bool {
+    x = host.sys_metadata(a) or err { return false }
+    y = host.sys_metadata(b) or err { return false }
+    x.id == y.id
+}
+
+// --- in-memory reader/writer adapters (Go io.LimitReader / MultiWriter / Pipe) ---------
+
+/// `IoPipe` is a one-way in-memory text pipe: what is written comes out in the same order.
++IoPipe = {
+    /// Written and not read yet. Defaults to `""`.
+    left: str = ""
+    /// Closed for writing. Defaults to `false`.
+    closed: bool = false
+}
+
+/// A new in-memory text pipe.
++io_pipe_new() : IoPipe => IoPipe.{left: "", closed: false}
+
+/// Write `data` to the pipe; returns its length in characters, or -1 once the pipe is closed.
++io_pipe_write(@p: IoPipe, data: str) : i64 {
+    ensure !p.closed else { return -1 }
+    p.left = p.left + data
+    host.sys_str_len(data)
+}
+
+/// Take up to `max` characters out of the pipe. What was written before a close can still be read.
++io_pipe_read(@p: IoPipe, max: i64) : str {
+    ensure max > 0 else { return "" }
+    n = host.sys_str_len(p.left)
+    if n <= max {
+        out = p.left
+        p.left = ""
+        return out
+    }
+    out = p.left[0..max]
+    p.left = p.left[max..n]
+    out
+}
+
+/// Close the pipe for writing.
++io_pipe_close(@p: IoPipe) {
+    p.closed = true
+}
+
+/// The first `limit` characters of `data`.
++io_limit_reader(data: str, limit: i64) : str {
+    ensure limit > 0 else { return "" }
+    n = host.sys_str_len(data)
+    if limit < n { n = limit }
+    data[0..n]
+}
+
+/// Write `data` to every file in `targets`. Returns the bytes that reached all of them: 0 when one
+/// failed.
++io_multi_write(targets: _, data: str) : i64 {
+    n = host.sys_arr_len(targets)
+    least = -1
+    for 0..n {
+        w = targets[it].write_at(data, -1) or 0
+        if least < 0 || w < least { least = w }
+    }
+    least < 0 ? 0 : least
+}
+
+/// Write `src` to `dst` at its current position. Returns the bytes written, or fails.
++io_copy_string(dst: IoFile, src: str) : i64! {
+    dst.write_at(src, -1) or err {
+        fail "io.fs: copy failed"
+    }
+}
+
+/// Test that io_exists mirrors the host.
+test "io_exists mirrors the host" {
+    #assert(io_exists("/"))
+    #assert(!(io_exists("/definitely/not/here")))
+}
+
+/// Where the tests put their files.
+io_scratch() : str => host.sys_temp_dir() or "/tmp"
+
+/// Test that IoFile blocking positional io.
+test "IoFile blocking positional io" {
+    path = "{io_scratch()}/super-io-fs-file.txt"
+    f = IoFile.open(path, "w+") or err {
+        assert_eq(1, 0)
+        return
+    }
+    assert_eq(f.write_at("hello world", 0) or -1, 11)
+    assert_eq(f.size() or -1, 11)
+    assert_eq(host.sys_bytes_to_str(f.read_at(5, 6) or ""), "world")
+    assert_eq(f.write_at("W", 6) or -1, 1)
+    assert_eq(host.sys_bytes_to_str(f.read_at(64, 0) or ""), "hello World")
+    #assert(f.sync() or false)
+    #assert(f.truncate(5) or false)
+    assert_eq(f.size() or -1, 5)
+    #assert(@f.close())
+    #assert(!(@f.close()))
+    assert_eq(f.size() or -1, -1)
+    host.sys_remove(path)
+}
+
+/// Test that IoFile open modes.
+test "IoFile open modes" {
+    path = "{io_scratch()}/super-io-fs-modes.txt"
+    host.sys_remove(path)
+    assert_eq(IoFile.open(path, "r") or 0, 0)
+    assert_eq(IoFile.open(path, "bogus") or 0, 0)
+    created = IoFile.open(path, "x") or err {
+        assert_eq(1, 0)
+        return
+    }
+    assert_eq(IoFile.open(path, "x") or 0, 0)
+    #assert(@created.close())
+    host.sys_remove(path)
+}
+
+/// Test that write then read through the ring.
+test "write then read through the ring" {
+    path = "{io_scratch()}/super-io-fs-roundtrip.txt"
+    n = io_write_file(path, "alpha\nbeta\n") or err {
+        assert_eq(1, 0)
+        return
+    }
+    assert_eq(n, 11)
+    assert_eq(io_read_file(path) or "?", "alpha\nbeta\n")
+    #assert(io_exists(path))
+    host.sys_remove(path)
+}
+
+/// Test that io_read_file handles empty and multi-chunk files.
+test "io_read_file handles empty and multi-chunk files" {
+    path = "{io_scratch()}/super-io-fs-chunks.txt"
+    assert_eq(io_write_file(path, "") or -1, 0)
+    assert_eq(io_read_file(path) or "?", "")
+    // three chunks: 2 * IO_CHUNK + a tail
+    block = "0123456789abcdef"
+    big = ""
+    for 0..(IO_CHUNK / 16 * 2 + 3) { big = big + block }
+    expect = host.sys_str_len(big)
+    assert_eq(io_write_file(path, big) or -1, expect)
+    back = io_read_file(path) or ""
+    assert_eq(host.sys_str_len(back), expect)
+    #assert(back == big)
+    host.sys_remove(path)
+}
+
+/// Test that durable write and append.
+test "durable write and append" {
+    path = "{io_scratch()}/super-io-fs-append.txt"
+    assert_eq(io_write_file_durable(path, "one") or -1, 3)
+    assert_eq(io_append_file(path, "-two") or -1, 4)
+    assert_eq(io_append_file(path, "-three") or -1, 6)
+    assert_eq(io_read_file(path) or "?", "one-two-three")
+    host.sys_remove(path)
+}
+
+/// Test that text outside ASCII and long files come back whole.
+test "characters across chunks and long files in a batch" {
+    path = "{io_scratch()}/super-io-fs-wide.txt"
+    text = "x"
+    for 0..(IO_CHUNK * 6) { text = text + "日" }
+    assert_eq(io_write_file(path, text) or -1, 1 + IO_CHUNK * 18)
+    #assert((io_read_file(path) or "") == text)
+    many = io_read_many([path, path]) or ["", ""]
+    #assert(many[0] == text && many[1] == text)
+    // Bytes that are no text still end.
+    assert_eq(io_write_file(path, [97, 230, 151]) or -1, 3)
+    assert_eq(host.sys_str_len(io_read_file(path) or ""), 2)
+    f = IoFile.open(path, "w+") or err { panic "{err}" }
+    assert_eq(io_copy_string(f, "日") or -1, 3)
+    assert_eq(io_multi_write([f, IoFile{}], "z"), 0)
+    assert_eq(io_multi_write([], "z"), 0)
+    @f.close()
+    host.sys_remove(path)
+}
+
+/// Test that io_read_bytes returns raw bytes.
+test "io_read_bytes returns raw bytes" {
+    path = "{io_scratch()}/super-io-fs-bytes.bin"
+    assert_eq(io_write_file(path, [0, 1, 255, 128]) or -1, 4)
+    assert_eq((io_read_bytes(path, 0) or [1]).len, 0)
+    f = IoFile.open(path, "r") or err { panic "{err}" }
+    assert_eq((f.read_at(0, 0) or [1]).len, 0)
+    @f.close()
+    data = io_read_bytes(path, 16) or err {
+        assert_eq(1, 0)
+        return
+    }
+    arr = host.sys_io_bytes_to_array(data)
+    assert_eq(host.sys_arr_len(arr), 4)
+    assert_eq(arr[0], 0)
+    assert_eq(arr[2], 255)
+    assert_eq(arr[3], 128)
+    host.sys_remove(path)
+}
+
+/// Test that io_read_many batches reads in input order.
+test "io_read_many batches reads in input order" {
+    names = ["{io_scratch()}/super-io-fs-m0.txt", "{io_scratch()}/super-io-fs-m1.txt", "{io_scratch()}/super-io-fs-m2.txt"]
+    bodies = ["first", "second file", "3rd"]
+    for 0..3 { assert_eq(io_write_file(names[it], bodies[it]) or -1, len(bodies[it])) }
+    got = io_read_many(names) or err {
+        assert_eq(1, 0)
+        return
+    }
+    assert_eq(host.sys_arr_len(got), 3)
+    assert_eq(got[0], "first")
+    assert_eq(got[1], "second file")
+    assert_eq(got[2], "3rd")
+    // a missing file fails the whole batch cleanly
+    missing = io_read_many([names[0], "{io_scratch()}/super-io-fs-missing.txt"]) or ["failed"]
+    assert_eq(missing[0], "failed")
+    assert_eq(host.sys_arr_len(io_read_many([]) or ["failed"]), 0)
+    for names { host.sys_remove(it) }
+}
+
+/// Test that a file copied onto itself is refused and stays.
+test "io_copy_file refuses the file itself" {
+    root = "{host.sys_temp_dir()}/super-io-same-{host.sys_hex_encode(host.sys_rand_bytes(8))}"
+    #assert(host.sys_mkdir(root) or false)
+    path = root + "/a"
+    #assert((io_write_file(path, "precious") or -1) == 8)
+    for [path, root + "/./a", root + "//a"] { #assert_err(io_copy_file(path, it)) }
+    assert_eq(io_read_file(path) or "?", "precious")
+    #assert((io_copy_file(path, root + "/b") or -1) == 8)
+    // Equal contents do not make two files one.
+    #assert((io_copy_file(path, root + "/b") or -1) == 8)
+    #assert(host.sys_remove(root) or false)
+}
+
+/// Test that io_copy_file copies across chunks.
+test "io_copy_file copies across chunks" {
+    src = "{io_scratch()}/super-io-fs-src.txt"
+    dst = "{io_scratch()}/super-io-fs-dst.txt"
+    block = "abcdefghijklmnop"
+    big = ""
+    for 0..(IO_CHUNK / 16 + 5) { big = big + block }
+    assert_eq(io_write_file(src, big) or -1, host.sys_str_len(big))
+    assert_eq(io_copy_file(src, dst) or -1, host.sys_str_len(big))
+    #assert((io_read_file(dst) or "") == big)
+    assert_eq(io_copy_file("{io_scratch()}/super-io-fs-none.txt", dst) or -1, -1)
+    host.sys_remove(src)
+    host.sys_remove(dst)
+}
+
+/// Test that pipe limit and multi writer.
+test "pipe limit and multi writer" {
+    p = io_pipe_new()
+    assert_eq(io_pipe_write(@p, "ab"), 2)
+    assert_eq(io_pipe_read(@p, 1), "a")
+    io_pipe_close(@p)
+    assert_eq(io_pipe_write(@p, "c"), -1)
+    assert_eq(io_pipe_read(@p, -1), "")
+    assert_eq(io_pipe_read(@p, 9), "b")
+    assert_eq(io_limit_reader("hello", 3), "hel")
+    assert_eq(io_limit_reader("hello", -3), "")
+    path = "{io_scratch()}/super-io-fs-multi.txt"
+    io_write_file(path, "") or 0
+    f1 = IoFile.open(path, "w+") or err {
+        assert_eq(1, 0)
+        return
+    }
+    f2 = IoFile.open(path, "w+") or err {
+        assert_eq(1, 0)
+        return
+    }
+    #assert(io_multi_write([f1, f2], "z") >= 1)
+    @f1.close()
+    @f2.close()
+    host.sys_remove(path)
+}
+
+/// Test that error paths are values.
+test "error paths are values" {
+    assert_eq(io_read_file("") or "e", "e")
+    assert_eq(io_read_file("/definitely/not/here") or "e", "e")
+    assert_eq(io_write_file("", "x") or -1, -1)
+    assert_eq(io_write_file("/definitely/not/here/x", "x") or -1, -1)
+    assert_eq(io_append_file("/definitely/not/here/x", "x") or -1, -1)
+    assert_eq(io_read_bytes("/definitely/not/here", 4) or "e", "e")
+}

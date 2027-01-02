@@ -1,0 +1,447 @@
+//! Which variables a function makes, changes and hides. Function values and tasks hold copies of what
+//! they use, so that a change to one of those is lost, and a `for @` loop writes its list back at its
+//! end.
+
+use std.core.str.{byte_len, contains, starts_with}
+use program
+use token
+use tree
+use walk
+
+/// A variable at a place.
++Spot = {
+    lo: i64
+    hi: i64
+    name: str
+}
+
+/// A function value or a task.
+Inner = {
+    /// How many scopes are around it.
+    outside: i64
+    is_task: bool
+}
+
+/// Methods of lists, maps and texts that change them.
+CHANGING = {
+    push: true, pop: true, insert: true, remove: true, clear: true, set: true, put: true, extend: true, append: true
+    sort: true, reverse: true, swap: true, truncate: true, fill: true, retain: true, drain: true, shift: true, unshift: true
+}
+
+/// These never hide a variable.
+ALWAYS_NEW = {"_": true, it: true, index: true, err: true, self: true}
+
++Walker = {
+    /// The names in each scope, from the outermost one.
+    scopes: [[str]] = []
+    /// New names that are those of a variable around them.
+    hides: [Spot] = []
+    /// Variables that are changed, or lent to somebody who may change them.
+    changed: _ = {}
+    /// Fields of structs that are written as `name: name`.
+    doubled: [Spot] = []
+    inner: [Inner] = []
+    /// Variables that may hold a `shared` cell: all that do not surely hold a plain value.
+    cells: _ = {}
+    /// Changes to a copy in a function value or a task.
+    lost: [Spot] = []
+    /// What the `for @` loops around go over, as the names that lead to it.
+    looped: [[str]] = []
+    /// Changes to it, which the end of the loop overwrites.
+    undone: [Spot] = []
+
+    /// Walk through a function with these parameters.
+    function(@self, params: _, body: Body) {
+        names: [str] = []
+        for params { @names.push(it.name) }
+        for names { self.cells[it] = true }
+        @self.scopes.push(names)
+        @self.body(body)
+    }
+
+    knows(self, name: str) : bool => self.scopes.any(it.contains(name))
+
+    /// Is it a variable of the code around the innermost function value or task?
+    is_captured(self, name: str) : bool {
+        if len(self.inner) == 0 { return false }
+        outside = self.inner[len(self.inner) - 1].outside
+        found = false
+        for self.scopes {
+            if !it.contains(name) { continue }
+            if index >= outside { return false }
+            found = true
+        }
+        found
+    }
+
+    declare(@self, name: str) {
+        if len(self.scopes) == 0 { @self.scopes.push([]) }
+        @self.scopes[len(self.scopes) - 1].push(name)
+    }
+
+    /// A name that never stands for a variable that is there already.
+    fresh(@self, name: str, lo: i64, hi: i64) {
+        if ALWAYS_NEW[name] != true && self.knows(name) { @self.hides.push(Spot{lo, hi, name}) }
+        @self.declare(name)
+    }
+
+    /// Somebody may change what `expr` is, or is a part of.
+    lend(@self, expr: Expr) {
+        name = base_of(expr)
+        if name != "" { self.changed[name] = true }
+        @self.undo(way_to(expr), expr.lo, expr.hi)
+    }
+
+    /// The program itself changes it.
+    change(@self, expr: Expr) {
+        @self.lend(expr)
+        name = base_of(expr)
+        if name != "" && self.is_captured(name) { @self.lost.push(Spot{lo: expr.lo, hi: expr.hi, name}) }
+    }
+
+    /// `xs.push(x)`. Other names may belong to a handle, as in `db.insert(row)`.
+    change_by(@self, base: Expr, method: str) {
+        name = base_of(base)
+        if method == "push" || method == "pop" || name != "" && self.cells[name] != true { @self.change(base) } else { @self.lend(base) }
+    }
+
+    undo(@self, way: [str], lo: i64, hi: i64) {
+        for self.looped {
+            if len(it) <= len(way) && way.take(len(it)) == it {
+                @self.undone.push(Spot{lo, hi, name: it[len(it) - 1]})
+                return
+            }
+        }
+    }
+
+    body(@self, body: Body) {
+        when body {
+            Body.Value { value } => @self.expr(value)
+            Body.Steps { block } => @self.block(block)
+        }
+    }
+
+    block(@self, block: Block) {
+        @self.scopes.push([])
+        for stmt in block.stmts { @self.stmt(stmt) }
+        @self.scopes.pop()
+    }
+
+    block_with(@self, name: str, block: Block, lo: i64, hi: i64) {
+        @self.scopes.push([])
+        @self.fresh(name, lo, hi)
+        @self.block(block)
+        @self.scopes.pop()
+    }
+
+    stmt(@self, stmt: Stmt) {
+        when stmt.kind {
+            StmtKind.Value { value } => @self.expr(value)
+            StmtKind.Bind { binding } => {
+                name = binding.name
+                @self.expr(binding.value)
+                if !is_plain(binding.value) { self.cells[name] = true }
+                if self.knows(name) {
+                    self.changed[name] = true
+                    @self.undo([name], binding.lo, binding.hi)
+                    if self.is_captured(name) { @self.lost.push(Spot{lo: binding.lo, hi: binding.hi, name}) }
+                } else {
+                    @self.declare(name)
+                }
+            }
+            StmtKind.Unpack { names, value } => {
+                @self.expr(value)
+                for pair in names {
+                    self.cells[pair[1]] = true
+                    @self.fresh(pair[1], stmt.lo, stmt.hi)
+                }
+            }
+            StmtKind.Return { value } => { if value != none { @self.expr(value) } }
+            StmtKind.Ensure { cond, otherwise } => {
+                @self.expr(cond)
+                @self.block(otherwise)
+            }
+            StmtKind.For { walk } => @self.loop_over(walk, stmt)
+            StmtKind.While { cond, body } => {
+                @self.expr(cond)
+                @self.block(body)
+            }
+            StmtKind.Loop { body } => @self.block(body)
+            StmtKind.AssignAll { places, values } => {
+                for value in values { @self.expr(value) }
+                for place in places {
+                    @self.change(place)
+                    @self.expr(place)
+                    name = named(place)
+                    if name == "" { continue }
+                    if index >= len(values) || !is_plain(values[index]) { self.cells[name] = true }
+                    if !self.knows(name) { @self.declare(name) }
+                }
+            }
+            StmtKind.Guarded { stmt: inner, cond } => {
+                @self.expr(cond)
+                @self.stmt(inner)
+            }
+            StmtKind.When { subjects, arms } => {
+                for subject in subjects { @self.expr(subject) }
+                for arm in arms {
+                    @self.scopes.push([])
+                    @self.pattern(arm.pattern)
+                    @self.expr(arm.body)
+                    @self.scopes.pop()
+                }
+            }
+            StmtKind.Scope { body } => @self.block(body)
+            StmtKind.Fail { message } => @self.expr(message)
+            StmtKind.Panic { message } => { if message != none { @self.expr(message) } }
+            StmtKind.Claim { name: _, value } => @self.expr(value)
+            StmtKind.ComptimeBlock { body } => @self.block(body)
+            StmtKind.ComptimeIf { cond, yes, no } => @self.branches(cond, yes, no)
+            StmtKind.ComptimeFor { name, items, body } => {
+                @self.expr(items)
+                @self.block_with(name, body, stmt.lo, stmt.hi)
+            }
+            else => {}
+        }
+    }
+
+    loop_over(@self, walk: For, stmt: Stmt) {
+        items = walk.items
+        @self.expr(items)
+        if walk.changes { @self.lend(items) }
+        @self.scopes.push([])
+        changes, is_plain_list = walk.changes, true
+        for name in walk.names {
+            if !is_range(items) { self.cells[name.name] = true }
+            @self.fresh(name.name, stmt.lo, stmt.hi)
+            if name.changes { changes = true }
+            if name.component { is_plain_list = false }
+        }
+        way = way_to(items)
+        is_kept = changes && is_plain_list && len(way) > 0 && !has_index(items)
+        if is_kept { @self.looped.push(way) }
+        @self.block(walk.body)
+        if is_kept { @self.looped.pop() }
+        @self.scopes.pop()
+    }
+
+    branches(@self, cond: Expr, yes: Block, no: Block?) {
+        @self.expr(cond)
+        @self.block(yes)
+        if no != none { @self.block(no) }
+    }
+
+    pattern(@self, pattern: Pattern) {
+        when pattern {
+            Pattern.Else => {}
+            Pattern.Test { value } => @self.expr(value)
+            Pattern.After { delay } => @self.expr(delay)
+            Pattern.Open { sum: _, types: _, case: _, names, lo, hi } => { for pair in names { @self.fresh(pair[1], lo, hi) } }
+            Pattern.Tuple { patterns, lo: _, hi: _ } => { for part in patterns { @self.pattern(part) } }
+        }
+    }
+
+    fields(@self, fields: _) {
+        for field in fields {
+            if named(field.value) == field.name { @self.doubled.push(Spot{lo: field.lo, hi: field.hi, name: field.name}) }
+            @self.expr(field.value)
+        }
+    }
+
+    /// Arguments of a function of the host may be handles, and what it does to them is not known.
+    arguments(@self, base: Expr, args: _) {
+        if named(base) == "host" { for arg in args { @self.lend(arg) } }
+    }
+
+    enter(@self, is_task: bool) {
+        @self.inner.push(Inner{outside: len(self.scopes), is_task})
+        @self.scopes.push([])
+    }
+
+    leave(@self) {
+        @self.scopes.pop()
+        @self.inner.pop()
+    }
+
+    expr(@self, expr: Expr) {
+        when expr.kind {
+            ExprKind.Unary { op, value } => {
+                if op == "@" {
+                    // A task may be handed a value to work on, as in `spawn { @conn.serve() }`.
+                    if len(self.inner) > 0 && self.inner[len(self.inner) - 1].is_task { @self.lend(value) } else { @self.change(value) }
+                }
+                @self.expr(value)
+            }
+            ExprKind.Method { base, name, args } => {
+                if CHANGING[unmarked(name)] == true { @self.change_by(base, unmarked(name)) }
+                @self.arguments(base, args)
+                @self.expr(base)
+                for arg in args { @self.expr(arg) }
+            }
+            ExprKind.Assign { op, place, value } => {
+                inside = unlent(place)
+                is_lent = inside.lo != place.lo
+                // An atomic change reaches the cell, however it was captured.
+                if is_lent && (op == "+=" || op == "-=") && self.cells[base_of(inside)] == true {
+                    @self.lend(inside)
+                } else {
+                    @self.change(inside)
+                    if !is_lent { @self.expr(place) }
+                }
+                @self.expr(value)
+            }
+            ExprKind.Struct { module: _, name: _, fields } => @self.fields(fields)
+            ExprKind.Inferred { fields } => @self.fields(fields)
+            ExprKind.If { cond, yes, no } => @self.branches(cond, yes, no)
+            ExprKind.ComptimeIf { cond, yes, no } => @self.branches(cond, yes, no)
+            ExprKind.Block { block } => @self.block(block)
+            ExprKind.ComptimeBlock { body } => @self.block(body)
+            ExprKind.OrErr { value, body } => {
+                @self.expr(value)
+                @self.block(body)
+            }
+            ExprKind.Spawn { value } => {
+                @self.enter(true)
+                @self.expr(value)
+                @self.leave()
+            }
+            ExprKind.Lambda { params, result: _, body } => {
+                @self.enter(false)
+                for param in params { @self.fresh(param.name, param.lo, param.hi) }
+                @self.body(body)
+                @self.leave()
+            }
+            ExprKind.ComptimeFor { name, items, body } => {
+                @self.expr(items)
+                @self.block_with(name, body, expr.lo, expr.hi)
+            }
+            ExprKind.ComptimeField { base, name } => {
+                @self.expr(base)
+                @self.expr(name)
+            }
+            ExprKind.Quote { value } => @self.expr(value)
+            ExprKind.Splice { value } => @self.expr(value)
+            // What a macro does with its input is not known here.
+            ExprKind.Macro { name: _, open: _, input } => { for token in input { self.changed[token.text] = true } }
+            else => { for part in parts(expr) { @self.expr(part) } }
+        }
+    }
+}
+
+named(expr: Expr) : str {
+    when expr.kind {
+        ExprKind.Name { name } => name
+        else => ""
+    }
+}
+
+/// The variable that a value is taken from: `a` in `a.b[1].c()`.
+base_of(expr: Expr) : str {
+    when expr.kind {
+        ExprKind.Name { name } => name
+        ExprKind.Field { base, name: _ } => base_of(base)
+        ExprKind.Index { base, at: _ } => base_of(base)
+        ExprKind.Slice { base, from: _, to: _ } => base_of(base)
+        ExprKind.ComptimeField { base, name: _ } => base_of(base)
+        ExprKind.Unary { op: _, value } => base_of(value)
+        ExprKind.Call { callee, args: _, fill: _ } => base_of(callee)
+        ExprKind.Method { base, name: _, args: _ } => base_of(base)
+        else => ""
+    }
+}
+
+/// The variable and the fields that lead to a place, up to its first index.
+way_to(expr: Expr) : [str] {
+    when expr.kind {
+        ExprKind.Name { name } => [name]
+        ExprKind.Unary { op, value } => op == "@" ? way_to(value) : []
+        ExprKind.Index { base, at: _ } => way_to(base)
+        ExprKind.Field { base, name } => {
+            way = way_to(base)
+            if len(way) > 0 && !has_index(base) { @way.push(name) }
+            way
+        }
+        else => []
+    }
+}
+
+has_index(place: Expr) : bool {
+    when place.kind {
+        ExprKind.Index { base: _, at: _ } => true
+        ExprKind.Field { base, name: _ } => has_index(base)
+        ExprKind.Unary { op: _, value } => has_index(value)
+        else => false
+    }
+}
+
+is_range(expr: Expr) : bool {
+    when expr.kind {
+        ExprKind.Range { from: _, to: _ } => true
+        else => false
+    }
+}
+
+/// Is it surely no `shared` cell?
+is_plain(value: Expr) : bool {
+    when value.kind {
+        ExprKind.Int { value: _ } => true
+        ExprKind.Float { text: _ } => true
+        ExprKind.Bool { value: _ } => true
+        ExprKind.Text { raw: _ } => true
+        ExprKind.Joined { parts: _ } => true
+        ExprKind.Array { items: _ } => true
+        else => false
+    }
+}
+
+/// The changes that nobody would see, in the functions of `program` and in the tests of the units `tested`.
++lost_changes(program: Program, tested: _) : _ {
+    found = []
+    for entry in program.functions {
+        if entry.from >= 0 || entry.like >= 0 { continue }
+        walker = Walker{}
+        @walker.function(entry.item.params, entry.item.body)
+        @found.extend(losses(walker, entry.unit))
+    }
+    for unit in tested {
+        for item in program.units[unit].tree.items {
+            when item {
+                Item.Test { item: test } => {
+                    walker = Walker{}
+                    @walker.block(test.body)
+                    @found.extend(losses(walker, unit))
+                }
+                else => {}
+            }
+        }
+    }
+    found
+}
+
+losses(walker: Walker, unit: i64) : _ {
+    found = []
+    for once_each(walker.undone) {
+        name = unmarked(it.name)
+        message = "this changes `{name}`, and the end of the `for @` loop over it undoes that"
+        @found.push(Trouble{unit, problem: Problem{lo: it.lo, hi: it.hi, message}})
+    }
+    for once_each(walker.lost) {
+        name = unmarked(it.name)
+        message = "this changes a copy of `{name}`, and the change is lost; function values and tasks capture copies"
+        @found.push(Trouble{unit, problem: Problem{lo: it.lo, hi: it.hi, message}})
+    }
+    found
+}
+
+/// `@xs.push(1)` is a call and changes what it is called with.
+once_each(spots: [Spot]) : [Spot] {
+    seen = {}
+    found: [Spot] = []
+    for spots {
+        key = "{it.lo} {it.name}"
+        if seen[key] == true { continue }
+        seen[key] = true
+        @found.push(it)
+    }
+    found
+}

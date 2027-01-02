@@ -1,0 +1,540 @@
+//! Advice about a file: names, what nobody uses, and words that say nothing. Only the file itself and
+//! those with its laws and proofs are looked at, so what it imports need not be there. The rules are in
+//! `docs/lint.md`.
+
+use std.core.str.{byte_at, byte_len, byte_slice, contains, ends_with, NL, pad_right, starts_with, to_lower, to_upper, trim}
+use std.fmt.toml.{toml_array_items, toml_parse, toml_unquote, TomlDoc}
+use std.sys.fs.{fs_list_dir, fs_read_str, fs_write_str}
+use std.sys.path.{path_basename, path_dirname, path_join, path_rel}
+use captures
+use contract
+use lexer
+use parser
+use program
+use token
+use tree
+
+Rule = {
+    id: str
+    name: str
+    /// `warning` or `info`.
+    level: str = "warning"
+    summary: str
+    can_be_fixed: bool = false
+
+    /// `S003` or `unused`.
+    is_called(self, word: str) : bool => word == self.name || to_upper(word) == self.id
+
+    row(self) : str {
+        name, level = pad_right(self.name, 15, " "), pad_right(self.level, 8, " ")
+        "{self.id}  {name} {level} {self.summary}" + (self.can_be_fixed ? " (fixable)" : "")
+    }
+}
+
+RULES = [
+    Rule{id: "S001", name: "naming", summary: "types and variants are UpperCamelCase; functions, fields, and params are snake_case"},
+    Rule{id: "S002", name: "stutter", summary: "an exported name repeats its module name"},
+    Rule{id: "S003", name: "unused", summary: "a private item is never referenced in its module"},
+    Rule{id: "S004", name: "shadowing", summary: "a closure parameter or loop/pattern binding hides an enclosing local"},
+    Rule{id: "S005", name: "missing-law", level: "info", summary: "a public stdlib module declares no `#law`"},
+    Rule{id: "S006", name: "needless-mut", summary: "an `@` parameter or receiver is never mutated"},
+    Rule{id: "S007", name: "redundant-plus", summary: "`+` on a struct member is redundant (members are public by default)", can_be_fixed: true},
+    Rule{id: "S008", name: "redundant-pun", summary: "`name: name` in a struct or record literal can be punned to `name`", can_be_fixed: true},
+]
+NAMING = 0
+STUTTER = 1
+UNUSED = 2
+SHADOWING = 3
+MISSING_LAW = 4
+NEEDLESS_MUT = 5
+REDUNDANT_PLUS = 6
+REDUNDANT_PUN = 7
+
++Finding = {
+    /// The place of the rule in `RULES`.
+    -rule: i64
+    line: i64
+    column: i64
+    message: str
+    /// What it is about, for exceptions that name it.
+    item: str = ""
+    is_error: bool = false
+    /// The bytes that `instead` can stand for, if there is something better to write.
+    -fix: Fix? = none
+
+    /// `S003` and `unused`.
+    id(self) : str => RULES[self.rule].id
+    name(self) : str => RULES[self.rule].name
+
+    level(self) : str => self.is_error ? "error" : RULES[self.rule].level
+
+    /// `a.sr:3:1: warning[S003 unused]: …`.
+    shown(self, path: str) : str {
+        rule = RULES[self.rule]
+        "{path}:{self.line}:{self.column}: {self.level()}[{rule.id} {rule.name}]: {self.message}"
+    }
+}
+
+Fix = {
+    lo: i64
+    hi: i64
+    instead: str
+}
+
+/// All rules, one in each line.
++rules_text() : str {
+    RULES.map(it.row()).join(NL)
+}
+
+Exception = {
+    rule: str
+    /// The end of a path.
+    path: str
+    /// Only what has this name, if there is one.
+    item: str
+}
+
+/// What `[lint]` of a package says.
++Policy = {
+    /// The directory of the package.
+    -root: str = "."
+    -allowed: [str] = []
+    -denied: [str] = []
+    -exceptions: [Exception] = []
+
+    /// What is left of the findings about the file at `path`.
+    applied(self, path: str, findings: [Finding]) : [Finding] {
+        near = path_rel(self.root, path) or path
+        kept: [Finding] = []
+        for found in findings {
+            rule = RULES[found.rule]
+            if self.allowed.any(rule.is_called(it)) { continue }
+            if self.exceptions.any(rule.is_called(it.rule) && is_end_of(it.path, near) && (it.item == "" || it.item == found.item)) { continue }
+            if self.denied.any(rule.is_called(it)) { found.is_error = true }
+            @kept.push(found)
+        }
+        kept
+    }
+}
+
+is_end_of(end: str, path: str) : bool {
+    while starts_with(end, "./") { end = byte_slice(end, 2, byte_len(end)) }
+    path == end || ends_with(path, "/" + end)
+}
+
+/// What the file `path` says, a `Pod.toml` or one that only has `[lint]`.
++policy_in(path: str) : Policy! {
+    text = fs_read_str(path) or err { fail err }
+    policy_of(text, path_dirname(path)) or err { fail "{path}: [lint] {err}" }
+}
+
+/// The same for the package that the file at `path` belongs to.
++policy_for(path: str) : Policy! {
+    folder = package_of(path_dirname(path)) or return Policy{}
+    policy_in(path_join(folder, "Pod.toml"))
+}
+
+policy_of(text: str, root: str) : Policy! {
+    doc = toml_parse(text) or err { fail err }
+    policy = Policy{root, allowed: texts_in(doc, "lint.allow"), denied: texts_in(doc, "lint.deny")}
+    for 0..doc.table_count("lint.exception") {
+        at = "lint.exception.{it}"
+        rule, path = doc.get_str(at + ".rule") or "", doc.get_str(at + ".path") or ""
+        ensure trim(doc.get_str(at + ".reason") or "") != "" else { fail "lint exception for `{rule}` in `{path}` needs a reason" }
+        @policy.exceptions.push(Exception{rule, path, item: doc.get_str(at + ".item") or ""})
+    }
+    for name in policy.allowed + policy.denied + policy.exceptions.map(it.rule) {
+        ensure RULES.any(it.is_called(name)) else { fail "unknown lint rule `{name}`" }
+    }
+    policy
+}
+
+texts_in(doc: TomlDoc, key: str) : [str] {
+    found: [str] = []
+    for toml_array_items(doc.get_raw(key) or "") { @found.push(toml_unquote(it)) }
+    found
+}
+
+/// What there is to say about the file at `path`. With `fixes`, first what can be made better is made so.
+/// `fixed` counts that.
++linted(path: str, policy: Policy, fixes: bool, @fixed: i64) : [Finding]! {
+    source = fs_read_str(path) or err { fail err }
+    companions: [str] = []
+    for companions_of(path) { @companions.push(fs_read_str(it) or err { fail err }) }
+    findings = policy.applied(path, findings_in(source, path, companions) or err { fail "{path}: {err}" })
+    better = with_fixes(source, findings)
+    if !fixes || better == source { return findings }
+    fixed += len(findings.keep(it.fix != none))
+    fs_write_str(path, better) or err { fail err }
+    policy.applied(path, findings_in(better, path, companions) or err { fail "{path}: {err}" })
+}
+
+/// The files with the laws and proofs of the one at `path`.
+companions_of(path: str) : [str] {
+    found: [str] = []
+    for name in fs_list_dir(path_dirname(path)) {
+        if !ends_with(name, ".law.sr") && !ends_with(name, ".proof.sr") { continue }
+        beside = path_join(path_dirname(path), name)
+        if path_basename(subject_of(beside)) == path_basename(path) && name != path_basename(path) { @found.push(beside) }
+    }
+    found
+}
+
+with_fixes(source: str, findings: [Finding]) : str {
+    fixes: [Fix] = []
+    for findings {
+        fix = it.fix or continue
+        @fixes.push(fix)
+    }
+    out, at = "", 0
+    for fix in fixes.sorted_by(|a, b| => a.lo < b.lo) {
+        if fix.lo < at { continue }
+        out += byte_slice(source, at, fix.lo) + fix.instead
+        at = fix.hi
+    }
+    out + byte_slice(source, at, byte_len(source))
+}
+
+/// What there is to say about a text that is open in an editor.
++advice_for(source: str, path: str) : [Finding] => findings_in(source, path, []) or []
+
+/// All findings, in the order of the file. Fails if there are mistakes in it.
+findings_in(source: str, path: str, companions: [str]) : [Finding]! {
+    parsed = parse(source)
+    for parsed.problems { fail unmarked_text(it.message) }
+    linter = Linter{source, tokens: scan(source).tokens}
+    for companions { @linter.tokens.extend(scan(it).tokens) }
+    items = parsed.module.items
+    @linter.names(items)
+    @linter.repeated(items, path_basename(path).split(".").first() or "")
+    @linter.unused(items)
+    @linter.bodies(items)
+    if contains("/" + path, "/stdlib/") { @linter.laws(items) }
+    @linter.pluses(items)
+    ordered = linter.findings.sorted_by(|a, b| {
+        a.line < b.line || a.line == b.line && (a.column < b.column || a.column == b.column && a.rule < b.rule)
+    })
+    found: [Finding] = []
+    for ordered { if len(found) == 0 || found[len(found) - 1].shown("") != it.shown("") { @found.push(it) } }
+    found
+}
+
+/// A name, where it is, and what it is the name of.
+Called = {
+    name: str
+    lo: i64
+    kind: str
+}
+
+Linter = {
+    source: str
+    /// Those of the file and of its laws and proofs.
+    tokens: [Token]
+    findings: [Finding] = []
+
+    report(@self, rule: i64, at: i64, item: str, message: str, fix: Fix?) {
+        // What the compiler made itself is nobody's fault.
+        if mark_of(at) != 0 { return }
+        @self.findings.push(Finding{rule, line: line_at(self.source, at), column: column_at(self.source, at), message, item, fix})
+    }
+
+    name(@self, name: str, at: i64, kind: str, style: str) {
+        // Names that begin with two underscores are the compiler's own.
+        if is_in_style(name, style) || starts_with(name, "__") { return }
+        @self.report(NAMING, at, name, "{kind} `{name}` should be {style}", none)
+    }
+
+    function(@self, function: Function) {
+        // The law of a contract, `name.contract`, has a name nobody wrote.
+        if contains(function.name, ".") { return }
+        @self.name(function.name, function.lo, "function", "snake_case")
+        for function.params { @self.name(it.name, it.lo, "parameter", "snake_case") }
+    }
+
+    type(@self, name: str, at: i64, members: _, methods: _) {
+        @self.name(name, at, "type", "UpperCamelCase")
+        @self.members(members)
+        for method in methods { @self.function(method) }
+    }
+
+    members(@self, members: _) {
+        for member in members {
+            if member.is_type {
+                @self.name(member.name, member.lo, "type", "UpperCamelCase")
+            } else {
+                @self.name(member.name, member.lo, "constant", "UPPER_SNAKE")
+            }
+        }
+    }
+
+    names(@self, items: _) {
+        for entry in items {
+            when entry {
+                Item.Fn { item } => @self.function(item)
+                Item.Bind { item } => {
+                    if !["snake_case", "UPPER_SNAKE", "UpperCamelCase"].any(is_in_style(item.name, it)) {
+                        @self.report(NAMING, item.lo, item.name, "binding `{item.name}` should be snake_case, UPPER_SNAKE, or UpperCamelCase", none)
+                    }
+                }
+                Item.Struct { item } => @self.struct(item)
+                Item.Extend { item } => @self.struct(item)
+                Item.Conditional { item } => @self.name(item.name, item.lo, "type", "UpperCamelCase")
+                Item.Sum { item } => {
+                    @self.type(item.name, item.lo, item.members, item.methods)
+                    for case in item.cases { @self.name(case.name, case.lo, "variant", "UpperCamelCase") }
+                }
+                Item.Trait { item } => {
+                    @self.name(item.name, item.lo, "trait", "UpperCamelCase")
+                    @self.members(item.members)
+                }
+                Item.Macro { item } => @self.name(item.name, item.lo, "macro", "snake_case")
+                Item.State { item } => @self.name(item.name, item.lo, "state", "snake_case")
+                else => {}
+            }
+        }
+    }
+
+    struct(@self, item: StructType) {
+        @self.type(item.name, item.lo, item.members, item.methods)
+        for field in item.fields { @self.name(field.name, field.lo, "field", "snake_case") }
+    }
+
+    repeated(@self, items: _, module: str) {
+        if ["", "main", "mod", "lib", "macros"].any(it == module) { return }
+        camel = module.split("_").map(to_upper(byte_slice(it, 0, 1)) + byte_slice(it, 1, byte_len(it))).join("")
+        for entry in items {
+            found = when entry {
+                Item.Fn { item } => item.exported ? Called{name: item.name, lo: item.lo, kind: module + "_"} : none
+                Item.Struct { item } => item.exported ? Called{name: item.name, lo: item.lo, kind: camel} : none
+                Item.Conditional { item } => item.exported ? Called{name: item.name, lo: item.lo, kind: camel} : none
+                Item.Sum { item } => item.exported ? Called{name: item.name, lo: item.lo, kind: camel} : none
+                Item.Trait { item } => item.exported ? Called{name: item.name, lo: item.lo, kind: camel} : none
+                else => none
+            }
+            called = found or continue
+            name = called.name
+            if !starts_with(name, called.kind) { continue }
+            rest = byte_slice(name, byte_len(called.kind), byte_len(name))
+            first = byte_at(rest, 0)
+            // `TimeZone` repeats `time`, but not `Timer`. `sha3_256` has no shorter name: `256` is a number.
+            if is_digit_byte(first) || called.kind == camel && (rest == "" || first >= 97 && first <= 122) { continue }
+            @self.report(STUTTER, called.lo, name, "`{name}` repeats the module name `{module}`; consider `{rest}` (`{module}.{rest}`)", none)
+        }
+    }
+
+    unused(@self, items: _) {
+        uses = {}
+        for token in self.tokens {
+            if token.kind == Kind.Str {
+                // Names in a text count twice: the text is no declaration.
+                if contains(token.text, "\{") { for words_in(token.text) { uses[it] = (uses[it] or 0) + 2 } }
+            } else if token.text != "" {
+                uses[token.text] = (uses[token.text] or 0) + 1
+            }
+        }
+        found: [Called] = []
+        for entry in items {
+            when entry {
+                Item.Fn { item } => {
+                    if !item.exported && len(item.attributes) == 0 { @found.push(Called{name: item.name, lo: item.lo, kind: "function"}) }
+                }
+                Item.Bind { item } => {
+                    if !item.exported && len(item.attributes) == 0 { @found.push(Called{name: item.name, lo: item.lo, kind: "binding"}) }
+                }
+                Item.Struct { item } => {
+                    for field in item.fields { if field.private { @found.push(Called{name: field.name, lo: field.lo, kind: "private field"}) } }
+                    for method in item.methods {
+                        if method.private && len(method.attributes) == 0 { @found.push(Called{name: method.name, lo: method.lo, kind: "private method"}) }
+                    }
+                }
+                else => {}
+            }
+        }
+        for found {
+            if (uses[it.name] or 0) > 1 || starts_with(it.name, "_") || it.name == "main" { continue }
+            @self.report(UNUSED, it.lo, it.name, "{it.kind} `{it.name}` is never used", none)
+        }
+    }
+
+    laws(@self, items: _) {
+        gives_functions = items.any(when it {
+            Item.Fn { item } => item.exported
+            Item.Struct { item } => item.exported && len(item.methods) > 0
+            Item.Sum { item } => item.exported && len(item.methods) > 0
+            else => false
+        })
+        has_law = items.any(when it {
+            Item.Fn { item } => item.attributes.any(it.name == "law")
+            else => false
+        })
+        for 1..len(self.tokens) {
+            if self.tokens[it].text == "law" && self.tokens[it - 1].kind == Kind.Hash { has_law = true }
+        }
+        if gives_functions && !has_law {
+            @self.report(MISSING_LAW, 0, "", "public stdlib module declares no `#law`; add a `.law.sr` companion", none)
+        }
+    }
+
+    pluses(@self, items: _) {
+        places: [i64] = []
+        for entry in items {
+            when entry {
+                Item.Struct { item } => {
+                    for field in item.fields { @places.push(field.lo) }
+                    for method in item.methods { @places.push(method.lo) }
+                }
+                Item.Sum { item } => { for method in item.methods { @places.push(method.lo) } }
+                else => {}
+            }
+        }
+        for place in places {
+            at = place_in(place)
+            if byte_at(self.source, at) != 43 {
+                at -= 1
+                while at >= 0 && (byte_at(self.source, at) == 32 || byte_at(self.source, at) == 9) { at -= 1 }
+            }
+            if at < 0 || byte_at(self.source, at) != 43 || !self.begins_line(at) { continue }
+            message = "`+` on a member is redundant; members of a `+` type are public by default"
+            @self.report(REDUNDANT_PLUS, at, "", message, Fix{lo: at, hi: at + 1, instead: ""})
+        }
+    }
+
+    /// Is there only space before it on its line?
+    begins_line(self, at: i64) : bool {
+        at -= 1
+        while at >= 0 && byte_at(self.source, at) != 10 {
+            if !is_space_byte(byte_at(self.source, at)) { return false }
+            at -= 1
+        }
+        true
+    }
+
+    bodies(@self, items: _) {
+        traits = {}
+        for entry in items {
+            when entry {
+                Item.Trait { item } => { traits[item.name] = item.methods.map(it.name) }
+                else => {}
+            }
+        }
+        for entry in items {
+            when entry {
+                Item.Fn { item } => @self.body(item, false)
+                Item.Struct { item } => { for method in item.methods { @self.body(method, is_asked_for(method.name, item.traits, traits)) } }
+                Item.Sum { item } => { for method in item.methods { @self.body(method, is_asked_for(method.name, item.traits, traits)) } }
+                Item.Test { item } => {
+                    walker = Walker{}
+                    @walker.block(item.body)
+                    @self.seen(walker)
+                }
+                else => {}
+            }
+        }
+    }
+
+    body(@self, function: Function, is_asked: bool) {
+        walker = Walker{}
+        @walker.function(function.params, function.body)
+        @self.seen(walker)
+        for param in function.params {
+            if !param.changes || walker.changed[param.name] == true || is_asked && param.name == "self" { continue }
+            message = "`@{param.name}` in `{function.name}` is never mutated; drop the `@`"
+            @self.report(NEEDLESS_MUT, param.lo, "{function.name}.{param.name}", message, none)
+        }
+    }
+
+    seen(@self, walker: Walker) {
+        for walker.hides { @self.report(SHADOWING, it.lo, it.name, "`{it.name}` hides an enclosing local of the same name", none) }
+        for walker.doubled {
+            parts = byte_slice(self.source, it.lo, it.hi).split(":").map(trim(it))
+            if len(parts) != 2 || parts[0] != it.name || parts[1] != it.name { continue }
+            @self.report(REDUNDANT_PUN, it.lo, it.name, "`{it.name}: {it.name}` can be written `{it.name}`", Fix{lo: it.lo, hi: it.hi, instead: it.name})
+        }
+    }
+}
+
+/// `@self` is not the choice of a method that a trait asks for. `known` has the methods of the traits in the
+/// file; what one of another file asks for is not known.
+is_asked_for(method: str, traits: _, known: _) : bool {
+    for name in traits {
+        methods = known[name]
+        if methods == none ? !is_core_trait(name) || method == "drop" : methods.any(it == method) { return true }
+    }
+    false
+}
+
+words_in(text: str) : [str] {
+    words: [str] = []
+    start = 0
+    for at in 0..(byte_len(text) + 1) {
+        b = at < byte_len(text) ? byte_at(text, at) : 0
+        if is_name_byte(b) || b >= 128 { continue }
+        if at > start { @words.push(byte_slice(text, start, at)) }
+        start = at + 1
+    }
+    words
+}
+
+is_in_style(name: str, style: str) : bool {
+    if style == "snake_case" {
+        while starts_with(name, "_") { name = byte_slice(name, 1, byte_len(name)) }
+        if name == "" { return true }
+    }
+    first = byte_at(name, 0)
+    if style == "snake_case" ? first < 97 || first > 122 : !is_upper_byte(first) { return false }
+    for 0..byte_len(name) {
+        b = byte_at(name, it)
+        is_lower = b >= 97 && b <= 122
+        fits = when style {
+            "snake_case" => is_lower || b == 95
+            "UPPER_SNAKE" => is_upper_byte(b) || b == 95
+            else => is_lower || is_upper_byte(b)
+        }
+        if !fits && !is_digit_byte(b) { return false }
+    }
+    true
+}
+
+shown_of(source: str) : [str] {
+    found: [str] = []
+    for findings_in(source, "app/orders.sr", []) or err { panic err } { @found.push("{RULES[it.rule].id} {it.item}") }
+    found
+}
+
+test "names have the style of what they name" {
+    source = "+bad_type = \{\n    BadField: i64\n}\n+Shape = \{\n    circle\n}\n+DoThing(X: i64) => X\n"
+    assert_eq(shown_of(source), ["S001 bad_type", "S001 BadField", "S001 circle", "S001 DoThing", "S001 X"])
+    assert_eq(shown_of("+MAX_RETRIES = 3\n+TaxRate = 0.1\n+port = 80\n"), [])
+}
+
+test "exported names do not repeat the module" {
+    source = "+orders_total(x: i64) => x\n+OrdersCache = \{\n    n: i64\n}\n+total(x: i64) => x\n+orders_256(x: i64) => x\n+Ordersome = \{ n: i64 }\n"
+    assert_eq(shown_of(source), ["S002 orders_total", "S002 OrdersCache"])
+}
+
+test "what nobody uses" {
+    source = "helper() => 1\nLIMIT = 3\nNAME = 4\n+User = \{\n    -secret: str = \"s\"\n    -recompute(self) => 1\n}\n+run() => \"a \{NAME}\"\n"
+    assert_eq(shown_of(source), ["S003 helper", "S003 LIMIT", "S003 secret", "S003 recompute"])
+}
+
+test "hidden variables and an `@` too many" {
+    source = "+f(xs: i64, n: i64) : i64 \{\n    for n in 0..xs \{ print(n) }\n    g = |xs| => xs + 1\n    g(n)\n}\n+p(@a: _, @b: _) \{\n    @a.push(1)\n    print(b)\n}\n"
+    assert_eq(shown_of(source), ["S004 n", "S004 xs", "S006 p.b"])
+}
+
+test "what says nothing is taken away" {
+    source = "+User = \{\n    +id: i64\n}\n+f(id: i64) : User \{\n    print(\{id: id})\n    User\{id: id}\n}\n"
+    found = findings_in(source, "a.sr", []) or err { panic err }
+    assert_eq(with_fixes(source, found), "+User = \{\n    id: i64\n}\n+f(id: i64) : User \{\n    print(\{id: id})\n    User\{id}\n}\n")
+}
+
+test "a package says what it allows" {
+    found = findings_in("helper() => 1\nother() => 2\n", "app/orders.sr", []) or err { panic err }
+    text = "[lint]\ndeny = [\"unused\"]\n[[lint.exception]]\nrule = \"s003\"\npath = \"orders.sr\"\nitem = \"other\"\nreason = \"later\"\n"
+    kept = (policy_of(text, ".") or err { panic err }).applied("app/orders.sr", found)
+    assert_eq(kept.map(it.shown("o.sr")), ["o.sr:1:1: error[S003 unused]: function `helper` is never used"])
+    assert_eq(len((policy_of(text, ".") or err { panic err }).applied("app/other_orders.sr", found)), 2)
+    assert_eq(len((policy_of("lint.allow = [\"unused\"]", ".") or err { panic err }).applied("a.sr", found)), 0)
+    #assert_err(policy_of("lint.allow = [\"S999\"]", "."))
+    #assert_err(policy_of("[[lint.exception]]\nrule = \"S003\"\npath = \"a.sr\"", "."))
+}

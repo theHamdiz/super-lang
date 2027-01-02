@@ -1,0 +1,189 @@
+//! Laws for `std.diag.log`: fields, levels, bounded buffering and redaction.
+
+#law("field keeps its key and value and is quoted")
+log_field_basic(k: str, v: str) {
+    f = field(k, v)
+    #assert(f.k == k && f.v == v && !f.raw)
+}
+
+#law("field_int prints the number and is not quoted")
+log_field_int_total(n: i64) {
+    f = field_int("n", n)
+    #assert(f.k == "n" && f.v == "{n}" && f.raw)
+}
+
+#law("a line is emitted exactly when its level is enabled")
+log_level_threshold(min: i64, lvl: i64) {
+    ensure min >= 0 && min <= 100 && lvl >= 0 && lvl <= 60 else { return }
+    lg = Logger.headless("t")
+    @lg.set_clock(0)
+    @lg.set_level(min)
+    sent = @lg.emit(lvl, "m", [])
+    #assert(sent == lg.enabled(lvl))
+    #assert(sent == (lvl >= min && min < LOG_OFF))
+    #assert(lg.count() == 1 == sent)
+}
+
+#law("the buffer keeps the newest lines and counts the ones it dropped")
+log_buffer_is_bounded(cap: i64, n: i64) {
+    ensure cap >= 1 && cap <= 8 && n >= 0 && n <= 20 else { return }
+    lg = Logger.headless("t")
+    @lg.set_clock(0)
+    @lg.set_cap(cap)
+    for 0..n { @lg.info("line-{it}.") }
+    kept = n
+    if kept > cap { kept = cap }
+    #assert(lg.count() == kept && lg.dropped == n - kept && lg.emitted == n)
+    #assert(n == 0 || lg.grep("line-{n - 1}.") == 1)
+}
+
+#law("the value of a field named like a secret never reaches a line")
+log_redacts_secrets(json: bool) {
+    lg = Logger.headless("t")
+    @lg.set_clock(0)
+    @lg.set_json(json)
+    for ["password", "token", "secret", "authorization", "api_key", "cookie"] {
+        @lg.infof("m", [field(it, "hunter2")])
+    }
+    #assert(lg.count() == 6)
+    #assert(lg.grep("hunter2") == 0 && lg.grep("***") == 6)
+}
+
+/// Text with the characters that could break a line or its quoting.
+law_odd_text(xs: _) : str {
+    marks = ["\n", "\r", "\"", "\\", "=", " ", "\t", host.sys_chr(0), host.sys_chr(27), "é", "a", ","]
+    out = ""
+    for xs { out = out + marks[(it & 65535) % 12] }
+    out
+}
+
+/// True when nothing in `line` could move a reader to another line or act on a terminal.
+law_one_line(line: str) : bool {
+    for 0..char_count(line) { if ord(line[it]) < 32 { return false } }
+    true
+}
+
+#law("a JSON line is one line and reads back as the message, the name and the fields")
+log_json_reads_back(xs: _, s: str, n: i64, x: f64) {
+    odd = law_odd_text(xs)
+    lg = Logger.headless(odd)
+    @lg.set_clock(0)
+    @lg.set_json(true)
+    @lg.errorf(s, [field("a" + odd, s), field_int("n", n), field_float("x", x), field_bool("b", n > 0)])
+    line = lg.last()
+    #assert(law_one_line(line))
+    back = host.sys_json_value(line) or err { panic "{err}" }
+    #assert(back["msg"] == s && back["level"] == "error" && back["ts"] == "1970-01-01T00:00:00.000Z")
+    #assert((back["logger"] or "") == odd)
+    #assert(back["a" + odd] == if log_is_secret("a" + odd) { "***" } else { s })
+    #assert(back["n"] == n && back["b"] == (n > 0))
+    #assert(back["x"] == x || "{back[\"x\"]}" == "{x}")
+}
+
+#law("a text line is one line, and each of its fields reads back")
+log_text_reads_back(xs: _, s: str) {
+    odd = law_odd_text(xs)
+    line = log_text_line("T", LOG_WARN, odd, odd, [field(odd, s), field("end", odd)])
+    #assert(law_one_line(line) && starts_with(line, "T WARN  "))
+    for [odd, s] {
+        word = log_word(it)
+        if log_needs_quote(it) {
+            #assert((host.sys_json_value(word) or "?") == it)
+        } else {
+            #assert(word == it && !contains(it, " ") && !contains(it, "=") && !contains(it, "\"") && it != "")
+        }
+    }
+    shown = log_is_secret(odd) ? "***" : log_word(s)
+    #assert(ends_with(line, " " + log_word(odd) + "=" + shown + " end=" + log_word(odd)))
+}
+
+/// The date `days` after 1970-01-01, counted year by year and month by month.
+law_date(days: i64) : _ {
+    y = 1970
+    left = days
+    while left < 0 {
+        y -= 1
+        left += law_year_days(y)
+    }
+    while left >= law_year_days(y) {
+        left -= law_year_days(y)
+        y += 1
+    }
+    m = 0
+    lengths = [31, law_year_days(y) - 337, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    while left >= lengths[m] {
+        left -= lengths[m]
+        m += 1
+    }
+    [y, m + 1, left + 1]
+}
+
+law_year_days(y: i64) : i64 {
+    leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)
+    leap ? 366 : 365
+}
+
+#law("a timestamp shows the date and time that many milliseconds after 1970")
+log_iso8601_matches_the_calendar(d: i64, t: i64) {
+    ms = (t & 1099511627775) % 86400000
+    // Also the 29 February that ends a cycle of 400 years.
+    for [d % 900000, 11016 + d % 4 * 146097] {
+        date = law_date(it)
+        text = iso8601(it * 86400000 + ms)
+        parts = split(strip_suffix(strip_prefix(text, "-"), "Z"), "T")
+        day = split(parts[0], "-").map(to_i64(it) or -1)
+        clock = split(replace(parts[1], ".", ":"), ":").map(to_i64(it) or -1)
+        #assert(day == [if date[0] < 0 { -date[0] } else { date[0] }, date[1], date[2]])
+        #assert(starts_with(text, "-") == (date[0] < 0) && ends_with(text, "Z"))
+        #assert(((clock[0] * 60 + clock[1]) * 60 + clock[2]) * 1000 + clock[3] == ms)
+        #assert(clock[0] < 24 && clock[1] < 60 && clock[2] < 60 && char_count(text) >= 24)
+    }
+}
+
+#law("lines are counted by level, also after the buffer dropped them")
+log_counts_levels(xs: _) {
+    lg = Logger.headless("t")
+    @lg.set_clock(0)
+    @lg.set_level(LOG_TRACE)
+    @lg.set_cap(3)
+    want = [0, 0, 0, 0, 0]
+    for xs {
+        k = (it & 65535) % 5
+        want = arr_set(want, k, want[k] + 1)
+        if k == 0 { @lg.trace("m") }
+        if k == 1 { @lg.debug("m") }
+        if k == 2 { @lg.info("m") }
+        if k == 3 { @lg.warn("m") }
+        if k == 4 { @lg.error("m") }
+    }
+    for want { #assert(lg.count_level(index * 10 + 10) == it) }
+    for 1..5 { #assert(log_level_parse(log_level_name(it * 10), 0) == it * 10) }
+    #assert(lg.count_level(0) == 0 && lg.count_level(60) == 0)
+}
+
+#law("context rides on every line before the line's own fields, until it is cleared")
+log_context_first(a: i64, b: i64) {
+    lg = Logger.headless("")
+    @lg.set_clock(0)
+    @lg.context(field_int("a", a))
+    @lg.infof("m", [field_int("b", b)])
+    #assert(ends_with(lg.last(), "INFO  m a={a} b={b}"))
+    @lg.clear_context()
+    @lg.infof("m", [field_int("b", b)])
+    #assert(ends_with(lg.last(), "INFO  m b={b}"))
+    #assert(lg.dump() == lg.lines[0] + "\n" + lg.lines[1])
+}
+
+#law("lines for the ingest server wait until they are flushed, once")
+log_remote_queue(n: i64) {
+    count = (n & 65535) % 9
+    lg = Logger.headless("")
+    @lg.set_clock(0)
+    @lg.info("local")
+    @lg.set_ingest("http://h")
+    for 0..count { @lg.info("m{it}") }
+    #assert(lg.remote_len() == count)
+    sent = @lg.flush_remote()
+    #assert(count == 0 || split(sent, "\n") == lg.lines[1..(count + 1)])
+    #assert(lg.remote_len() == 0 && @lg.flush_remote() == "" && lg.count() == count + 1)
+}

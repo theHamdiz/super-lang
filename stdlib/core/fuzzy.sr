@@ -1,0 +1,557 @@
+//! std.core.fuzzy — fuzzy matching for pickers, edit distances, and "did you mean"
+//!
+//! Import with:
+//!   use std.core.fuzzy
+//!
+//!   for Fuzzy.of("sbar").rank(["space_bar", "SideBar", "crossbar"]) {
+//!       print("{it.score} {it.marked(\"[\", \"]\")}")   // [S]ide[Bar], [s]pace_[bar], …
+//!   }
+//!   edit_distance("kitten", "sitting")                  // 3
+//!   closest("instal", ["install", "remove"]) or "?"     // install
+//!
+//! A pattern matches a text that contains its characters in this order. Of all ways to place them
+//! the one with the highest score is found:
+//!
+//! | For | Points |
+//! |---|---|
+//! | every character | 16 |
+//! | at the start of the text; at the start of a word | 12; 10 |
+//! | at a capital inside a word, and where letters and digits meet | 8 |
+//! | directly behind the character matched before | 10, instead of a lower one of the above |
+//! | a gap between two characters | -6, and -1 for each further character it skips |
+//! | what is skipped before the first one | -1 for each, at most -4 |
+//!
+//! Case counts only when the pattern has a capital; it is known for Greek and Cyrillic letters and
+//! for the Latin ones up to U+017F. Spaces separate words of the pattern, which may match in any
+//! order and place. Positions and distances count Unicode characters.
+
+HIT = 16
+AT_START = 12
+AT_WORD = 10
+AT_HUMP = 8
+IN_RUN = 10
+GAP_OPEN = 6
+GAP_MORE = 1
+LEAD_MOST = 4
+
+/// Largest table (characters of a word times characters of the text) that is searched completely.
+/// Above it, `Fuzzy` takes the first place where a word fits, drawn together from its end.
++MAX_TABLE = 200000
+
+/// Stands for "no way to get here"; far enough from the ends of `i64` to be added to.
+NEVER = -1000000000
+
+/// The characters of `text` as numbers.
+chars_of(text: str) : [i64] {
+    out: [i64] = []
+    for text { @out.push(host.sys_ord(it)) }
+    out
+}
+
+/// The small letter that belongs to `c`, or `c` itself.
+fold_char(c: i64) : i64 {
+    if c < 128 { return c >= 65 && c <= 90 ? c + 32 : c }
+    if c >= 192 && c <= 222 { return c == 215 ? c : c + 32 }
+    // Latin Extended-A alternates between large and small, and changes its beat twice.
+    if c >= 256 && c <= 381 {
+        if c == 304 || c == 305 || c == 312 || c == 329 { return c }
+        if c == 376 { return 255 }
+        first = (c >= 313 && c <= 328) || c >= 377 ? 1 : 0
+        return (c & 1) == first ? c + 1 : c
+    }
+    if c >= 913 && c <= 939 && c != 930 { return c + 32 }
+    if c >= 1040 && c <= 1071 { return c + 32 }
+    if c >= 1024 && c <= 1039 { return c + 80 }
+    // Greek vowels with an accent.
+    if c >= 904 && c <= 906 { return c + 37 }
+    if c == 902 || c == 908 { return c == 902 ? 940 : 972 }
+    if c == 910 || c == 911 { return c + 63 }
+    // Cyrillic letters of other languages than Russian alternate, too.
+    if c >= 1216 && c <= 1230 { return c == 1216 ? 1231 : c + (c & 1) }
+    if (c >= 1120 && c <= 1152) || (c >= 1162 && c <= 1326) { return c + 1 - (c & 1) }
+    c
+}
+
+folded_of(text: str) : [i64] => chars_of(text).map(fold_char(it))
+
+/// Kinds of characters: 0 separates words, 1 is lower case or without case, 2 upper case, 3 a digit.
+kind_of(c: i64) : i64 {
+    if c >= 97 && c <= 122 { return 1 }
+    if c >= 65 && c <= 90 { return 2 }
+    if c >= 48 && c <= 57 { return 3 }
+    if c < 170 || c == 215 || c == 247 { return 0 }
+    if c <= 191 { return c == 170 || c == 181 || c == 186 ? 1 : 0 }
+    // General punctuation with its spaces, and the punctuation of Chinese and Japanese.
+    if (c >= 8192 && c <= 8303) || (c >= 12288 && c <= 12305) { return 0 }
+    fold_char(c) != c ? 2 : 1
+}
+
+/// Points for a match at `at`, whatever comes before it in the pattern.
+place_bonus(chars: [i64], at: i64) : i64 {
+    kind = kind_of(chars[at])
+    if kind == 0 { return 0 }
+    if at == 0 { return AT_START }
+    before = kind_of(chars[at - 1])
+    if before == 0 { return AT_WORD }
+    if kind == 3 { return before == 3 ? 0 : AT_HUMP }
+    if kind == 1 { return before == 3 ? AT_HUMP : 0 }
+    // `B` in `fooBar`, and `S` in `HTTPServer`.
+    if before != 2 { return AT_HUMP }
+    at + 1 < len(chars) && kind_of(chars[at + 1]) == 1 ? AT_HUMP : 0
+}
+
+lead_cost(at: i64) : i64 => at < LEAD_MOST ? at : LEAD_MOST
+
+larger(a: i64, b: i64) : i64 => a > b ? a : b
+
+/// Score of a word whose characters stand at `positions`, in ascending order.
+score_at(chars: [i64], positions: [i64]) : i64 {
+    total = 0
+    last = -1
+    for at in positions {
+        bonus = place_bonus(chars, at)
+        if last < 0 {
+            total += HIT + bonus - lead_cost(at)
+        } else {
+            if at == last + 1 {
+                total += HIT + larger(bonus, IN_RUN)
+            } else {
+                total += HIT + bonus - GAP_OPEN - (at - last - 2) * GAP_MORE
+            }
+        }
+        last = at
+    }
+    total
+}
+
+/// The first place where `word` fits, moved together from its last character backwards; `[]` when
+/// `word` is not contained in `folded` in this order.
+first_fit(word: [i64], folded: [i64]) : [i64] {
+    found = 0
+    at = 0
+    while at < len(folded) && found < len(word) {
+        if folded[at] == word[found] { found += 1 }
+        at += 1
+    }
+    if found < len(word) { return [] }
+    places = [0; len(word)]
+    while found > 0 {
+        at -= 1
+        if folded[at] == word[found - 1] {
+            found -= 1
+            places[found] = at
+        }
+    }
+    places
+}
+
+/// The places with the highest score, given that `word` fits at all. Row by row, `ends[j]` is the
+/// best score with the character of the row at `lo + j`, and `gap` the best one that has skipped
+/// at least one character since the character of the row above.
+best_fit(word: [i64], folded: [i64], chars: [i64], lo: i64, hi: i64) : [i64] {
+    width = hi - lo
+    bonus = [0; width]
+    for 0..width { bonus[it] = place_bonus(chars, lo + it) }
+    origin = [-1; width * len(word)]
+    ends = [NEVER; width]
+    for row in 0..len(word) {
+        c = word[row]
+        next = [NEVER; width]
+        gap = NEVER
+        gap_from = -1
+        for j in row..width {
+            if row > 0 && j >= 2 {
+                gap -= GAP_MORE
+                if ends[j - 2] - GAP_OPEN > gap {
+                    gap = ends[j - 2] - GAP_OPEN
+                    gap_from = j - 2
+                }
+            }
+            if folded[lo + j] != c { continue }
+            if row == 0 {
+                next[j] = HIT + bonus[j] - lead_cost(lo + j)
+                continue
+            }
+            best = gap + bonus[j]
+            from = gap_from
+            joined = ends[j - 1] + larger(bonus[j], IN_RUN)
+            if joined >= best {
+                best = joined
+                from = j - 1
+            }
+            if best > NEVER / 2 {
+                next[j] = HIT + best
+                origin[row * width + j] = from
+            }
+        }
+        ends = next
+    }
+    at = 0
+    for ends {
+        if it > ends[at] { at = index }
+    }
+    places = [0; len(word)]
+    row = len(word) - 1
+    while row >= 0 {
+        places[row] = lo + at
+        at = origin[row * width + at]
+        row -= 1
+    }
+    places
+}
+
+/// Where to put `word` in the text, or `[]` when it does not fit.
+place_word(word: [i64], folded: [i64], chars: [i64]) : [i64] {
+    first = first_fit(word, folded)
+    if len(first) == 0 { return first }
+    // Nothing before the first place of the first character, or behind the last one of the last.
+    lo = 0
+    while folded[lo] != word[0] { lo += 1 }
+    hi = len(folded)
+    while folded[hi - 1] != word[len(word) - 1] { hi -= 1 }
+    if (hi - lo) * len(word) > MAX_TABLE { return first }
+    best_fit(word, folded, chars, lo, hi)
+}
+
+/// `Match` is a text that a pattern fits.
++Match = {
+    /// The text itself. Defaults to `""`.
+    text: str = ""
+    /// Where the text stands in the list given to `rank`. Defaults to `0`.
+    index: i64 = 0
+    /// The higher, the better; 0 for an empty pattern. Defaults to `0`.
+    score: i64 = 0
+    /// Characters of the text that were matched, counted from 0, in ascending order. Defaults to `[]`.
+    positions: [i64] = []
+
+    /// The text with `open` and `close` around every run of matched characters. Escape the text
+    /// first if the result is to be HTML; the positions are those of the text as it is here.
+    marked(self, open: str, close: str) : str {
+        out = ""
+        next = 0
+        inside = false
+        for self.text {
+            hit = next < len(self.positions) && self.positions[next] == index
+            if hit { next += 1 }
+            if hit != inside { out += hit ? open : close }
+            inside = hit
+            out += it
+        }
+        inside ? out + close : out
+    }
+}
+
+/// `Fuzzy` is a pattern to look for.
++Fuzzy = {
+    -words: [[i64]] = []
+    -exact: bool = false
+
+    /// The pattern `text`, whose words are separated by spaces. Case counts if `text` has a capital.
+    of(text: str) : Fuzzy => Fuzzy.with_case(text, chars_of(text).any(fold_char(it) != it))
+
+    /// Like `of`, and `exact` says whether case counts.
+    with_case(text: str, exact: bool) : Fuzzy {
+        words: [[i64]] = []
+        word: [i64] = []
+        for c in chars_of(text) {
+            if c == 32 || c == 9 || c == 10 || c == 13 {
+                if len(word) > 0 { @words.push(word) }
+                word = []
+            } else {
+                @word.push(exact ? c : fold_char(c))
+            }
+        }
+        if len(word) > 0 { @words.push(word) }
+        Fuzzy.{words, exact}
+    }
+
+    /// Does every text match, because there is nothing to look for?
+    is_empty(self) : bool => len(self.words) == 0
+
+    /// The best way to match `text`, or `none` when a word of the pattern does not fit.
+    match(self, text: str) : Match? {
+        chars: [i64] = chars_of(text)
+        folded = self.exact ? chars : chars.map(fold_char(it))
+        score = 0
+        positions: [i64] = []
+        for word in self.words {
+            places = place_word(word, folded, chars)
+            if len(places) == 0 { return none }
+            score += score_at(chars, places)
+            positions += places
+        }
+        if len(self.words) > 1 { positions = positions.sorted().unique() }
+        Match.{text, score, positions}
+    }
+
+    /// The texts of `items` that match, best first. Of equal scores the shorter text comes first,
+    /// then the one that stands first in `items`.
+    rank(self, items: [str]) : [Match] {
+        found: [Match] = []
+        for items {
+            hit = self.match(it)
+            if hit != none {
+                hit.index = index
+                @found.push(hit)
+            }
+        }
+        @found.sort_by(|a, b| { a.score > b.score || (a.score == b.score && len(a.text) < len(b.text)) })
+        found
+    }
+}
+
+/// Distance between two lists of characters, or `limit + 1` when it is larger than `limit`. Only
+/// cells at most `limit` away from the diagonal can matter, so the work is `limit` per character.
+distance(a: [i64], b: [i64], limit: i64, swaps: bool) : i64 {
+    n = len(a)
+    m = len(b)
+    over = limit + 1
+    if n - m > limit || m - n > limit { return over }
+    // `row[j]` is the distance of the characters of `a` read so far to the first `j` of `b`, and
+    // `above` and `top` are the rows before it. The three take turns, so nothing is allocated.
+    row = [over; m + 1]
+    for 0..(m < limit ? m + 1 : limit + 1) { row[it] = it }
+    above = [over; m + 1]
+    top = above
+    stuck = false
+    for i in 1..(n + 1) {
+        held = top
+        top = above
+        above = row
+        row = held
+        from = i > limit ? i - limit : 1
+        to = m - i > limit ? i + limit : m
+        // The neighbours of the part that is worked out still hold numbers of an older row.
+        row[from - 1] = from == 1 && i <= limit ? i : over
+        if to < m { row[to + 1] = over }
+        smallest = row[from - 1]
+        for j in from..(to + 1) {
+            best = above[j - 1] + (a[i - 1] == b[j - 1] ? 0 : 1)
+            if above[j] + 1 < best { best = above[j] + 1 }
+            if row[j - 1] + 1 < best { best = row[j - 1] + 1 }
+            if swaps && i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] && top[j - 2] + 1 < best {
+                best = top[j - 2] + 1
+            }
+            row[j] = best < over ? best : over
+            if best < smallest { smallest = best }
+        }
+        // A swap builds on the row before the last one, so it takes two rows above the limit to end.
+        if smallest > limit && (stuck || !swaps) { return over }
+        stuck = smallest > limit
+    }
+    row[m]
+}
+
+longest(a: [i64], b: [i64]) : i64 => larger(len(a), len(b))
+
+/// Levenshtein distance: how many characters have to be inserted, deleted or replaced to turn `a`
+/// into `b`. The work is the product of the lengths; `edit_distance_within` needs less.
++edit_distance(a: str, b: str) : i64 {
+    x = chars_of(a)
+    y = chars_of(b)
+    distance(x, y, longest(x, y), false)
+}
+
+/// `edit_distance(a, b)` if it is at most `limit`, or `none`.
++edit_distance_within(a: str, b: str, limit: i64) : i64? {
+    if limit < 0 { return none }
+    x = chars_of(a)
+    y = chars_of(b)
+    most = longest(x, y)
+    d = distance(x, y, limit < most ? limit : most, false)
+    d <= limit ? d : none
+}
+
+/// Like `edit_distance`, and exchanging two neighbours is one step as well: "form" and "from" are 1
+/// apart. No part is changed twice (optimal string alignment), so "ca" and "abc" are 3 apart.
++typo_distance(a: str, b: str) : i64 {
+    x = chars_of(a)
+    y = chars_of(b)
+    distance(x, y, longest(x, y), true)
+}
+
+/// `typo_distance(a, b)` if it is at most `limit`, or `none`.
++typo_distance_within(a: str, b: str, limit: i64) : i64? {
+    if limit < 0 { return none }
+    x = chars_of(a)
+    y = chars_of(b)
+    most = longest(x, y)
+    d = distance(x, y, limit < most ? limit : most, true)
+    d <= limit ? d : none
+}
+
+/// The one of `options` that `word` was probably meant to be, or `none`. One typing error is allowed
+/// for every three characters or part of them, and none in a word of one.
++closest(word: str, options: [str]) : str? {
+    n = len(chars_of(word))
+    closest_within(word, options, n < 2 ? 0 : (n + 2) / 3)
+}
+
+/// The one of `options` with the smallest `typo_distance` to `word`, if that is at most `limit`; of
+/// several the first. Case does not count.
++closest_within(word: str, options: [str], limit: i64) : str? {
+    folded = folded_of(word)
+    chosen = -1
+    allowed = limit
+    for options {
+        other = folded_of(it)
+        most = longest(folded, other)
+        d = distance(folded, other, allowed < most ? allowed : most, true)
+        if d > allowed { continue }
+        chosen = index
+        allowed = d - 1
+        if d == 0 { break }
+    }
+    chosen < 0 ? none : options[chosen]
+}
+
+// --- tests --------------------------------------------------------------------------------
+
+/// The text with brackets around what `pattern` matched, or "-".
+shown(pattern: str, text: str) : str {
+    hit = Fuzzy.of(pattern).match(text) or return "-"
+    hit.marked("[", "]")
+}
+
+/// The texts of `items` in the order that `pattern` gives them.
+ranked(pattern: str, items: [str]) : [str] => Fuzzy.of(pattern).rank(items).map(it.text)
+
+/// Test which texts match at all.
+test "a pattern has to be contained in order" {
+    assert_eq(shown("abc", "a-b-c"), "[a]-[b]-[c]")
+    assert_eq(shown("abc", "acb"), "-")
+    assert_eq(shown("abc", "ab"), "-")
+    assert_eq(shown("", "abc"), "abc")
+    assert_eq(shown("  ", ""), "")
+    assert_eq(shown("a", ""), "-")
+    assert_eq(shown("aa", "a"), "-")
+    assert_eq(shown("abc", "abc"), "[abc]")
+}
+
+/// Test that starts of words and runs are preferred to the first place that fits.
+test "the best places are found" {
+    assert_eq(shown("bar", "blackboard bar"), "blackboard [bar]")
+    assert_eq(shown("fb", "fabric fooBar"), "fabric [f]oo[B]ar")
+    assert_eq(shown("hs", "httpServer"), "[h]ttp[S]erver")
+    assert_eq(shown("ps", "HTTPServer"), "HTT[PS]erver")
+    assert_eq(shown("sr", "std/fmt/semver.sr"), "std/fmt/semver.[sr]")
+    assert_eq(shown("mod", "my_own_document mod"), "my_own_document [mod]")
+    assert_eq(shown("v2", "v12 v2"), "v12 [v2]")
+    // A run in the middle of a word is better than letters far from each other.
+    assert_eq(shown("oar", "o a black board r"), "o a black b[oar]d r")
+}
+
+/// Test the points of the table in the description.
+test "scores" {
+    f = Fuzzy.of("ab")
+    points = ["ab", "xab", "x_ab", "aXb", "a_b", "axb", "axxb", "xxxxxxxxab"].map(points_of(f, it))
+    assert_eq(points, [54, 41, 50, 38, 48, 38, 37, 38])
+    assert_eq(points_of(Fuzzy.of(""), "ab"), 0)
+    assert_eq(points_of(Fuzzy.of("a b"), "ab"), points_of(Fuzzy.of("a"), "ab") + points_of(Fuzzy.of("b"), "ab"))
+}
+
+points_of(f: Fuzzy, text: str) : i64 {
+    hit = f.match(text) or return -1
+    hit.score
+}
+
+/// Test that a capital in the pattern makes case count.
+test "smart case" {
+    assert_eq(shown("readme", "README.md"), "[README].md")
+    assert_eq(shown("Readme", "README.md"), "-")
+    assert_eq(shown("RM", "README.md"), "[R]EAD[M]E.md")
+    assert_eq(shown("RM", "readme.md"), "-")
+    #assert(Fuzzy.with_case("RM", false).match("readme.md") != none)
+    #assert(Fuzzy.with_case("rm", true).match("README.md") == none)
+    assert_eq(shown("ärger", "ÄRGER"), "[ÄRGER]")
+    assert_eq(shown("жук", "ЖУК"), "[ЖУК]")
+    assert_eq(shown("Ä", "ä"), "-")
+}
+
+/// Test that words of a pattern may stand in any order, and may overlap.
+test "several words" {
+    assert_eq(shown("bar foo", "foo/bar"), "[foo]/[bar]")
+    assert_eq(shown("foo baz", "foo/bar"), "-")
+    assert_eq(shown("ab bc", "abc"), "[abc]")
+    hit = Fuzzy.of("bc ab").match("abc") or Match.{}
+    assert_eq(hit.positions, [0, 1, 2])
+}
+
+/// Test positions and marks behind characters of more than one byte.
+test "characters, not bytes" {
+    hit = Fuzzy.of("ünz").match("für Münze") or Match.{}
+    assert_eq(hit.positions, [5, 6, 7])
+    assert_eq(hit.marked("<b>", "</b>"), "für M<b>ünz</b>e")
+}
+
+/// Test the order of a list.
+test "ranking" {
+    files = ["src/parser.rs", "docs/spare.md", "src/sparse/reader.rs", "stdlib/fmt/csv.sr", "spa.txt", "spa.md"]
+    assert_eq(ranked("spa", files), ["spa.md", "spa.txt", "docs/spare.md", "src/sparse/reader.rs", "src/parser.rs"])
+    assert_eq(ranked("zzz", files), [])
+    assert_eq(ranked("", ["b", "a", ""]), ["", "b", "a"])
+    // Equal in score and length: the order of the list stays.
+    assert_eq(ranked("a", ["a2", "a1", "a3"]), ["a2", "a1", "a3"])
+    assert_eq(Fuzzy.of("a").rank(["x", "a2", "x", "a1"]).map(it.index), [1, 3])
+    assert_eq(ranked("a", []), [])
+}
+
+/// Test that a text above the size of the table still matches, at some place that fits.
+test "long texts" {
+    long = "ab ".repeated(40000) + "needle"
+    hit = Fuzzy.of("needle").match(long) or Match.{}
+    assert_eq(hit.positions, [120000, 120001, 120002, 120003, 120004, 120005])
+    assert_eq(hit.score, 6 * HIT + AT_WORD + 5 * IN_RUN - LEAD_MOST)
+}
+
+repeated(text: str, n: i64) : str {
+    out = ""
+    for 0..n { out += text }
+    out
+}
+
+/// Test distances with known results.
+test "edit distances" {
+    assert_eq(edit_distance("kitten", "sitting"), 3)
+    assert_eq(edit_distance("saturday", "sunday"), 3)
+    assert_eq(edit_distance("", ""), 0)
+    assert_eq(edit_distance("", "abc"), 3)
+    assert_eq(edit_distance("abc", ""), 3)
+    assert_eq(edit_distance("flaw", "lawn"), 2)
+    assert_eq(edit_distance("größe", "grosse"), 3)
+    assert_eq(edit_distance("form", "from"), 2)
+    assert_eq(typo_distance("form", "from"), 1)
+    assert_eq(typo_distance("ca", "abc"), 3)
+    assert_eq(typo_distance("abcdef", "badcfe"), 3)
+    assert_eq(typo_distance("a cat", "an abct"), 4)
+}
+
+/// Test that a limit cuts the search and changes nothing else.
+test "limits" {
+    for limit in -1..10 {
+        want = limit >= 3 ? 3 : -1
+        assert_eq(edit_distance_within("saturday", "sunday", limit) or -1, want)
+        assert_eq(typo_distance_within("abcdef", "badcfe", limit) or -1, want)
+    }
+    assert_eq(edit_distance_within("", "abc", 2) or -1, -1)
+    assert_eq(edit_distance_within("abc", "abc", 0) or -1, 0)
+    assert_eq(edit_distance_within("abc", "abd", 0) or -1, -1)
+}
+
+/// Test suggestions for a mistyped word.
+test "did you mean" {
+    commands = ["build", "bench", "check", "clean", "install", "list", "lint"]
+    assert_eq(closest("instal", commands) or "-", "install")
+    assert_eq(closest("BIULD", commands) or "-", "build")
+    assert_eq(closest("lsit", commands) or "-", "list")
+    assert_eq(closest("lin", commands) or "-", "lint")
+    assert_eq(closest("deploy", commands) or "-", "-")
+    assert_eq(closest("x", commands) or "-", "-")
+    assert_eq(closest("X", ["y", "x"]) or "-", "x")
+    assert_eq(closest("", ["a"]) or "-", "-")
+    assert_eq(closest("lis", []) or "-", "-")
+    assert_eq(closest_within("bat", ["cat", "hat"], 1) or "-", "cat")
+    assert_eq(closest_within("bat", ["dog"], 3) or "-", "dog")
+    assert_eq(closest_within("bat", ["bat"], -1) or "-", "-")
+    assert_eq(closest_within("bat", ["bird", "cat"], 0x7FFF_FFFF_FFFF_FFFF) or "-", "cat")
+}

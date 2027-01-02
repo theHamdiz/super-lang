@@ -1,0 +1,247 @@
+//! JSON as values: objects are maps, and whole numbers that do not fit are their digits.
+
+use words.{between}
+
+/// Values in values, down to this depth.
+MOST_DEPTH = 128
+
+QUOTE = 34
+BACKSLASH = 92
+
+/// What stands for a character behind a backslash: `"`, `/`, `\`, `b`, `f`, `n`, `r` and `t`.
+ESCAPES = {"34": "\"", "47": "/", "92": "\\", "98": "\u{8}", "102": "\u{c}", "110": "\n", "114": "\r", "116": "\t"}
+
+Reader = {
+    text: str
+    at: i64 = 0
+    depth: i64 = 0
+
+    byte(self) : i64 => host.sys_byte_at(self.text, self.at)
+
+    /// The next byte that is not a space, or -1.
+    beyond_spaces(@self) : i64 {
+        while true {
+            byte = self.byte()
+            if byte != 32 && byte != 10 && byte != 9 && byte != 13 { return byte }
+            self.at += 1
+        }
+        -1
+    }
+
+    /// The message with the place in the text; `end` is behind the byte that is wrong.
+    wrong_before(self, what: str, end: i64) : str {
+        line, begin = 1, 0
+        stop = between(end, 0, host.sys_byte_len(self.text))
+        for 0..stop {
+            if host.sys_byte_at(self.text, it) == 10 {
+                line += 1
+                begin = it + 1
+            }
+        }
+        "json: {what} at line {line} column {stop - begin}"
+    }
+
+    /// About what has been read, and about the next byte.
+    wrong(self, what: str) : str => self.wrong_before(what, self.at)
+    wrong_next(self, what: str) : str => self.wrong_before(what, self.at + 1)
+
+    value(@self) : _! {
+        byte = @self.beyond_spaces()
+        if byte < 0 { fail self.wrong_next("EOF while parsing a value") }
+        if byte == QUOTE { return @self.string() }
+        if byte == 45 || byte >= 48 && byte <= 57 { return @self.number() }
+        if byte == 91 || byte == 123 {
+            self.depth += 1
+            if self.depth == MOST_DEPTH { fail self.wrong_next("recursion limit exceeded") }
+            self.at += 1
+            found = (byte == 91 ? @self.list() : @self.object()) or err { fail err }
+            self.at += 1
+            self.depth -= 1
+            return found
+        }
+        if byte == 110 { return @self.word("null", none) }
+        if byte == 116 { return @self.word("true", true) }
+        if byte == 102 { return @self.word("false", false) }
+        fail self.wrong_next("expected value")
+    }
+
+    word(@self, word: str, value: _) : _! {
+        for 0..len(word) {
+            byte = self.byte()
+            if byte < 0 { fail self.wrong("EOF while parsing a value") }
+            self.at += 1
+            if byte != host.sys_byte_at(word, it) { fail self.wrong("expected ident") }
+        }
+        value
+    }
+
+    /// Stands at the next element, or false at the end. `first` is before the first one.
+    has_next(@self, first: bool, end: i64) : bool! {
+        kind = end == 93 ? "a list" : "an object"
+        byte = @self.beyond_spaces()
+        if byte < 0 { fail self.wrong_next("EOF while parsing {kind}") }
+        if byte == end { return false }
+        if !first {
+            if byte != 44 {
+                closing = end == 93 ? "]" : "\}"
+                fail self.wrong_next("expected `,` or `{closing}`")
+            }
+            self.at += 1
+            byte = @self.beyond_spaces()
+            if byte < 0 { fail self.wrong_next("EOF while parsing a value") }
+            if byte == end { fail self.wrong_next("trailing comma") }
+        }
+        if end == 125 && byte != QUOTE { fail self.wrong_next("key must be a string") }
+        true
+    }
+
+    list(@self) : _! {
+        items = []
+        while @self.has_next(len(items) == 0, 93) or err { fail err } {
+            item = @self.value() or err { fail err }
+            @items.push(item)
+        }
+        items
+    }
+
+    object(@self) : _! {
+        fields = {}
+        first = true
+        while @self.has_next(first, 125) or err { fail err } {
+            first = false
+            name = @self.string() or err { fail err }
+            byte = @self.beyond_spaces()
+            if byte < 0 { fail self.wrong_next("EOF while parsing an object") }
+            if byte != 58 { fail self.wrong_next("expected `:`") }
+            self.at += 1
+            value = @self.value() or err { fail err }
+            fields[name] = value
+        }
+        fields
+    }
+
+    digits(@self) { while self.byte() >= 48 && self.byte() <= 57 { self.at += 1 } }
+
+    number(@self) : _! {
+        from = self.at
+        if self.byte() == 45 { self.at += 1 }
+        first = self.byte()
+        if first < 0 { fail self.wrong("EOF while parsing a value") }
+        self.at += 1
+        if first < 48 || first > 57 { fail self.wrong("invalid number") }
+        if first == 48 && self.byte() >= 48 && self.byte() <= 57 { fail self.wrong_next("invalid number") }
+        @self.digits()
+        is_whole = true
+        if self.byte() == 46 {
+            is_whole = false
+            self.at += 1
+            begin = self.at
+            @self.digits()
+            if self.at == begin { fail self.wrong_next(self.byte() < 0 ? "EOF while parsing a value" : "invalid number") }
+        }
+        if (self.byte() | 32) == 101 && self.byte() > 0 {
+            is_whole = false
+            self.at += 1
+            if self.byte() == 43 || self.byte() == 45 { self.at += 1 }
+            begin = self.at
+            @self.digits()
+            if self.at == begin {
+                if self.byte() < 0 { fail self.wrong("EOF while parsing a value") }
+                self.at += 1
+                fail self.wrong("invalid number")
+            }
+        }
+        self.number_from(host.sys_byte_slice(self.text, from, self.at), is_whole)
+    }
+
+    number_from(self, digits: str, is_whole: bool) : _! {
+        if is_whole && digits != "-0" {
+            if digits[0] == "-" ? at_most(digits, 1, "9223372036854775808") : at_most(digits, 0, "9223372036854775807") { return whole(digits) }
+            if digits[0] != "-" && at_most(digits, 0, "18446744073709551615") { return digits }
+        }
+        n = host.sys_parse_float(digits)
+        if n == 1.0 / 0.0 || n == -1.0 / 0.0 { fail self.wrong("number out of range") }
+        n
+    }
+
+    string(@self) : str! {
+        self.at += 1
+        parts = []
+        from = self.at
+        while true {
+            byte = self.byte()
+            if byte < 0 { fail self.wrong("EOF while parsing a string") }
+            if byte == QUOTE || byte == BACKSLASH { @parts.push(host.sys_byte_slice(self.text, from, self.at)) }
+            self.at += 1
+            if byte == QUOTE { break }
+            if byte < 32 { fail self.wrong("control character (\\u0000-\\u001F) found while parsing a string") }
+            if byte != BACKSLASH { continue }
+            escaped = @self.escaped() or err { fail err }
+            @parts.push(escaped)
+            from = self.at
+        }
+        parts.join("")
+    }
+
+    escaped(@self) : str! {
+        byte = self.byte()
+        if byte < 0 { fail self.wrong("EOF while parsing a string") }
+        self.at += 1
+        if byte != 117 {
+            found = ESCAPES["{byte}"]
+            if found == none { fail self.wrong("invalid escape") }
+            return found or ""
+        }
+        code = @self.unit() or err { fail err }
+        if code >= 0xDC00 && code < 0xE000 { fail self.wrong("lone leading surrogate in hex escape") }
+        if code < 0xD800 || code >= 0xE000 { return host.sys_chr(code) }
+        for wanted in [BACKSLASH, 117] {
+            byte = self.byte()
+            if byte < 0 { fail self.wrong("EOF while parsing a string") }
+            self.at += 1
+            if byte != wanted { fail self.wrong("unexpected end of hex escape") }
+        }
+        low = @self.unit() or err { fail err }
+        if low < 0xDC00 || low >= 0xE000 { fail self.wrong("lone leading surrogate in hex escape") }
+        host.sys_chr(0x10000 + ((code - 0xD800) << 10 | low - 0xDC00))
+    }
+
+    /// Four digits.
+    unit(@self) : i64! {
+        if self.at + 4 > host.sys_byte_len(self.text) {
+            self.at = host.sys_byte_len(self.text)
+            fail self.wrong("EOF while parsing a string")
+        }
+        code = 0
+        for 0..4 {
+            byte = self.byte()
+            digit = byte >= 48 && byte <= 57 ? byte - 48 : (byte | 32) >= 97 && (byte | 32) <= 102 ? (byte | 32) - 87 : -1
+            code = code < 0 || digit < 0 ? -1 : code << 4 | digit
+            self.at += 1
+        }
+        if code < 0 { fail self.wrong("invalid escape") }
+        code
+    }
+}
+
+/// Is the number in the digits from `from` on not more than `most`, which is as long as such a number can be?
+at_most(digits: str, from: i64, most: str) : bool {
+    n = len(digits) - from
+    n < len(most) || n == len(most) && host.sys_byte_slice(digits, from, len(digits)) <= most
+}
+
+whole(digits: str) : i64 {
+    n = 0
+    for 0..len(digits) {
+        byte = host.sys_byte_at(digits, it)
+        if byte != 45 { n = n * 10 + byte - 48 }
+    }
+    digits[0] == "-" ? -n : n
+}
+
++sys_json_value(text: str) : _! {
+    reader = Reader{text}
+    value = @reader.value() or err { fail err }
+    if @reader.beyond_spaces() >= 0 { fail reader.wrong_next("trailing characters") }
+    value
+}

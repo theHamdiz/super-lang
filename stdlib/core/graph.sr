@@ -1,0 +1,1278 @@
+//! std.core.graph — graphs with weights, and the usual questions about them
+//!
+//! Import with:
+//!   use std.core.graph
+//!
+//!   roads = Graph.undirected(4)
+//!   _ = @roads.add_edge(0, 1, 2.5) or panic "no such node"
+//!   _ = @roads.add_edge(1, 2, 1.0) or panic "no such node"
+//!   paths = roads.dijkstra(0) or panic "a negative weight"
+//!   print("{paths.distance(2)} {paths.nodes_to(2)}")     // 3.5 [0, 1, 2]
+//!   print("{paths.distance(3)}")                         // none
+//!
+//! Nodes are the numbers from 0 up, and so are edges, in the order in which they were added. For nodes
+//! with names, keep the numbers in a `Dict`. Weights are floats: whole numbers up to 2^53 add up
+//! exactly, and other sums may be off by a rounding error. Several edges between two nodes, and edges
+//! from a node to itself, are allowed.
+//!
+//! None of the algorithms recurses, so a chain of a million nodes is no problem. With `n` nodes and
+//! `m` edges, a search takes time proportional to `n + m` unless its description says something else.
+
+INFINITY = 1.0 / 0.0
+
+/// An edge and its weight. In an undirected graph `from` and `to` are the two ends as they were given.
++Edge = {
+    from: i64
+    to: i64
+    weight: f64 = 1.0
+}
+
+/// The shortest ways from one node to all others.
++Paths = {
+    /// Where the ways begin.
+    start: i64
+    -lengths: [f64]
+    // The node before each one, and the edge from there. -1 at the start and where no way leads.
+    -before: [i64]
+    -via: [i64]
+
+    /// The length of the way to `node`, or `none` if there is no way or no such node.
+    distance(self, node: i64) : f64? {
+        if node < 0 || node >= len(self.lengths) || self.lengths[node] == INFINITY { return none }
+        self.lengths[node]
+    }
+
+    /// The nodes on the way to `node`, both ends included, or `none` if there is no way.
+    nodes_to(self, node: i64) : [i64]? {
+        if self.distance(node) == none { return none }
+        out = [node]
+        at = node
+        while self.before[at] >= 0 {
+            at = self.before[at]
+            @out.push(at)
+        }
+        out.reversed()
+    }
+
+    /// The edges on the way to `node`, or `none` if there is no way.
+    edges_to(self, node: i64) : [i64]? {
+        if self.distance(node) == none { return none }
+        out: [i64] = []
+        at = node
+        while self.before[at] >= 0 {
+            @out.push(self.via[at])
+            at = self.before[at]
+        }
+        out.reversed()
+    }
+}
+
+/// What `bellman_ford` finds: the shortest ways, or the nodes of a cycle of negative length, in the
+/// order of its edges. Along such a cycle ways get shorter without end.
++ShortestPaths = {
+    Found(paths: Paths)
+    NegativeCycle(cycle: [i64])
+}
+
+/// What `topological_sort` finds: the nodes in an order in which every edge leads forward, or the
+/// nodes of a cycle, in the order of its edges.
++Ordering = {
+    Sorted(order: [i64])
+    Cyclic(cycle: [i64])
+}
+
+/// A way from one node to another.
++Way = {
+    nodes: [i64]
+    length: f64
+}
+
+/// The parts into which a graph falls. The part of node `i` has the number `part[i]`, from 0 up.
++Components = {
+    count: i64
+    part: [i64]
+
+    /// The nodes of every part, in rising order.
+    groups(self) : [[i64]] {
+        out: [[i64]] = [[]; self.count]
+        for self.part { @out[it].push(index) }
+        out
+    }
+}
+
+/// The shortest ways between all pairs of nodes.
++AllPaths = {
+    -count: i64
+    -lengths: [f64]
+    // The node after `a` on the way to `b`, at `a * count + b`.
+    -onward: [i64]
+
+    /// The length of the shortest way from `from` to `to`, or `none` if there is no way or no such node.
+    distance(self, from: i64, to: i64) : f64? {
+        if from < 0 || to < 0 || from >= self.count || to >= self.count { return none }
+        length = self.lengths[from * self.count + to]
+        if length == INFINITY { none } else { length }
+    }
+
+    /// The nodes on that way, both ends included, or `none` if there is no way.
+    nodes_between(self, from: i64, to: i64) : [i64]? {
+        if self.distance(from, to) == none { return none }
+        out = [from]
+        at = from
+        while at != to {
+            at = self.onward[at * self.count + to]
+            @out.push(at)
+        }
+        out
+    }
+}
+
+/// Edges that connect everything that can be connected, with the smallest total weight.
++SpanningTree = {
+    /// The numbers of the edges, in rising order.
+    edges: [i64]
+    weight: f64
+}
+
+/// The largest flow from a source to a sink.
++Flow = {
+    value: f64
+    /// How much runs through each edge. In an undirected graph a negative amount runs from `to` to
+    /// `from`.
+    through: [f64]
+    /// The nodes on the side of the source of a smallest cut: the edges that leave this set are full,
+    /// and their weights add up to `value`.
+    source_side: [i64]
+}
+
+/// Pairs of neighbours, so that no node is in two pairs.
++Matching = {
+    size: i64
+    /// The partner of each node, or -1.
+    partner: [i64]
+}
+
+// --- a queue of nodes with the nearest one first ---------------------------------------------------
+
+// A binary heap in two lists. A node may be in it more than once; the search skips outdated entries.
+
+heap_push(@keys: [f64], @nodes: [i64], key: f64, node: i64) {
+    @keys.push(key)
+    @nodes.push(node)
+    at = len(keys) - 1
+    while at > 0 {
+        above = (at - 1) / 2
+        if keys[above] <= key { break }
+        keys[at] = keys[above]
+        nodes[at] = nodes[above]
+        at = above
+    }
+    keys[at] = key
+    nodes[at] = node
+}
+
+/// Takes the nearest entry out; the caller reads it from place 0 before.
+heap_drop(@keys: [f64], @nodes: [i64]) {
+    last = len(keys) - 1
+    key = keys[last]
+    node = nodes[last]
+    @keys.truncate(last)
+    @nodes.truncate(last)
+    if last == 0 { return }
+    at = 0
+    loop {
+        below = 2 * at + 1
+        if below >= last { break }
+        if below + 1 < last && keys[below + 1] < keys[below] { below += 1 }
+        if keys[below] >= key { break }
+        keys[at] = keys[below]
+        nodes[at] = nodes[below]
+        at = below
+    }
+    keys[at] = key
+    nodes[at] = node
+}
+
+/// The places of `weights` in rising order of the weights; equal ones keep their order.
+ranked(weights: [f64]) : [i64] {
+    n = len(weights)
+    order = [0; n]
+    for i in 0..n { order[i] = i }
+    run = 1
+    while run < n {
+        // Merges neighbouring runs of sorted places.
+        merged = [0; n]
+        low = 0
+        while low < n {
+            middle = low + run < n ? low + run : n
+            high = low + 2 * run < n ? low + 2 * run : n
+            a, b = low, middle
+            for i in low..high {
+                if a < middle && (b >= high || weights[order[a]] <= weights[order[b]]) {
+                    merged[i] = order[a]
+                    a += 1
+                } else {
+                    merged[i] = order[b]
+                    b += 1
+                }
+            }
+            low = high
+        }
+        order = merged
+        run *= 2
+    }
+    order
+}
+
+// --- graphs --------------------------------------------------------------------------------------------
+
+/// A graph with numbered nodes and weighted edges.
++Graph = {
+    -directed: bool = false
+    -weight: [f64] = []
+    // An edge `e` can be taken in two ways: `2 * e` leads from `from` to `to`, and `2 * e + 1` back.
+    // Here is where each way leads. The ways out of a node are chained in the order of the edges; a
+    // directed graph chains the first kind only.
+    -ends: [i64] = []
+    -first: [i64] = []
+    -last: [i64] = []
+    -next: [i64] = []
+
+    -sized(nodes: i64, directed: bool) : Graph {
+        n = nodes < 0 ? 0 : nodes
+        Graph{directed, first: [-1; n], last: [-1; n]}
+    }
+
+    /// A graph with the nodes 0 to `nodes - 1`, whose edges lead one way.
+    directed(nodes: i64) : Graph => Graph.sized(nodes, true)
+
+    /// A graph with the nodes 0 to `nodes - 1`, whose edges lead both ways.
+    undirected(nodes: i64) : Graph => Graph.sized(nodes, false)
+
+    /// Do the edges lead one way only?
+    is_directed(self) : bool => self.directed
+
+    /// The number of nodes.
+    node_count(self) : i64 => len(self.first)
+
+    /// The number of edges.
+    edge_count(self) : i64 => len(self.weight)
+
+    /// Adds a node and gives its number.
+    add_node(@self) : i64 {
+        @self.first.push(-1)
+        @self.last.push(-1)
+        len(self.first) - 1
+    }
+
+    -has(self, node: i64) : bool => node >= 0 && node < len(self.first)
+
+    -chain(@self, node: i64, way: i64) {
+        if self.first[node] < 0 { self.first[node] = way } else { self.next[self.last[node]] = way }
+        self.last[node] = way
+    }
+
+    /// Adds an edge and gives its number. Fails if one of the nodes does not exist, and for a weight
+    /// that is infinite or not a number.
+    add_edge(@self, from: i64, to: i64, weight: f64) : i64! {
+        ensure self.has(from) && self.has(to) else {
+            fail "graph: there is no such node"
+        }
+        ensure weight - weight == 0.0 else {
+            fail "graph: a weight must be finite"
+        }
+        edge = len(self.weight)
+        @self.weight.push(weight)
+        @self.ends.push(to)
+        @self.ends.push(from)
+        @self.next.push(-1)
+        @self.next.push(-1)
+        @self.chain(from, 2 * edge)
+        if !self.directed { @self.chain(to, 2 * edge + 1) }
+        edge
+    }
+
+    /// Adds an edge of weight 1 and gives its number. Fails if one of the nodes does not exist.
+    connect(@self, from: i64, to: i64) : i64! => @self.add_edge(from, to, 1.0)
+
+    /// Edge number `edge`, or `none`.
+    edge(self, edge: i64) : Edge? {
+        if edge < 0 || edge >= len(self.weight) { return none }
+        Edge{from: self.ends[2 * edge + 1], to: self.ends[2 * edge], weight: self.weight[edge]}
+    }
+
+    /// The nodes to which an edge leads from `node`, in the order in which the edges were added. A
+    /// node to which several edges lead is there several times. Empty if there is no such node.
+    neighbors(self, node: i64) : [i64] {
+        out: [i64] = []
+        way = if self.has(node) { self.first[node] } else { -1 }
+        while way >= 0 {
+            @out.push(self.ends[way])
+            way = self.next[way]
+        }
+        out
+    }
+
+    // --- searches -----------------------------------------------------------------------------------
+
+    -search(self, start: i64) : Paths {
+        n = self.node_count()
+        lengths = [INFINITY; n]
+        before = [-1; n]
+        via = [-1; n]
+        first = self.first
+        next = self.next
+        ends = self.ends
+        lengths[start] = 0.0
+        queue = [start]
+        at = 0
+        while at < len(queue) {
+            node = queue[at]
+            at += 1
+            way = first[node]
+            while way >= 0 {
+                other = ends[way]
+                if lengths[other] == INFINITY {
+                    lengths[other] = lengths[node] + 1.0
+                    before[other] = node
+                    via[other] = way >> 1
+                    @queue.push(other)
+                }
+                way = next[way]
+            }
+        }
+        Paths{start, lengths, before, via}
+    }
+
+    /// The ways with the fewest edges from `start` to all nodes, whatever the weights are. Fails if
+    /// there is no such node.
+    hops(self, start: i64) : Paths! {
+        ensure self.has(start) else {
+            fail "graph: there is no such node"
+        }
+        self.search(start)
+    }
+
+    /// The nodes that can be reached from `start`, the nearest ones first (breadth-first search).
+    /// Fails if there is no such node.
+    bfs(self, start: i64) : [i64]! {
+        ensure self.has(start) else {
+            fail "graph: there is no such node"
+        }
+        seen = [false; self.node_count()]
+        seen[start] = true
+        first = self.first
+        next = self.next
+        ends = self.ends
+        order = [start]
+        at = 0
+        while at < len(order) {
+            way = first[order[at]]
+            while way >= 0 {
+                other = ends[way]
+                if !seen[other] {
+                    seen[other] = true
+                    @order.push(other)
+                }
+                way = next[way]
+            }
+            at += 1
+        }
+        order
+    }
+
+    /// The nodes that can be reached from `start`, in the order of a walk that goes on from each new
+    /// node before it turns back (depth-first search). Fails if there is no such node.
+    dfs(self, start: i64) : [i64]! {
+        ensure self.has(start) else {
+            fail "graph: there is no such node"
+        }
+        seen = [false; self.node_count()]
+        seen[start] = true
+        order = [start]
+        stack = [start]
+        rest = self.first
+        ends = self.ends
+        next = self.next
+        while len(stack) > 0 {
+            node = stack[len(stack) - 1]
+            way = rest[node]
+            if way < 0 {
+                @stack.truncate(len(stack) - 1)
+                continue
+            }
+            rest[node] = next[way]
+            other = ends[way]
+            if !seen[other] {
+                seen[other] = true
+                @order.push(other)
+                @stack.push(other)
+            }
+        }
+        order
+    }
+
+    // --- order and parts ------------------------------------------------------------------------------
+
+    /// Puts the nodes in an order in which every edge leads forward, or gives a cycle, which shows that
+    /// there is none. Fails for an undirected graph.
+    topological_sort(self) : Ordering! {
+        ensure self.directed else {
+            fail "graph: only a directed graph has a topological order"
+        }
+        n = self.node_count()
+        incoming = [0; n]
+        first = self.first
+        next = self.next
+        ends = self.ends
+        for edge in 0..self.edge_count() { incoming[ends[2 * edge]] += 1 }
+        order: [i64] = []
+        for node in 0..n { if incoming[node] == 0 { @order.push(node) } }
+        at = 0
+        while at < len(order) {
+            way = first[order[at]]
+            while way >= 0 {
+                other = ends[way]
+                incoming[other] -= 1
+                if incoming[other] == 0 { @order.push(other) }
+                way = next[way]
+            }
+            at += 1
+        }
+        if len(order) == n { return Ordering.Sorted(order) }
+        // Every node that is left has an edge from another one that is left. Going back along these
+        // edges must come to a node for the second time.
+        before = [-1; n]
+        for edge in 0..self.edge_count() {
+            from = ends[2 * edge + 1]
+            if incoming[from] > 0 { before[ends[2 * edge]] = from }
+        }
+        node = 0
+        while incoming[node] == 0 { node += 1 }
+        Ordering.Cyclic(cycle_behind(before, node))
+    }
+
+    /// The parts within which every node can be reached from every other one along undirected edges.
+    /// In a directed graph the direction of the edges is ignored here. Parts are numbered in the order
+    /// of their smallest nodes.
+    components(self) : Components {
+        n = self.node_count()
+        ends = self.ends
+        parent = single_sets(n)
+        size = [1; n]
+        for edge in 0..self.edge_count() { _ = join_sets(@parent, @size, ends[2 * edge], ends[2 * edge + 1]) }
+        part = [-1; n]
+        count = 0
+        for node in 0..n {
+            root = root_of(@parent, node)
+            if part[root] < 0 {
+                part[root] = count
+                count += 1
+            }
+            part[node] = part[root]
+        }
+        Components{count, part}
+    }
+
+    /// The parts within which every node can be reached from every other one along the edges. Edges
+    /// between two parts lead from the smaller number to the larger one.
+    strong_components(self) : Components {
+        // Tarjan's algorithm with a stack of its own.
+        n = self.node_count()
+        number = [-1; n]
+        low = [0; n]
+        part = [-1; n]
+        rest = self.first
+        ends = self.ends
+        next = self.next
+        walk: [i64] = []
+        waiting: [i64] = []
+        fresh = 0
+        count = 0
+        for root in 0..n {
+            if number[root] >= 0 { continue }
+            @walk.push(root)
+            while len(walk) > 0 {
+                node = walk[len(walk) - 1]
+                if number[node] < 0 {
+                    number[node] = fresh
+                    low[node] = fresh
+                    fresh += 1
+                    @waiting.push(node)
+                }
+                way = rest[node]
+                if way >= 0 {
+                    rest[node] = next[way]
+                    other = ends[way]
+                    if number[other] < 0 {
+                        @walk.push(other)
+                    } else if part[other] < 0 && number[other] < low[node] {
+                        low[node] = number[other]
+                    }
+                    continue
+                }
+                @walk.truncate(len(walk) - 1)
+                if len(walk) > 0 {
+                    above = walk[len(walk) - 1]
+                    if low[node] < low[above] { low[above] = low[node] }
+                }
+                if low[node] == number[node] {
+                    member = -1
+                    while member != node {
+                        member = waiting[len(waiting) - 1]
+                        @waiting.truncate(len(waiting) - 1)
+                        part[member] = count
+                    }
+                    count += 1
+                }
+            }
+        }
+        // The parts are found with the last one first.
+        for @part { it = count - 1 - it }
+        Components{count, part}
+    }
+
+    // --- shortest ways ------------------------------------------------------------------------------------
+
+    -has_negative(self) : bool {
+        for self.weight { if it < 0.0 { return true } }
+        false
+    }
+
+    /// The shortest ways from `start` to all nodes by Dijkstra's algorithm, in a time proportional to
+    /// `(n + m) * log(m)`. Fails if there is no such node, and if a weight is negative; see
+    /// `bellman_ford` for those.
+    dijkstra(self, start: i64) : Paths! {
+        ensure self.has(start) else {
+            fail "graph: there is no such node"
+        }
+        ensure !self.has_negative() else {
+            fail "graph: a weight is negative"
+        }
+        self.nearest(start, -1, |_node| => 0.0)
+    }
+
+    /// The shortest way from `start` to `goal` by the algorithm A*. `estimate(node)` guesses the length
+    /// of the rest of the way. The result is the shortest way if the guess is never too large, as the
+    /// straight distance on a map; the better the guess, the fewer nodes are looked at. Fails if a node does not exist, if a weight is
+    /// negative, and if no way leads to `goal`.
+    astar(self, start: i64, goal: i64, estimate: Fn[i64, f64]) : Way! {
+        ensure self.has(start) && self.has(goal) else {
+            fail "graph: there is no such node"
+        }
+        ensure !self.has_negative() else {
+            fail "graph: a weight is negative"
+        }
+        paths = self.nearest(start, goal, estimate)
+        nodes = paths.nodes_to(goal) or fail "graph: no way leads to the goal"
+        Way{nodes, length: paths.lengths[goal]}
+    }
+
+    /// The search behind `dijkstra` and `astar`; it ends at `goal`, if that is a node.
+    -nearest(self, start: i64, goal: i64, estimate: Fn[i64, f64]) : Paths {
+        n = self.node_count()
+        lengths = [INFINITY; n]
+        before = [-1; n]
+        via = [-1; n]
+        done = [false; n]
+        first = self.first
+        next = self.next
+        ends = self.ends
+        weight = self.weight
+        keys: [f64] = []
+        nodes: [i64] = []
+        lengths[start] = 0.0
+        heap_push(@keys, @nodes, estimate(start), start)
+        while len(keys) > 0 {
+            node = nodes[0]
+            heap_drop(@keys, @nodes)
+            if done[node] { continue }
+            if node == goal { break }
+            done[node] = true
+            way = first[node]
+            while way >= 0 {
+                other = ends[way]
+                length = lengths[node] + weight[way >> 1]
+                if length < lengths[other] {
+                    lengths[other] = length
+                    before[other] = node
+                    via[other] = way >> 1
+                    // A guess that drops too fast can lead to a node anew.
+                    done[other] = false
+                    heap_push(@keys, @nodes, length + estimate(other), other)
+                }
+                way = next[way]
+            }
+        }
+        Paths{start, lengths, before, via}
+    }
+
+    /// The shortest ways from `start` to all nodes, also with negative weights, or a cycle of negative
+    /// length that can be reached from `start` (the algorithm of Bellman and Ford). The time is
+    /// proportional to `n * m` at worst. An undirected edge of negative weight is such a cycle by
+    /// itself. Fails if there is no such node.
+    bellman_ford(self, start: i64) : ShortestPaths! {
+        ensure self.has(start) else {
+            fail "graph: there is no such node"
+        }
+        n = self.node_count()
+        lengths = [INFINITY; n]
+        before = [-1; n]
+        via = [-1; n]
+        lengths[start] = 0.0
+        ends = self.ends
+        weight = self.weight
+        changed = -1
+        for 0..n {
+            changed = -1
+            for edge in 0..len(weight) {
+                a = ends[2 * edge + 1]
+                b = ends[2 * edge]
+                w = weight[edge]
+                if lengths[a] + w < lengths[b] {
+                    lengths[b] = lengths[a] + w
+                    before[b] = a
+                    via[b] = edge
+                    changed = b
+                }
+                if !self.directed && lengths[b] + w < lengths[a] {
+                    lengths[a] = lengths[b] + w
+                    before[a] = b
+                    via[a] = edge
+                    changed = a
+                }
+            }
+            if changed < 0 { break }
+        }
+        // A shortest way has fewer than `n` edges, so a change in the last round needs a cycle.
+        if changed >= 0 { return ShortestPaths.NegativeCycle(cycle_behind(before, changed)) }
+        ShortestPaths.Found(Paths{start, lengths, before, via})
+    }
+
+    /// The shortest ways between all pairs of nodes by the algorithm of Floyd and Warshall. It takes
+    /// time proportional to `n^3` and memory to `n^2`, so it suits up to some thousand nodes. Fails if
+    /// there is a cycle of negative length.
+    floyd_warshall(self) : AllPaths! {
+        n = self.node_count()
+        lengths = [INFINITY; n * n]
+        onward = [-1; n * n]
+        for node in 0..n {
+            lengths[node * n + node] = 0.0
+            onward[node * n + node] = node
+        }
+        for edge in 0..self.edge_count() {
+            a = self.ends[2 * edge + 1]
+            b = self.ends[2 * edge]
+            w = self.weight[edge]
+            if w < lengths[a * n + b] {
+                lengths[a * n + b] = w
+                onward[a * n + b] = b
+            }
+            if !self.directed && w < lengths[b * n + a] {
+                lengths[b * n + a] = w
+                onward[b * n + a] = a
+            }
+        }
+        for middle in 0..n {
+            for a in 0..n {
+                head = lengths[a * n + middle]
+                if head == INFINITY { continue }
+                for b in 0..n {
+                    length = head + lengths[middle * n + b]
+                    if length < lengths[a * n + b] {
+                        lengths[a * n + b] = length
+                        onward[a * n + b] = onward[a * n + middle]
+                    }
+                }
+            }
+            // Checked in every round, because the lengths could otherwise grow without bound.
+            for a in 0..n {
+                ensure lengths[a * n + a] >= 0.0 else {
+                    fail "graph: there is a cycle of negative length"
+                }
+            }
+        }
+        AllPaths{count: n, lengths, onward}
+    }
+
+    // --- undirected graphs --------------------------------------------------------------------------------
+
+    /// The edges of smallest total weight that connect all nodes, or all nodes of each component if
+    /// there are several (Kruskal's algorithm, in a time proportional to `m * log(m)`). Of edges with
+    /// equal weights, the one added first is taken. Fails for a directed graph.
+    spanning_tree(self) : SpanningTree! {
+        ensure !self.directed else {
+            fail "graph: a spanning tree needs an undirected graph"
+        }
+        ends = self.ends
+        weight = self.weight
+        parent = single_sets(self.node_count())
+        size = [1; self.node_count()]
+        edges: [i64] = []
+        total = 0.0
+        for edge in ranked(weight) {
+            if join_sets(@parent, @size, ends[2 * edge], ends[2 * edge + 1]) {
+                @edges.push(edge)
+                total += weight[edge]
+            }
+        }
+        SpanningTree{edges: edges.sorted(), weight: total}
+    }
+
+    /// The edges without which some nodes could no longer reach each other, in rising order. Fails for
+    /// a directed graph.
+    bridges(self) : [i64]! {
+        ensure !self.directed else {
+            fail "graph: bridges need an undirected graph"
+        }
+        found = self.weak_places()
+        (0..self.edge_count()).keep(found.edges[it])
+    }
+
+    /// The nodes without which some of the others could no longer reach each other, in rising order.
+    /// Fails for a directed graph.
+    articulation_points(self) : [i64]! {
+        ensure !self.directed else {
+            fail "graph: articulation points need an undirected graph"
+        }
+        found = self.weak_places()
+        (0..self.node_count()).keep(found.nodes[it])
+    }
+
+    -weak_places(self) : WeakPlaces {
+        n = self.node_count()
+        edges = [false; self.edge_count()]
+        nodes = [false; n]
+        number = [-1; n]
+        // The smallest number that can be reached from the nodes below by one edge beside the tree.
+        low = [0; n]
+        via = [-1; n]
+        rest = self.first
+        ends = self.ends
+        next = self.next
+        walk: [i64] = []
+        fresh = 0
+        for root in 0..n {
+            if number[root] >= 0 { continue }
+            branches = 0
+            number[root] = fresh
+            low[root] = fresh
+            fresh += 1
+            @walk.push(root)
+            while len(walk) > 0 {
+                node = walk[len(walk) - 1]
+                way = rest[node]
+                if way >= 0 {
+                    rest[node] = next[way]
+                    // A second edge between the same nodes is a way back; the edge itself is not.
+                    if way >> 1 == via[node] { continue }
+                    other = ends[way]
+                    if number[other] < 0 {
+                        number[other] = fresh
+                        low[other] = fresh
+                        fresh += 1
+                        via[other] = way >> 1
+                        @walk.push(other)
+                    } else if number[other] < low[node] {
+                        low[node] = number[other]
+                    }
+                    continue
+                }
+                @walk.truncate(len(walk) - 1)
+                if len(walk) == 0 { continue }
+                above = walk[len(walk) - 1]
+                if low[node] < low[above] { low[above] = low[node] }
+                if low[node] > number[above] { edges[via[node]] = true }
+                if above == root { branches += 1 } else if low[node] >= number[above] { nodes[above] = true }
+            }
+            nodes[root] = branches > 1
+        }
+        WeakPlaces{edges, nodes}
+    }
+
+    /// Splits the nodes into two sides so that every edge leads from one side to the other: `true` for
+    /// the side that does not hold the smallest node of a component. `none` if that is impossible,
+    /// which means that there is a cycle of odd length. The direction of edges is ignored.
+    two_sides(self) : [bool]? {
+        n = self.node_count()
+        links = self.both_ways()
+        ends = self.ends
+        side = [-1; n]
+        queue: [i64] = []
+        at = 0
+        for root in 0..n {
+            if side[root] >= 0 { continue }
+            side[root] = 0
+            @queue.push(root)
+            while at < len(queue) {
+                node = queue[at]
+                at += 1
+                for i in links.starts[node]..links.starts[node + 1] {
+                    other = ends[links.ways[i]]
+                    if side[other] < 0 {
+                        side[other] = 1 - side[node]
+                        @queue.push(other)
+                    } else if side[other] == side[node] {
+                        return none
+                    }
+                }
+            }
+        }
+        side.map(it == 1)
+    }
+
+    /// As many pairs of neighbours as possible with no node in two of them, for a graph whose nodes
+    /// fall into two sides (the algorithm of Hopcroft and Karp, in a time proportional to
+    /// `m * sqrt(n)`). The direction of edges is ignored. Fails if the graph has no two sides; see
+    /// `two_sides`.
+    bipartite_matching(self) : Matching! {
+        right = self.two_sides() or fail "graph: the nodes do not fall into two sides"
+        n = self.node_count()
+        links = self.both_ways()
+        ends = self.ends
+        partner = [-1; n]
+        size = 0
+        loop {
+            // Layers of alternating ways that start at the free nodes of the left side.
+            layer = [-1; n]
+            queue: [i64] = []
+            for node in 0..n {
+                if !right[node] && partner[node] < 0 {
+                    layer[node] = 0
+                    @queue.push(node)
+                }
+            }
+            roots = len(queue)
+            open = false
+            at = 0
+            while at < len(queue) {
+                node = queue[at]
+                at += 1
+                for i in links.starts[node]..links.starts[node + 1] {
+                    mate = partner[ends[links.ways[i]]]
+                    if mate < 0 {
+                        open = true
+                    } else if layer[mate] < 0 {
+                        layer[mate] = layer[node] + 1
+                        @queue.push(mate)
+                    }
+                }
+            }
+            if !open { break }
+            // Every root takes a way of its own through the layers, if one is left.
+            cursor = links.starts
+            for root in queue[0..roots] {
+                walk = [root]
+                // The neighbour through which each node of the walk goes on.
+                through = [-1]
+                while len(walk) > 0 {
+                    top = len(walk) - 1
+                    node = walk[top]
+                    if cursor[node] == links.starts[node + 1] {
+                        @walk.truncate(top)
+                        @through.truncate(top)
+                        continue
+                    }
+                    other = ends[links.ways[cursor[node]]]
+                    cursor[node] += 1
+                    mate = partner[other]
+                    if mate < 0 {
+                        through[top] = other
+                        for walk {
+                            partner[it] = through[index]
+                            partner[through[index]] = it
+                        }
+                        size += 1
+                        break
+                    }
+                    if layer[mate] == layer[node] + 1 {
+                        through[top] = other
+                        @walk.push(mate)
+                        @through.push(-1)
+                    }
+                }
+            }
+        }
+        Matching{size, partner}
+    }
+
+    /// The ways out of every node, with those of directed edges against their direction, one list
+    /// behind the other.
+    -both_ways(self) : Links {
+        n = self.node_count()
+        ends = self.ends
+        starts = [0; n + 1]
+        for ends { starts[it + 1] += 1 }
+        for i in 0..n { starts[i + 1] += starts[i] }
+        place = starts
+        ways = [0; len(ends)]
+        for way in 0..len(ends) {
+            // A way leaves the node to which the other way of its edge leads.
+            node = ends[way ^ 1]
+            ways[place[node]] = way
+            place[node] += 1
+        }
+        Links{starts, ways}
+    }
+
+    // --- flows ------------------------------------------------------------------------------------------------
+
+    /// The largest flow from `source` to `sink` when no edge carries more than its weight, in either
+    /// direction for an undirected graph (Dinic's algorithm). The time is proportional to `n^2 * m` at
+    /// worst, and mostly far below. Fails if one of the nodes does not exist, if they are the same, and
+    /// if a weight is negative.
+    max_flow(self, source: i64, sink: i64) : Flow! {
+        ensure self.has(source) && self.has(sink) else {
+            fail "graph: there is no such node"
+        }
+        ensure source != sink else {
+            fail "graph: the source is the sink"
+        }
+        ensure !self.has_negative() else {
+            fail "graph: a weight is negative"
+        }
+        n = self.node_count()
+        links = self.both_ways()
+        starts = links.starts
+        ways = links.ways
+        ends = self.ends
+        // What each way can still carry. What runs along one way can be sent back on the other.
+        room = [0.0; 2 * self.edge_count()]
+        for self.weight {
+            room[2 * index] = it
+            if !self.directed { room[2 * index + 1] = it }
+        }
+        value = 0.0
+        layer = [-1; n]
+        loop {
+            layer = [-1; n]
+            layer[source] = 0
+            queue = [source]
+            at = 0
+            while at < len(queue) {
+                node = queue[at]
+                at += 1
+                for i in starts[node]..starts[node + 1] {
+                    other = ends[ways[i]]
+                    if room[ways[i]] > 0.0 && layer[other] < 0 {
+                        layer[other] = layer[node] + 1
+                        @queue.push(other)
+                    }
+                }
+            }
+            if layer[sink] < 0 { break }
+            cursor = starts
+            walk: [i64] = []
+            node = source
+            loop {
+                if node == sink {
+                    least = INFINITY
+                    for walk { if room[it] < least { least = room[it] } }
+                    value += least
+                    full = -1
+                    for walk {
+                        room[it] -= least
+                        room[it ^ 1] += least
+                        if full < 0 && room[it] <= 0.0 { full = index }
+                    }
+                    // Go on from the first way that is full now.
+                    node = ends[walk[full] ^ 1]
+                    @walk.truncate(full)
+                    continue
+                }
+                if cursor[node] == starts[node + 1] {
+                    // Nothing more gets through this node.
+                    if len(walk) == 0 { break }
+                    layer[node] = -1
+                    way = walk[len(walk) - 1]
+                    @walk.truncate(len(walk) - 1)
+                    node = ends[way ^ 1]
+                    cursor[node] += 1
+                    continue
+                }
+                way = ways[cursor[node]]
+                other = ends[way]
+                if room[way] > 0.0 && layer[other] == layer[node] + 1 {
+                    @walk.push(way)
+                    node = other
+                } else {
+                    cursor[node] += 1
+                }
+            }
+        }
+        through = self.weight
+        for edge in 0..len(through) {
+            through[edge] = if self.directed { room[2 * edge + 1] } else { (room[2 * edge + 1] - room[2 * edge]) / 2.0 }
+        }
+        Flow{value, through, source_side: (0..n).keep(layer[it] >= 0)}
+    }
+}
+
+/// Which edges and nodes hold the graph together.
+WeakPlaces = {
+    edges: [bool]
+    nodes: [bool]
+}
+
+/// Lists of ways, one behind the other: those of node `i` stand from `starts[i]` to `starts[i + 1]`.
+Links = {
+    starts: [i64]
+    ways: [i64]
+}
+
+/// The cycle that is reached by going back from `node` for long enough, in forward order.
+cycle_behind(before: [i64], node: i64) : [i64] {
+    at = node
+    for 0..len(before) { at = before[at] }
+    cycle = [at]
+    other = before[at]
+    while other != at {
+        @cycle.push(other)
+        other = before[other]
+    }
+    cycle.reversed()
+}
+
+// Sets of nodes that are joined step by step: every node points to another one of its set, and one of
+// them, the root, to itself.
+
+/// `n` sets with one node each.
+single_sets(n: i64) : [i64] {
+    parent = [0; n]
+    for i in 0..n { parent[i] = i }
+    parent
+}
+
+root_of(@parent: [i64], node: i64) : i64 {
+    at = node
+    while parent[at] != at {
+        // Halving the path keeps later walks short.
+        parent[at] = parent[parent[at]]
+        at = parent[at]
+    }
+    at
+}
+
+/// Joins the sets of `a` and `b`; `size` holds the size of the set at each root. Were they different?
+join_sets(@parent: [i64], @size: [i64], a: i64, b: i64) : bool {
+    x = root_of(@parent, a)
+    y = root_of(@parent, b)
+    if x == y { return false }
+    if size[x] < size[y] { x, y = y, x }
+    parent[y] = x
+    size[x] += size[y]
+    true
+}
+
+// --- tests ---------------------------------------------------------------------------------------------
+
+/// A graph with the edges `[from, to, weight]`.
+drawn(directed: bool, nodes: i64, edges: [[i64]]) : Graph {
+    g = if directed { Graph.directed(nodes) } else { Graph.undirected(nodes) }
+    for edges { _ = @g.add_edge(it[0], it[1], host.sys_to_float(it[2])) or panic "a malformed edge in a test" }
+    g
+}
+
+test "building a graph" {
+    g = Graph.directed(2)
+    assert_eq(@g.connect(0, 1) or -1, 0)
+    assert_eq(@g.add_node(), 2)
+    assert_eq(@g.add_edge(0, 2, -1.5) or -1, 1)
+    assert_eq(@g.add_edge(0, 1, 7.0) or -1, 2)
+    assert_eq(g.neighbors(0), [1, 2, 1])
+    assert_eq(g.neighbors(1), [])
+    assert_eq(g.neighbors(9), [])
+    assert_eq("{g.node_count()} {g.edge_count()} {g.is_directed()}", "3 3 true")
+    assert_eq((g.edge(1) or Edge{from: 9, to: 9}).weight, -1.5)
+    #assert(g.edge(3) == none && g.edge(-1) == none)
+    #assert_err(@g.connect(0, 3), "graph: there is no such node")
+    #assert_err(@g.connect(-1, 0))
+    #assert_err(@g.add_edge(0, 1, 1.0 / 0.0), "graph: a weight must be finite")
+    #assert_err(@g.add_edge(0, 1, 0.0 / 0.0))
+    assert_eq(g.edge_count(), 3)
+    u = drawn(false, 3, [[0, 1, 1], [2, 1, 1], [1, 1, 1]])
+    assert_eq(u.neighbors(1), [0, 2, 1, 1])
+    assert_eq(Graph.undirected(-3).node_count(), 0)
+}
+
+test "walks" {
+    g = drawn(true, 7, [[0, 1, 1], [0, 2, 1], [1, 3, 1], [2, 3, 1], [3, 4, 1], [4, 0, 1], [5, 6, 1]])
+    assert_eq(g.bfs(0) or [], [0, 1, 2, 3, 4])
+    assert_eq(g.dfs(0) or [], [0, 1, 3, 4, 2])
+    paths = g.hops(0) or panic "node 0 exists"
+    assert_eq(paths.distance(4) or -1.0, 3.0)
+    assert_eq(paths.nodes_to(4) or [], [0, 1, 3, 4])
+    assert_eq(paths.edges_to(4) or [], [0, 2, 4])
+    assert_eq(paths.nodes_to(0) or [], [0])
+    #assert(paths.distance(5) == none && paths.nodes_to(5) == none && paths.edges_to(99) == none)
+    #assert_err(g.bfs(7))
+    #assert_err(g.dfs(-1))
+    #assert_err(g.hops(7), "graph: there is no such node")
+}
+
+test "topological order" {
+    g = drawn(true, 6, [[5, 2, 1], [5, 0, 1], [4, 0, 1], [4, 1, 1], [2, 3, 1], [3, 1, 1]])
+    when g.topological_sort() or panic "a directed graph" {
+        Ordering.Sorted { order } => assert_eq(order, [4, 5, 2, 0, 3, 1])
+        else => assert_eq("cyclic", "sorted")
+    }
+    // The nodes 0 and 4 hang on the cycle, but are not part of it.
+    g = drawn(true, 5, [[0, 1, 1], [1, 2, 1], [2, 3, 1], [3, 1, 1], [3, 4, 1]])
+    when g.topological_sort() or panic "a directed graph" {
+        Ordering.Cyclic { cycle } => {
+            assert_eq(len(cycle), 3)
+            assert_eq(cycle.sorted(), [1, 2, 3])
+            for cycle { #assert(g.neighbors(it).contains(cycle[(index + 1) % 3])) }
+        }
+        else => assert_eq("sorted", "cyclic")
+    }
+    when drawn(true, 1, [[0, 0, 1]]).topological_sort() or panic "a directed graph" {
+        Ordering.Cyclic { cycle } => assert_eq(cycle, [0])
+        else => assert_eq("sorted", "cyclic")
+    }
+    #assert_err(Graph.undirected(2).topological_sort(), "graph: only a directed graph has a topological order")
+}
+
+test "components" {
+    g = drawn(true, 8, [[0, 1, 1], [1, 2, 1], [2, 0, 1], [2, 3, 1], [3, 4, 1], [4, 3, 1], [6, 5, 1]])
+    weak = g.components()
+    assert_eq(weak.part, [0, 0, 0, 0, 0, 1, 1, 2])
+    assert_eq(weak.groups(), [[0, 1, 2, 3, 4], [5, 6], [7]])
+    strong = g.strong_components()
+    assert_eq(strong.count, 5)
+    #assert(strong.part[0] == strong.part[1] && strong.part[1] == strong.part[2] && strong.part[3] == strong.part[4])
+    #assert(strong.part[2] < strong.part[3] && strong.part[6] < strong.part[5])
+    assert_eq(Graph.directed(0).strong_components().count, 0)
+    assert_eq(Graph.undirected(0).components().groups(), [])
+}
+
+test "shortest ways" {
+    edges = [[0, 1, 7], [0, 2, 9], [0, 5, 14], [1, 2, 10], [1, 3, 15], [2, 3, 11], [2, 5, 2], [3, 4, 6], [4, 5, 9]]
+    g = drawn(false, 7, edges)
+    paths = g.dijkstra(0) or panic "no negative weight"
+    assert_eq(paths.distance(4) or -1.0, 20.0)
+    assert_eq(paths.nodes_to(4) or [], [0, 2, 5, 4])
+    assert_eq(paths.edges_to(4) or [], [1, 6, 8])
+    #assert(paths.distance(6) == none)
+    way = g.astar(0, 4, |_node| => 0.0) or panic "there is a way"
+    assert_eq("{way.nodes} {way.length}", "[0, 2, 5, 4] 20")
+    #assert_err(g.astar(0, 6, |_node| => 0.0), "graph: no way leads to the goal")
+    #assert_err(g.astar(0, 7, |_node| => 0.0), "graph: there is no such node")
+    #assert_err(g.dijkstra(7))
+    minus = drawn(true, 2, [[0, 1, -1]])
+    #assert_err(minus.dijkstra(0), "graph: a weight is negative")
+    #assert_err(minus.astar(0, 1, |_node| => 0.0))
+}
+
+test "a guess that is too small, but uneven, still gives the shortest way" {
+    // The guess for node 1 is so high that node 3 is first taken by the longer way.
+    g = drawn(true, 5, [[0, 1, 1], [1, 3, 1], [0, 2, 1], [2, 3, 3], [3, 4, 10]])
+    guess = [0.0, 11.0, 0.0, 0.0, 0.0]
+    way = g.astar(0, 4, |node| => guess[node]) or panic "there is a way"
+    assert_eq("{way.nodes} {way.length}", "[0, 1, 3, 4] 12")
+}
+
+test "negative weights" {
+    g = drawn(true, 5, [[0, 1, 6], [0, 2, 7], [1, 3, 5], [1, 4, -4], [2, 3, -3], [2, 4, 9], [3, 1, -2]])
+    when g.bellman_ford(0) or panic "node 0 exists" {
+        ShortestPaths.Found { paths } => {
+            assert_eq((0..5).map(paths.distance(it) or 99.0), [0.0, 2.0, 7.0, 4.0, -2.0])
+            assert_eq(paths.nodes_to(4) or [], [0, 2, 3, 1, 4])
+        }
+        else => assert_eq("a cycle", "no cycle")
+    }
+    _ = @g.add_edge(4, 2, -4.0) or panic "the nodes exist"
+    when g.bellman_ford(0) or panic "node 0 exists" {
+        ShortestPaths.NegativeCycle { cycle } => {
+            assert_eq(cycle.sorted(), [1, 2, 3, 4])
+            for cycle { #assert(g.neighbors(it).contains(cycle[(index + 1) % 4])) }
+        }
+        else => assert_eq("no cycle", "a cycle")
+    }
+    // A cycle that cannot be reached does no harm.
+    far = drawn(true, 3, [[1, 2, -1], [2, 1, -1]])
+    when far.bellman_ford(0) or panic "node 0 exists" {
+        ShortestPaths.Found { paths } => #assert(paths.distance(1) == none)
+        else => assert_eq("a cycle", "no cycle")
+    }
+    when drawn(false, 2, [[0, 1, -1]]).bellman_ford(0) or panic "node 0 exists" {
+        ShortestPaths.NegativeCycle { cycle } => assert_eq(cycle.sorted(), [0, 1])
+        else => assert_eq("no cycle", "a cycle")
+    }
+    #assert_err(g.bellman_ford(5))
+}
+
+test "all pairs" {
+    g = drawn(true, 5, [[0, 1, 3], [1, 2, -2], [2, 0, 1], [0, 2, 5], [2, 3, 4], [2, 3, 6]])
+    all = g.floyd_warshall() or panic "no negative cycle"
+    assert_eq(all.distance(0, 3) or -1.0, 5.0)
+    assert_eq(all.nodes_between(0, 3) or [], [0, 1, 2, 3])
+    assert_eq(all.nodes_between(3, 3) or [], [3])
+    #assert(all.distance(3, 0) == none && all.nodes_between(0, 4) == none && all.distance(0, 5) == none && all.distance(-1, 0) == none)
+    #assert_err(drawn(true, 2, [[0, 1, 1], [1, 0, -2]]).floyd_warshall(), "graph: there is a cycle of negative length")
+    #assert_err(drawn(false, 1, [[0, 0, -1]]).floyd_warshall())
+}
+
+test "spanning trees" {
+    g = drawn(false, 6, [[0, 1, 4], [1, 2, 8], [2, 0, 4], [2, 3, 7], [3, 1, 1], [4, 5, 2], [5, 4, 2]])
+    tree = g.spanning_tree() or panic "an undirected graph"
+    assert_eq("{tree.edges} {tree.weight}", "[0, 2, 4, 5] 11")
+    #assert_err(Graph.directed(1).spanning_tree(), "graph: a spanning tree needs an undirected graph")
+}
+
+test "bridges and articulation points" {
+    // Two triangles joined by an edge, a double edge, and a tail.
+    g = drawn(false, 9, [[0, 1, 1], [1, 2, 1], [2, 0, 1], [2, 3, 1], [3, 4, 1], [4, 5, 1], [5, 3, 1], [5, 6, 1], [6, 5, 1], [6, 7, 1]])
+    assert_eq(g.bridges() or [], [3, 9])
+    assert_eq(g.articulation_points() or [], [2, 3, 5, 6])
+    #assert_err(Graph.directed(1).bridges())
+    #assert_err(Graph.directed(1).articulation_points())
+}
+
+test "flows" {
+    g = drawn(true, 6, [[0, 1, 16], [0, 2, 13], [1, 2, 10], [2, 1, 4], [1, 3, 12], [3, 2, 9], [2, 4, 14], [4, 3, 7], [3, 5, 20], [4, 5, 4]])
+    flow = g.max_flow(0, 5) or panic "the nodes exist"
+    assert_eq(flow.value, 23.0)
+    assert_eq(flow.source_side, [0, 1, 2, 4])
+    for flow.through { #assert(it >= 0.0 && it <= (g.edge(index) or Edge{from: 0, to: 0}).weight) }
+    u = drawn(false, 4, [[1, 0, 3], [1, 2, 2], [3, 2, 5], [0, 2, 1]])
+    back = u.max_flow(0, 3) or panic "the nodes exist"
+    assert_eq("{back.value} {back.through}", "3 [-2, 2, -3, 1]")
+    assert_eq((u.max_flow(0, 1) or back).value, 4.0)
+    assert_eq((Graph.directed(2).max_flow(0, 1) or back).value, 0.0)
+    #assert_err(u.max_flow(1, 1), "graph: the source is the sink")
+    #assert_err(u.max_flow(0, 4))
+    #assert_err(drawn(true, 2, [[0, 1, -1]]).max_flow(0, 1))
+}
+
+test "matchings" {
+    // The greedy choice 0-3 has to be undone twice.
+    g = drawn(true, 7, [[0, 3, 1], [0, 4, 1], [1, 3, 1], [2, 4, 1], [2, 5, 1]])
+    found = g.bipartite_matching() or panic "two sides"
+    assert_eq(found.size, 3)
+    for found.partner { if it >= 0 { assert_eq(found.partner[it], index) } }
+    assert_eq(found.partner[6], -1)
+    assert_eq(g.two_sides() or [], [false, false, false, true, true, true, false])
+    #assert(drawn(false, 3, [[0, 1, 1], [1, 2, 1], [2, 0, 1]]).two_sides() == none)
+    #assert_err(drawn(false, 1, [[0, 0, 1]]).bipartite_matching(), "graph: the nodes do not fall into two sides")
+}
+
+test "long chains need no deep recursion" {
+    n = 20000
+    line = Graph.undirected(n)
+    ring = Graph.directed(n)
+    for 0..n {
+        if it + 1 < n { _ = @line.connect(it, it + 1) or -1 }
+        _ = @ring.connect(it, (it + 1) % n) or -1
+    }
+    assert_eq(len(line.dfs(0) or []), n)
+    assert_eq(len(line.bridges() or []), n - 1)
+    assert_eq(len(line.articulation_points() or []), n - 2)
+    assert_eq(ring.strong_components().count, 1)
+    assert_eq((line.max_flow(0, n - 1) or Flow{value: 0.0, through: [], source_side: []}).value, 1.0)
+    assert_eq((line.bipartite_matching() or Matching{size: 0, partner: []}).size, n / 2)
+    when ring.topological_sort() or panic "a directed graph" {
+        Ordering.Cyclic { cycle } => assert_eq(len(cycle), n)
+        else => assert_eq("sorted", "cyclic")
+    }
+}

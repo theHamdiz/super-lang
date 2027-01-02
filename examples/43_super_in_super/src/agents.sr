@@ -1,0 +1,530 @@
+//! What an agent asks about Super, over the Model Context Protocol: one JSON-RPC message in each line, or messages
+//! with a `Content-Length`. The answers come from `knowledge/`, from the library and from `examples/`.
+
+use installed
+use parser
+use program
+use sources
+use std.core.str.{byte_len, byte_slice, contains, ends_with, lines, split, starts_with, strip_prefix, to_i64, to_lower, trim, trim_start}
+use std.fmt.json.{json_encode, json_parse, json_pretty}
+use std.io.stdio
+use std.mod.{stdlib_table}
+use std.sys.env.{env_get}
+use std.sys.fs.{fs_cwd, fs_is_dir, fs_is_file, fs_read_str}
+use std.sys.path.{path_is_abs, path_join, path_slashes}
+use std.sys.proc.{proc_run}
+use tree
+
+NL = "\n"
++LANGUAGE = "0.1.0"
+PROTOCOL = "2024-11-05"
+/// An answer has at most so many bytes of text.
+LONGEST = 25000
+FEATURES = embed "knowledge/features.md"
+SHEETS = embed "knowledge/cheatsheets.md"
+ALGORITHMS = embed "knowledge/algorithms.md"
+EXAMPLES = embed "knowledge/examples.md"
+TOOLS = embed "knowledge/tools.json"
+PROMPTS = embed "knowledge/prompts.json"
+TEMPLATES = embed "knowledge/templates.json"
+COMMANDS = embed "knowledge/commands.json"
+OVERVIEW = embed "knowledge/overview.json"
+HELLO = "Super language knowledge MCP. Prefer super_search, then get_* tools for detail. Use super_list_stdlib / super_get_stdlib for import paths and live source when SUPER_STDLIB is available."
+VENDORS = [
+    "pods/claude", "pods/deepseek", "pods/elevenlabs", "pods/gemini", "pods/openai", "pods/openrouter", "pods/seedance", "pods/supabase",
+    "pods/neon", "pods/cockroachdb", "pods/mariadb", "pods/meilisearch"
+]
+
+Entry = {
+    id: str = ""
+    title: str = ""
+    category: str = ""
+    summary: str = ""
+    /// Where an example is, and what kind of program it is.
+    path: str = ""
+    kind: str = ""
+    /// The source of an example or an algorithm.
+    file: str = ""
+    marks: [str] = []
+    body: str = ""
+}
+
+Module = {
+    path: str
+    layer: str
+    summary: str
+}
+
+/// Reads entries that begin with a comment of `name: value` lines; what follows it is the text.
+entries_in(text: str) : [Entry] {
+    found: [Entry] = []
+    for part in split(NL + text, "\n<!--\n").skip(1) {
+        halves = split(part, "-->\n")
+        entry = Entry{body: halves.skip(1).join("-->\n")}
+        for line in lines(halves[0]) {
+            at = host.sys_byte_find(line, ": ", 0)
+            if at < 0 { continue }
+            value = byte_slice(line, at + 2, byte_len(line))
+            when byte_slice(line, 0, at) {
+                "id" => { entry.id = value }
+                "title" => { entry.title = value }
+                "category" => { entry.category = value }
+                "summary" => { entry.summary = value }
+                "path" => { entry.path = value }
+                "kind" => { entry.kind = value }
+                "file" => { entry.file = value }
+                else => { entry.marks = split(value, "; ") }
+            }
+        }
+        // All entries but the last end before a comment.
+        if entry.body != "" && !ends_with(entry.body, NL) { entry.body += NL }
+        @found.push(entry)
+    }
+    found
+}
+
++modules() : [Module] {
+    table = stdlib_table()
+    (0..len(table) / 3).map(Module{path: table[3 * it], layer: table[3 * it + 1], summary: table[3 * it + 2]})
+}
+
+layers() : [str] => modules().map(it.layer).unique()
+
+is_match(text: str, query: str) : bool {
+    low = to_lower(text)
+    split(to_lower(trim(query)), " ").all(contains(low, it))
+}
+
+called(entries: [Entry], id: str) : Entry? {
+    entries.find(it.id == id || to_lower(it.title) == to_lower(id) || it.path != "" && (it.path == id || it.path == "examples/{id}"))
+}
+
+/// `text` if it is not too long, and otherwise its beginning and `note`.
+shortened(text: str, most: i64, note: str) : str {
+    if byte_len(text) <= most { return text }
+    end = most
+    while (host.sys_byte_at(text, end) & 192) == 128 { end -= 1 }
+    "{byte_slice(text, 0, end)}\n\n… {note}"
+}
+
+// --- answers ------------------------------------------------------------------------------------------------
+
+answer(data: _, text: str) : _ {
+    shown = shortened(text, LONGEST, "truncated. Narrow the query or raise offset/limit.")
+    if shown != text { data.truncated = true }
+    {content: [{type: "text", text: shown}], structuredContent: data, isError: false}
+}
+
+refusal(why: str) : _ => {content: [{type: "text", text: "Error: {why}"}], isError: true}
+
+/// The part of `rows` that `params` ask for, and what there is to know about it.
+page(rows: _, name: str, params: _, usual: i64, most: i64) : _ {
+    offset = params.offset or 0
+    if offset < 0 { offset = 0 }
+    limit = params.limit or usual
+    limit = limit < 1 ? 1 : limit > most ? most : limit
+    shown = rows.skip(offset).take(limit)
+    more = offset + limit < len(rows)
+    {
+        "total": len(rows), "offset": offset, "limit": limit, "has_more": more, "next_offset": more ? offset + len(shown) : offset
+        [name]: shown
+    }
+}
+
+/// A page of entries as `- \`id\` — summary` below a title.
+listed(title: str, entries: [Entry], name: str, params: _, usual: i64) : _ {
+    of_kind = name == "examples"
+    wanted = of_kind ? params.kind : params.category
+    kept = wanted == none ? entries : entries.keep((of_kind ? it.kind : it.category) == wanted)
+    rows = kept.map(row_of(it))
+    data = page(rows, name, params, usual, 50)
+    // Only features say how many there can be.
+    if name != "features" { data = without(data, "limit") }
+    marks = data[name].map(|row| => row.path == none ? "- `{row.id}` — {row.summary}" : "- `{row.id}` ({row.path}) — {row.summary}")
+    answer(data, "# {title}\n\n{marks.join(NL)}")
+}
+
+row_of(entry: Entry) : _ {
+    if entry.path != "" {
+        return {"id": entry.id, "title": entry.title, "path": entry.path, "kind": entry.kind, "summary": entry.summary}
+    }
+    {"id": entry.id, "title": entry.title, "category": entry.category, "summary": entry.summary}
+}
+
+without(data: _, key: str) : _ {
+    kept = {}
+    for data.keys() { if it != key { kept[it] = data[it] } }
+    kept
+}
+
+overview() : _ {
+    data = json_parse(OVERVIEW) or err { panic err }
+    data["counts"] = {
+        features: len(entries_in(FEATURES)), algorithms: len(entries_in(ALGORITHMS)), examples: len(entries_in(EXAMPLES))
+        stdlib_modules: len(modules()), cheatsheets: len(entries_in(SHEETS))
+    }
+    data["layers"] = layers()
+    data
+}
+
+told_overview() : _ {
+    data = overview()
+    counts = data.counts
+    first = "# Super {LANGUAGE}\n\nMCP: `super mcp` (stdio). Catalog: {counts.features} features, {counts.algorithms} algorithms, "
+    advice = data.how_to_use.map("- {it}").join(NL)
+    answer(data, first + "{counts.examples} examples, {counts.stdlib_modules} stdlib modules.\n\n{advice}")
+}
+
+search(params: _) : _ {
+    query = params.query or ""
+    if trim(query) == "" { return refusal("query is required (1–200 chars)") }
+    if byte_len(query) > 200 { return refusal("query must be ≤ 200 characters") }
+    kind = params.kind or "all"
+    hits = []
+    for group in [["feature", entries_in(FEATURES)], ["algorithm", entries_in(ALGORITHMS)], ["example", entries_in(EXAMPLES)]] {
+        if kind != "all" && kind != group[0] { continue }
+        for entry in group[1] {
+            if !is_match(searched(entry, group[0]), query) { continue }
+            hit = {"kind": group[0], "id": entry.id, "title": entry.title, "summary": entry.summary}
+            if entry.path != "" { hit.path = entry.path }
+            @hits.push(hit)
+        }
+    }
+    if kind == "all" || kind == "stdlib" {
+        for modules() {
+            if !is_match("{it.path} {it.layer} {it.summary}", query) { continue }
+            @hits.push({kind: "stdlib", id: it.path, title: "std.{it.path}", summary: it.summary, layer: it.layer})
+        }
+    }
+    data = page(hits, "hits", params, 20, 50)
+    data["query"] = query
+    data["kind"] = kind
+    if params.response_format == "json" { return answer(data, json_pretty(json_encode(data), 2) or "") }
+    rows = data.hits.map("- **{it.kind}** `{it.id}` — {it.summary}")
+    if data.has_more { @rows.push("\nMore results: pass offset={data.offset + data.limit} limit={data.limit}") }
+    answer(data, (["# Search: {query} ({len(hits)} hits)\n"] + rows).join(NL))
+}
+
+/// `path` from the root of the file system. Of a copy in the compiler, as it is.
+whole_path(path: str) : str {
+    if path_is_abs(path) || !fs_is_dir(path) { return path }
+    path_slashes(path_join(fs_cwd() or "", path))
+}
+
+/// The text in which words are searched.
+searched(entry: Entry, kind: str) : str {
+    marks = entry.marks.join(" ")
+    when kind {
+        "feature" => "{entry.id} {entry.title} {entry.category} {entry.summary} {entry.body} {marks}"
+        "algorithm" => "{entry.id} {entry.title} {entry.category} {entry.summary} {marks}"
+        else => "{entry.id} {entry.title} {entry.path} {entry.kind} {entry.summary} {marks} {source_of(entry)}"
+    }
+}
+
+/// The source of a module, and the names that it exports.
+detail(path: str, with_source: bool, most: i64) : _? {
+    name = trim(path)
+    name = starts_with(name, "std.") ? byte_slice(name, 4, byte_len(name)) : name
+    module = modules().find(it.path == name) or return none
+    file = replace_dots(name) + ".sr"
+    source = text_at(path_join(library_root(), file)) or return none
+    exports: [str] = []
+    for line in lines(source) {
+        line = trim_start(line)
+        if !starts_with(line, "+") { continue }
+        end = 1
+        while is_of_name(host.sys_byte_at(line, end)) { end += 1 }
+        export = byte_slice(line, 1, end)
+        if export != "" && !exports.contains(export) { @exports.push(export) }
+    }
+    found = {
+        "path": "std.{name}", "import": "use std.{name}", "layer": module.layer, "summary": module.summary, "file": file
+        "exports": exports, "export_count": len(exports)
+    }
+    if with_source { found.source = shortened(source, most, "source shortened; open the .sr file for the rest.") }
+    found
+}
+
+replace_dots(name: str) : str => split(name, ".").join("/")
+
+is_of_name(c: i64) : bool => c >= 48 && c <= 57 || c >= 65 && c <= 90 || c == 95 || c >= 97 && c <= 122
+
+told_modules(params: _) : _ {
+    if params.coverage == true {
+        by_layer = {}
+        for layer in layers() { by_layer[layer] = modules().keep(it.layer == layer).map({path: it.path, summary: it.summary}) }
+        data = {
+            "version": LANGUAGE, "module_count": len(modules()), "layers": layers(), "by_layer": by_layer
+            "stdlib_root": whole_path(library_root()), "vendor_pods": VENDORS
+        }
+        names = layers().join(", ")
+        return answer(data, "# Stdlib coverage\n\n{len(modules())} modules. Layers: {names}.\n")
+    }
+    layer = params.layer
+    kept = layer == none ? modules() : modules().keep(it.layer == layer)
+    rows = kept.map({path: it.path, layer: it.layer, summary: it.summary, import: "use std.{it.path}"})
+    data = without(page(rows, "modules", params, 50, 100), "limit")
+    answer(data, "# Stdlib modules\n\n" + data.modules.map("- `std.{it.path}` — {it.summary}").join(NL))
+}
+
+told_module(params: _) : _ {
+    path = params.path or return refusal("path is required (e.g. net.http)")
+    most = params.max_source_chars or 8000
+    most = most < 500 ? 500 : most > 20000 ? 20000 : most
+    data = detail(path, params.include_source or true, most) or return refusal("Unknown stdlib module `{path}`.")
+    text = "# {data.path}\n\nLayer: **{data.layer}**\n\n{data.summary}\n\nImport: `{data.import}`\n"
+    source = data.source
+    if source != none { text += "\n## Source excerpt\n\n```super\n{source}\n```\n" }
+    answer(data, text)
+}
+
+/// What the prover says. It is a part of `super`, which `$SUPER_BIN` names if it is not on the path.
+verified(params: _) : _ {
+    path = params.path or "."
+    args = ["verify", path, "--json", "--solver", params.solver or "auto"]
+    if params.locked_laws == true { @args.push("--locked-laws") }
+    if params.require_proved == true { @args.push("--require-proved") }
+    done = proc_run(env_get("SUPER_BIN") or "super", args) or err { return refusal("{err}") }
+    report = trim(done.stdout)
+    if !starts_with(report, "\{") { return refusal(trim(done.stderr)) }
+    data = json_parse(report) or {raw: report}
+    shown = "```json\n{report}\n```"
+    answer(data, params.json == false ? "Verification finished. See structuredContent for details.\n\n{shown}" : shown)
+}
+
+/// What the tool `name` answers.
+told(name: str, params: _) : _ {
+    when name {
+        "super_overview" => told_overview()
+        "super_search" => search(params)
+        "super_list_features" => listed("Features", entries_in(FEATURES), "features", params, 30)
+        "super_list_algorithms" => listed("Algorithms", entries_in(ALGORITHMS), "algorithms", params, 30)
+        "super_list_examples" => listed("Examples", entries_in(EXAMPLES), "examples", params, 40)
+        "super_get_feature" | "super_get_algorithm" | "super_get_example" => told_entry(name, params.id)
+        "super_list_stdlib" => told_modules(params)
+        "super_get_stdlib" => told_module(params)
+        "super_cheatsheet" => {
+            id = params.id or "syntax"
+            sheet = called(entries_in(SHEETS), id) or return refusal("Unknown cheatsheet `{id}`. Try: syntax, imports, cli, types.")
+            answer({"id": sheet.id, "title": sheet.title, "body_md": sheet.body}, sheet.body)
+        }
+        "super_cli_help" => {
+            commands = json_parse(COMMANDS) or err { panic err }
+            answer({"commands": commands}, "# Super CLI\n\nUse `super mcp` for this server; `super lsp` for editor IntelliSense.\n")
+        }
+        "super_verify" => verified(params)
+        else => {
+            names = (json_parse(TOOLS) or err { panic err }).map(it.name).join(", ")
+            refusal("Unknown tool `{name}`. Available: {names}")
+        }
+    }
+}
+
+told_entry(name: str, id: str?) : _ {
+    if id == none { return refusal("id is required") }
+    when name {
+        "super_get_feature" => {
+            entry = called(entries_in(FEATURES), id) or return refusal("Unknown feature `{id}`. Call super_list_features or super_search.")
+            data = row_of(entry)
+            data["tags"] = entry.marks
+            data["body_md"] = entry.body
+            answer(data, entry.body)
+        }
+        "super_get_algorithm" => {
+            entry = called(entries_in(ALGORITHMS), id) or return refusal("Unknown algorithm `{id}`.")
+            code = source_of(entry)
+            data = row_of(entry)
+            data["tags"] = entry.marks
+            data["code"] = code
+            answer(data, shown_algorithm(entry, code))
+        }
+        else => {
+            entry = called(entries_in(EXAMPLES), id) or return refusal("Unknown example `{id}`.")
+            source = source_of(entry)
+            data = row_of(entry)
+            data["highlights"] = entry.marks
+            data["source"] = source
+            first = "# {entry.title}\n\nPath: `{entry.path}`\n\n{entry.summary}\n\nHighlights: " + entry.marks.join(", ") + "\n\n"
+            answer(data, first + "```super\n{source}\n```\n")
+        }
+    }
+}
+
+shown_algorithm(entry: Entry, code: str) : str => "# {entry.title}\n\n{entry.summary}\n\n```super\n{code}\n```\n"
+
+source_of(entry: Entry) : str => SOURCES[entry.file] or "// {entry.file} is not in this program."
+
+// --- resources and prompts ------------------------------------------------------------------------------------
+
+resources() : _ {
+    markdown = "text/markdown"
+    found = [
+        {uri: "super://overview", name: "Super overview", mimeType: "application/json", description: "Language version and catalog counts"},
+        {
+            uri: "super://laws", name: "Active Pod #law contracts", mimeType: "application/json"
+            description: "Lists #law items discovered under the current working directory Pod"
+        }
+    ]
+    for group in [["feature", entries_in(FEATURES)], ["algorithm", entries_in(ALGORITHMS)], ["example", entries_in(EXAMPLES)]] {
+        for group[1] { @found.push({uri: "super://{group[0]}/{it.id}", name: it.title, mimeType: markdown, description: it.summary}) }
+    }
+    for modules() { @found.push({uri: "super://stdlib/{it.path}", name: "std.{it.path}", mimeType: markdown, description: it.summary}) }
+    found
+}
+
+resource(uri: str) : _! {
+    kind = "text/markdown"
+    name = split(strip_prefix(uri, "super://"), "/")[0]
+    id = split(uri, "/").skip(3).join("/")
+    text = ""
+    when name {
+        "overview" => { text = json_pretty(json_encode(overview()), 2) or "" }
+        "laws" => { text = json_pretty(json_encode(laws_here()), 2) or "" }
+        "feature" => { text = (called(entries_in(FEATURES), id) or fail "Unknown feature resource `{uri}`").body }
+        "algorithm" => {
+            entry = called(entries_in(ALGORITHMS), id) or fail "Unknown algorithm resource `{uri}`"
+            text = shown_algorithm(entry, source_of(entry))
+        }
+        "example" => {
+            entry = called(entries_in(EXAMPLES), id) or fail "Unknown example resource `{uri}`"
+            text = "# {entry.title}\n\n`{entry.path}`\n\n{entry.summary}\n\n```super\n{source_of(entry)}\n```\n"
+        }
+        "stdlib" => { text = json_pretty(json_encode(detail(id, true, 12000) or fail "Unknown stdlib resource `{uri}`"), 2) or "" }
+        else => { fail "Unknown resource `{uri}`" }
+    }
+    if ["overview", "laws", "stdlib"].contains(name) { kind = "application/json" }
+    {contents: [{uri, mimeType: kind, text}]}
+}
+
+/// The laws and proofs of the Pod in the current directory.
+laws_here() : _ {
+    here = path_slashes(fs_cwd() or ".")
+    entry = ["src/main.sr", "src/lib.sr", "main.sr", "lib.sr"].map(path_join(here, it)).find(fs_is_file(it)) or return {laws: [], note: "no Pod entry in cwd"}
+    laws, proofs = [], []
+    program = Program{library: library_root()}
+    _ = @program.load(entry)
+    for unit in program.units {
+        if starts_with(unit.path, program.library + "/") { continue }
+        for part in unit.module.items {
+            when part {
+                Item.Fn { item } => {
+                    law = item.attributes.find(it.name == "law")
+                    if law != none { @laws.push({name: item.name, description: law.args.first() or ""}) }
+                    proof = item.attributes.find(it.name == "proof")
+                    if proof != none { @proofs.push({name: item.name, law: proof.args.first() or ""}) }
+                }
+                else => {}
+            }
+        }
+    }
+    {entry, laws, proofs}
+}
+
+PROMPT_LEARN = "You are learning Super {LANGUAGE}. Call super_overview, then super_cheatsheet id=syntax, then super_search for topics related to: "
+PROMPT_LEARN_END = ". Prefer super_get_feature and super_get_example for details. Write idiomatic .sr with test blocks. When changing behavior under `#law` contracts, put proofs in `*.proof.sr`, never edit `*.law.sr`, and run `super_verify` (or `super verify`) before finishing."
+PROMPT_WRITE_END = "\nUse UFCS, inferred literals, optionals/errors with `or`, and include a `test` block. Consult super_search / super_get_algorithm / super_get_stdlib as needed.\nLaw-guarded workflow: human-locked invariants live in `*.law.sr` (`#law`); AI proofs/lemmas go in `*.proof.sr` (`#proof`). Never modify `#law` bodies in CI (`--locked-laws`). After implementing, call `super_verify` and heal from E0502 counterexamples."
+PROMPT_EXPLORE_END = "`. Use super_list_stdlib (coverage or layer filter) and super_get_stdlib with include_source=true. Summarize public exports and show a minimal usage snippet."
+
+prompt(name: str, args: _) : _! {
+    description, text = "", ""
+    when name {
+        "learn-super" => { description, text = "Learn Super", PROMPT_LEARN + (args.goal or "general language mastery") + PROMPT_LEARN_END }
+        "write-super" => {
+            task = args.task or fail "argument `task` is required"
+            description, text = "Write Super", "Write idiomatic Super {LANGUAGE} for: {task}{PROMPT_WRITE_END}"
+        }
+        "explore-stdlib" => {
+            target = args.layer_or_path or fail "argument `layer_or_path` is required"
+            description, text = "Explore stdlib", "Explore Super stdlib target `{target}{PROMPT_EXPLORE_END}"
+        }
+        else => { fail "Unknown prompt `{name}`" }
+    }
+    {description, messages: [{role: "user", content: {type: "text", text}}]}
+}
+
+// --- messages -------------------------------------------------------------------------------------------------
+
++reply(id: _, result: _) : str => json_encode(id == none ? {jsonrpc: "2.0", result} : {jsonrpc: "2.0", id, result})
+
++complaint(id: _, code: i64, message: str) : str {
+    error = {code, message}
+    json_encode(id == none ? {jsonrpc: "2.0", error} : {jsonrpc: "2.0", id, error})
+}
+
+/// What to answer to a message, if anything.
++replied(message: str) : str? {
+    request = json_parse(message) or return complaint(none, -32700, "Parse error")
+    method = request.method
+    if method == none { return complaint(none, -32700, "Parse error") }
+    id, params = request.id, request.params or {}
+    when method {
+        "initialize" => reply(id, {
+            protocolVersion: PROTOCOL, instructions: HELLO, serverInfo: {name: "super-mcp", version: LANGUAGE}
+            capabilities: {tools: {listChanged: false}, resources: {subscribe: false, listChanged: false}, prompts: {listChanged: false}}
+        })
+        "ping" => reply(id, {})
+        "shutdown" => "\{\"jsonrpc\":\"2.0\",\"id\":{json_encode(id)},\"result\":null}"
+        "tools/list" => reply(id, {tools: json_parse(TOOLS) or err { panic err }})
+        "tools/call" => reply(id, told(params.name or "", params.arguments or {}))
+        "resources/list" => reply(id, {resources: resources()})
+        "resources/templates/list" => reply(id, {resourceTemplates: json_parse(TEMPLATES) or err { panic err }})
+        "resources/read" => reply(id, resource(params.uri or "") or err { return complaint(id, -32602, "{err}") })
+        "prompts/list" => reply(id, {prompts: json_parse(PROMPTS) or err { panic err }})
+        "prompts/get" => reply(id, prompt(params.name or "", params.arguments or {}) or err { return complaint(id, -32602, "{err}") })
+        "notifications/initialized" | "initialized" | "exit" => none
+        else => id == none ? none : complaint(id, -32601, "Method not found: {method}")
+    }
+}
+
+/// Answers messages from the input until it ends or one says `exit`.
++serve_agents() : i64 {
+    while true {
+        line = trim(stdin.read_line() or return 0)
+        if line == "" { continue }
+        size = length_in(line)
+        message = line
+        if size != none {
+            // The other headers do not matter.
+            while true { if trim(stdin.read_line() or return 0) == "" { break } }
+            message = exactly(size) or return 0
+        }
+        answered = replied(message)
+        if answered != none {
+            _ = stdout.write_str(size == none ? answered + NL : "Content-Length: {byte_len(answered)}\r\n\r\n{answered}")
+            _ = stdout.flush()
+        }
+        if contains(message, "\"exit\"") && is_exit(message) { return 0 }
+    }
+}
+
+is_exit(message: str) : bool {
+    request = json_parse(message) or return false
+    request.method == "exit"
+}
+
+/// The next message behind a header `Content-Length: N`, or none at the end of the input.
++next_message() : str? {
+    size = -1
+    while true {
+        line = trim(stdin.read_line() or return none)
+        if line == "" && size >= 0 { return exactly(size) }
+        size = length_in(line) or size
+    }
+}
+
+/// The number in a line `Content-Length: 12`.
+length_in(line: str) : i64? {
+    if !starts_with(to_lower(line), "content-length:") { return none }
+    to_i64(trim(split(line, ":")[1])) or none
+}
+
+/// The next `size` bytes of the input.
+exactly(size: i64) : str? {
+    text = ""
+    while byte_len(text) < size {
+        more = stdin.read(size - byte_len(text) > 65536 ? 65536 : size - byte_len(text)) or return none
+        if more == "" { return none }
+        text += more
+    }
+    text
+}

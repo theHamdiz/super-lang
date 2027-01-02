@@ -1,0 +1,142 @@
+//! `xs = arr_set(xs, i, x)` for a list whose elements have no tags is `xs[i] = x`: nothing sees the list in between.
+
+use checker
+use lending.{Lender}
+use pipes.{loop_for}
+use program
+use rewrite
+use tree
+use walk
+
+/// The program with such calls replaced.
++with_places(program: Program, notes: Notes) : Program {
+    found = program
+    for id in 0..len(program.functions) {
+        pass = Places{lender: Lender{program, notes, untyped: {}, id}}
+        body = @pass.body(program.functions[id].item.body)
+        if pass.has_changed { found.functions[id].item.body = body }
+    }
+    found
+}
+
+SETTER = "arr_set"
+
+Places: Rewrite = {
+    lender: Lender
+    has_changed: bool = false
+
+    /// What is held by a function that is a value stays as it is.
+    expr(@self, expr: Expr) : Expr {
+        when expr.kind {
+            ExprKind.Lambda { params: _, result: _, body: _ } => expr
+            ExprKind.Spawn { value: _ } => expr
+            ExprKind.Method { base: _, name: _, args: _ } => {
+                loop_code = loop_for(self.lender, expr) or return @self.inside(expr)
+                self.has_changed = true
+                @self.inside(loop_code)
+            }
+            else => @self.inside(expr)
+        }
+    }
+
+    /// The last statement of a block gives its value, which stays the same.
+    block(@self, block: Block) : Block {
+        found = block
+        found.stmts = @self.stmts(block.stmts)
+        if len(block.stmts) == 0 { return found }
+        last = block.stmts[len(block.stmts) - 1]
+        if self.set_by(last) == none { return found }
+        value = when last.kind {
+            StmtKind.Value { value } => given_by(target_of(value) or value)
+            else => Expr{kind: ExprKind.Absent, lo: last.lo, hi: last.lo}
+        }
+        @found.stmts.push(Stmt{kind: StmtKind.Value(value), lo: last.lo, hi: last.lo})
+        found
+    }
+
+    stmt(@self, stmt: Stmt) : _ {
+        set = self.set_by(stmt)
+        if set == none { return [@self.within(stmt)] }
+        self.has_changed = true
+        [Stmt{kind: StmtKind.Value(@self.expr(set)), lo: stmt.lo, hi: stmt.hi}]
+    }
+
+    /// The assignment to an element that does the same as `stmt`.
+    set_by(self, stmt: Stmt) : Expr? {
+        when stmt.kind {
+            StmtKind.Bind { binding } => {
+                if binding.type != none || !self.is_variable(binding.name) { return none }
+                self.set_in(Expr{kind: ExprKind.Name(binding.name), lo: binding.lo, hi: binding.hi}, binding.value)
+            }
+            StmtKind.Value { value } => {
+                target = target_of(value) or return none
+                when value.kind {
+                    ExprKind.Assign { op: _, place: _, value: next } => self.set_in(target, next)
+                    else => none
+                }
+            }
+            else => none
+        }
+    }
+
+    /// Is it surely no value of the module, and no parameter that the caller keeps?
+    is_variable(self, name: str) : bool {
+        entry = self.lender.program.functions[self.lender.id]
+        if entry.item.params.any(it.name == name) { return entry.item.params.any(it.name == name && it.changes) }
+        when self.lender.program.named(entry.unit, name) {
+            Meaning.Value { id: _ } => false
+            else => true
+        }
+    }
+
+    set_in(self, target: Expr, value: Expr) : Expr? {
+        when value.kind {
+            ExprKind.Call { callee, args, fill } => {
+                if fill || len(args) != 3 || variable(callee) != SETTER || !same_place(target, args[0]) { return none }
+                if !self.is_setter(self.lender.function_called(value, callee)) || !self.is_plain(target, args) { return none }
+                // Does the list or the new element take another shape on its way?
+                keys = [place_key(value), "=" + place_key(target), place_key(args[0]), place_key(args[2])]
+                if keys.any(self.lender.is_asked(it)) { return none }
+                Expr{kind: ExprKind.Assign("=", Expr{kind: ExprKind.Index(args[0], args[1]), lo: value.lo, hi: value.lo}, args[2]), lo: value.lo, hi: value.hi}
+            }
+            else => none
+        }
+    }
+
+    /// Is it the function of the library?
+    is_setter(self, id: i64) : bool {
+        if id < 0 { return false }
+        when self.lender.program.functions[id].item.body {
+            Body.Value { value } => {
+                when value.kind {
+                    ExprKind.Method { base, name, args } => variable(base) == "host" && name == "sys_arr_set" && len(args) == 3
+                    else => false
+                }
+            }
+            else => false
+        }
+    }
+
+    /// Do the elements and the new one have the same kind, with nothing else that happens on the way?
+    is_plain(self, target: Expr, args: _) : bool {
+        name = root(target)
+        if path_of(target) == "" || changes(args[1]) || changes(args[2]) { return false }
+        if self.lender.may_change(name) && (has_call(args[1]) || has_call(args[2])) { return false }
+        kinds = self.lender.kinds()
+        kind = kinds[place_key(args[2])] or UNKNOWN
+        when kinds[place_key(args[0])] or UNKNOWN {
+            WHOLES => kind == WHOLE
+            FRACTIONS => kind == FRACTION
+            TRUTHS => kind == BOOL
+            // Small numbers that nothing has tested take the long way.
+            else => kind >= 0 && it == ROWS - kind
+        }
+    }
+}
+
+target_of(value: Expr) : Expr? {
+    when value.kind {
+        ExprKind.Assign { op, place, value: _ } => op == "=" ? place : none
+        else => none
+    }
+}

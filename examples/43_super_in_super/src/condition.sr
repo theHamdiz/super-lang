@@ -1,0 +1,147 @@
+//! `#cfg(…)`: which items a program for this machine has.
+
+use std.core.str.{byte_at, byte_find, byte_len, byte_slice, ends_with, split, starts_with}
+use lexer
+
+/// The machine that a program is for.
++Target = {
+    os: str
+    arch: str
+    /// The features that are switched on, by name.
+    features: _ = {}
+
+    /// The one that the compiler runs on: the C compiler that it calls builds for that one.
+    here() : Target => Target{os: host.sys_os_name(), arch: host.sys_arch_name()}
+
+    family(self) : str => self.os == "windows" ? "windows" : "unix"
+}
+
+/// Does `condition` hold for `target`? Fails with what is wrong with it.
++holds(condition: str, target: Target) : bool! {
+    text = trim_ascii(condition)
+    ensure text != "" else { fail "empty #cfg predicate" }
+    for combinator in ["all", "any", "not"] {
+        if !starts_with(text, combinator + "(") || !ends_with(text, ")") { continue }
+        parts = parts_of(byte_slice(text, 4, byte_len(text) - 1)) or err { fail err }
+        if combinator == "not" {
+            ensure len(parts) == 1 else { fail "not(...) accepts exactly one predicate" }
+            inner = holds(parts[0], target) or err { fail err }
+            return !inner
+        }
+        // The rest is not looked at once the answer is there.
+        for part in parts {
+            fits = holds(part, target) or err { fail err }
+            if fits != (combinator == "all") { return fits }
+        }
+        return combinator == "all"
+    }
+    if text == "unix" || text == "windows" { return target.family() == text }
+    if text == "test" { return false }
+    at = byte_find(text, "=")
+    ensure at >= 0 else { fail "unknown #cfg predicate `{text}`" }
+    key = trim_ascii(byte_slice(text, 0, at))
+    value = trim_ascii(byte_slice(text, at + 1, byte_len(text)))
+    if byte_len(value) > 1 && starts_with(value, "\"") && ends_with(value, "\"") { value = byte_slice(value, 1, byte_len(value) - 1) }
+    ensure value != "" else { fail "#cfg `{key}` requires a non-empty value" }
+    if key == "target_os" { return target.os == value }
+    if key == "target_arch" { return target.arch == value }
+    if key == "target_family" { return target.family() == value }
+    if key == "feature" { return target.features.has(value) }
+    fail "unknown #cfg key `{key}`"
+}
+
+/// The features that `text`, a `Pod.toml`, switches on by itself. None if one of them does not exist.
++features_of(text: str) : _ {
+    known = {}
+    inside = false
+    entry = ""
+    for line in split(text, "\n") {
+        line = trim_ascii(without_comment(line))
+        if entry == "" && starts_with(line, "[") {
+            inside = line == "[features]"
+            continue
+        }
+        if !inside || line == "" { continue }
+        entry += line
+        if !ends_with(entry, "]") { continue }
+        at = byte_find(entry, "=")
+        if at >= 0 { known[unquoted(byte_slice(entry, 0, at))] = names_in_list(byte_slice(entry, at + 1, byte_len(entry))) }
+        entry = ""
+    }
+    found = {}
+    open = known["default"] or []
+    while len(open) > 0 {
+        name = @open.pop()
+        if name != "default" && !known.has(name) { return {} }
+        if found.has(name) { continue }
+        found[name] = true
+        @open.extend(known[name])
+    }
+    @found.remove("default")
+    found
+}
+
+without_comment(line: str) : str {
+    quoted = false
+    for 0..byte_len(line) {
+        c = byte_at(line, it)
+        if c == 34 { quoted = !quoted }
+        if c == 35 && !quoted { return byte_slice(line, 0, it) }
+    }
+    line
+}
+
+unquoted(name: str) : str {
+    text = trim_ascii(name)
+    byte_len(text) > 1 && (starts_with(text, "\"") || starts_with(text, "'")) ? byte_slice(text, 1, byte_len(text) - 1) : text
+}
+
+/// The names in `["a", "b"]`.
+names_in_list(text: str) : _ {
+    list = trim_ascii(text)
+    names = []
+    for split(byte_slice(list, 1, byte_len(list) - 1), ",") { if trim_ascii(it) != "" { @names.push(unquoted(it)) } }
+    names
+}
+
+/// What the commas outside of brackets and quotes separate.
+parts_of(text: str) : _! {
+    parts = []
+    depth, start = 0, 0
+    quoted = false
+    for 0..(byte_len(text) + 1) {
+        last = it == byte_len(text)
+        c = last ? 44 : byte_at(text, it)
+        if c == 34 { quoted = !quoted }
+        if quoted && !last { continue }
+        if c == 40 { depth += 1 }
+        if c == 41 { depth -= 1 }
+        ensure depth >= 0 && !(last && (quoted || depth > 0)) else { fail "unbalanced #cfg predicate" }
+        if c != 44 || depth > 0 { continue }
+        part = trim_ascii(byte_slice(text, start, it))
+        ensure part != "" else { fail "empty predicate in #cfg combinator" }
+        @parts.push(part)
+        start = it + 1
+    }
+    parts
+}
+
+test "features of a package" {
+    pod = "[pod]\nname = \"a\"\n\n[features] # all\ndefault = [\"text\", 'more']\ntext = []\nbinary = []\n\"more\" = [\n  \"deep\", # last\n]\ndeep = [\"text\"]\n[build]\ndefault = [\"binary\"]\n"
+    names = features_of(pod).keys()
+    @names.sort()
+    assert_eq(names, ["deep", "more", "text"])
+    assert_eq(len(features_of("[features]\ndefault = [\"nowhere\"]\n")), 0)
+    assert_eq(len(features_of("[pod]\nname = \"a\"\n")), 0)
+    #assert(holds("feature = \"deep\"", Target{os: "linux", arch: "x86_64", features: features_of(pod)}) or false)
+}
+
+test "conditions about the target" {
+    linux = Target{os: "linux", arch: "x86_64"}
+    windows = Target{os: "windows", arch: "aarch64"}
+    for ["unix", "target_os = \"linux\"", "not(windows)", "any(test, target_arch=\"x86_64\")", "all(unix, not(target_os = \"macos\"))", "all(not(any(windows, test)), target_family = \"unix\")", "not(feature = \"a,b\")"] {
+        #assert(holds(it, linux) or false)
+        #assert(!(holds(it, windows) or true) || it.contains("feature"))
+    }
+    for ["", "linux", "not()", "not(unix, windows)", "all(unix,)", "all(unix", "any((unix)", "target_os = ", "size = \"1\"", "any(\"a)"] { #assert_err(holds(it, linux)) }
+}

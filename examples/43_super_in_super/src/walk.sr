@@ -1,0 +1,506 @@
+//! Questions about expressions that need a look at everything inside them.
+
+use tree
+
+/// The expressions directly inside of `expr`, those of statements in its blocks included.
++parts(expr: Expr) : _ {
+    when expr.kind {
+        ExprKind.Joined { parts } => parts
+        ExprKind.Binary { op: _, left, right } => [left, right]
+        ExprKind.Unary { op: _, value } => [value]
+        ExprKind.Call { callee, args, fill: _ } => [callee] + args
+        ExprKind.Method { base, name: _, args } => [base] + args
+        ExprKind.Field { base, name: _ } => [base]
+        ExprKind.Index { base, at } => [base, at]
+        ExprKind.Slice { base, from, to } => [base, from, to]
+        ExprKind.Assign { op: _, place, value } => [place, value]
+        ExprKind.Array { items } => items
+        ExprKind.Repeat { value, count } => [value, count]
+        ExprKind.Choice { cond, yes, no } => [cond, yes, no]
+        ExprKind.Map { entries } => {
+            found = []
+            for entry in entries {
+                if entry.key != none { @found.push(entry.key) }
+                @found.push(entry.value)
+            }
+            found
+        }
+        ExprKind.Record { fields } => values(fields)
+        ExprKind.Struct { module: _, name: _, fields } => values(fields)
+        ExprKind.Inferred { fields } => values(fields)
+        ExprKind.Range { from, to } => [from, to]
+        ExprKind.If { cond, yes, no } => [cond] + in_block(yes) + (no == none ? [] : in_block(no))
+        ExprKind.Block { block } => in_block(block)
+        ExprKind.Or { value, other } => [value, other]
+        ExprKind.OrErr { value, body } => [value] + in_block(body)
+        ExprKind.Case { sum: _, name: _, args } => args
+        ExprKind.Lambda { params: _, result: _, body } => in_body(body)
+        ExprKind.Panic { message } => maybe(message)
+        ExprKind.Await { value } => [value]
+        ExprKind.Spawn { value } => [value]
+        ExprKind.Chan { item: _, capacity } => [capacity]
+        ExprKind.Shared { value } => [value]
+        ExprKind.Duration { value, unit: _ } => [value]
+        ExprKind.Applied { types: _, value } => [value]
+        else => []
+    }
+}
+
+/// The same without what runs once for each element of a loop, or for one arm of a `when`: an `it`
+/// in there is another one.
++outer_parts(expr: Expr) : _ {
+    when expr.kind {
+        ExprKind.If { cond, yes, no } => [cond] + outside_loops(yes) + (no == none ? [] : outside_loops(no))
+        ExprKind.Block { block } => outside_loops(block)
+        ExprKind.OrErr { value, body } => [value] + outside_loops(body)
+        else => parts(expr)
+    }
+}
+
+outside_loops(block: Block) : _ {
+    found = []
+    for stmt in block.stmts {
+        when stmt.kind {
+            StmtKind.For { walk } => { @found.push(walk.items) }
+            StmtKind.When { subjects, arms: _ } => { @found.extend(subjects) }
+            StmtKind.Scope { body } => { @found.extend(outside_loops(body)) }
+            else => { @found.extend(in_stmt(stmt)) }
+        }
+    }
+    found
+}
+
+values(fields: _) : _ {
+    found = []
+    for field in fields { @found.push(field.value) }
+    found
+}
+
+maybe(value: Expr?) : _ => value == none ? [] : [value]
+
++in_body(body: Body) : _ {
+    when body {
+        Body.Value { value } => [value]
+        Body.Steps { block } => in_block(block)
+    }
+}
+
++in_block(block: Block) : _ {
+    found = []
+    for stmt in block.stmts { @found.extend(in_stmt(stmt)) }
+    found
+}
+
++in_stmt(stmt: Stmt) : _ {
+    when stmt.kind {
+        StmtKind.Value { value } => [value]
+        StmtKind.Bind { binding } => {
+            [stored(Expr{kind: ExprKind.Name(binding.name), lo: stmt.lo, hi: stmt.hi}, binding.value, stmt)]
+        }
+        StmtKind.Unpack { names, value } => {
+            found = [value]
+            for pair in names {
+                @found.push(stored(Expr{kind: ExprKind.Name(pair[1]), lo: stmt.lo, hi: stmt.hi}, Expr{kind: ExprKind.Absent, lo: stmt.lo, hi: stmt.lo}, stmt))
+            }
+            found
+        }
+        StmtKind.Return { value } => value == none ? [] : [marked("return", value)]
+        StmtKind.Ensure { cond, otherwise } => [cond] + in_block(otherwise)
+        StmtKind.For { walk } => {
+            items = walk.items
+            if walk.changes { items = marked("@", items) } else if root(items) != "" { items = marked("for", items) }
+            [items] + in_block(walk.body)
+        }
+        StmtKind.While { cond, body } => [cond] + in_block(body)
+        StmtKind.Loop { body } => in_block(body)
+        StmtKind.AssignAll { places, values } => {
+            if len(places) != len(values) { return places + values }
+            found = []
+            for places { @found.push(stored(it, values[index], stmt)) }
+            found
+        }
+        StmtKind.Guarded { stmt: inner, cond } => in_stmt(inner) + [cond]
+        StmtKind.When { subjects, arms } => {
+            found = subjects
+            for arm in arms {
+                when arm.pattern {
+                    Pattern.Test { value } => { @found.push(value) }
+                    else => {}
+                }
+                @found.push(arm.body)
+            }
+            found
+        }
+        StmtKind.Scope { body } => in_block(body)
+        StmtKind.Fail { message } => [message]
+        StmtKind.Panic { message } => maybe(message)
+        // A program does nothing for a claim either.
+        else => []
+    }
+}
+
+/// `value` with a word that says what becomes of it.
+marked(op: str, value: Expr) : Expr => Expr{kind: ExprKind.Unary(op, value), lo: value.lo, hi: value.hi}
+
+/// `a` in `@a`.
++unlent(expr: Expr) : Expr {
+    when expr.kind {
+        ExprKind.Unary { op, value } => op == "@" ? value : expr
+        else => expr
+    }
+}
+
+/// The value that has the field which `place` is, or which `place` is a part of.
++holder_of(place: Expr) : Expr? {
+    when place.kind {
+        ExprKind.Field { base, name: _ } => base
+        ExprKind.Index { base, at: _ } => holder_of(base)
+        ExprKind.Unary { op, value } => op == "@" ? holder_of(value) : none
+        else => none
+    }
+}
+
+/// The name of that field.
++field_of(place: Expr) : str {
+    when place.kind {
+        ExprKind.Field { base: _, name } => name
+        ExprKind.Index { base, at: _ } => field_of(base)
+        ExprKind.Unary { op: _, value } => field_of(value)
+        else => ""
+    }
+}
+
+/// The number of lists and maps between them.
++depth_in(place: Expr) : i64 {
+    when place.kind {
+        ExprKind.Index { base, at: _ } => 1 + depth_in(base)
+        ExprKind.Unary { op: _, value } => depth_in(value)
+        else => 0
+    }
+}
+
+/// Is there a statement in the block, at any depth, that `test` is true for?
++has_stmt(block: Block, test: _) : bool => in_blocks(block, test, true)
+
+/// `inner`: also in the functions that are written there.
+in_blocks(block: Block, test: _, inner: bool) : bool => block.stmts.any(is_or_has(it, test, inner))
+
+is_or_has(stmt: Stmt, test: _, inner: bool) : bool {
+    if test(stmt) { return true }
+    when stmt.kind {
+        StmtKind.For { walk } => in_blocks(walk.body, test, inner) || holds_stmt(walk.items, test, inner)
+        StmtKind.While { cond, body } => in_blocks(body, test, inner) || holds_stmt(cond, test, inner)
+        StmtKind.Loop { body } => in_blocks(body, test, inner)
+        StmtKind.Scope { body } => in_blocks(body, test, inner)
+        StmtKind.Ensure { cond, otherwise } => in_blocks(otherwise, test, inner) || holds_stmt(cond, test, inner)
+        StmtKind.Guarded { stmt: within, cond } => is_or_has(within, test, inner) || holds_stmt(cond, test, inner)
+        else => in_stmt(stmt).any(holds_stmt(it, test, inner))
+    }
+}
+
+holds_stmt(expr: Expr, test: _, inner: bool) : bool {
+    if !inner && is_function(expr) { return false }
+    direct = when expr.kind {
+        ExprKind.If { cond: _, yes, no } => in_blocks(yes, test, inner) || no != none && in_blocks(no, test, inner)
+        ExprKind.Block { block } => in_blocks(block, test, inner)
+        ExprKind.OrErr { value: _, body } => in_blocks(body, test, inner)
+        ExprKind.Lambda { params: _, result: _, body } => {
+            when body {
+                Body.Steps { block } => in_blocks(block, test, inner)
+                else => false
+            }
+        }
+        else => false
+    }
+    direct || parts(expr).any(holds_stmt(it, test, inner))
+}
+
+is_function(expr: Expr) : bool {
+    when expr.kind {
+        ExprKind.Lambda { params: _, result: _, body: _ } => true
+        else => false
+    }
+}
+
++is_loop(stmt: Stmt) : bool {
+    when stmt.kind {
+        StmtKind.For { walk: _ } => true
+        StmtKind.While { cond: _, body: _ } => true
+        StmtKind.Loop { body: _ } => true
+        else => false
+    }
+}
+
+stored(place: Expr, value: Expr, stmt: Stmt) : Expr => Expr{kind: ExprKind.Assign("=", place, value), lo: stmt.lo, hi: stmt.hi}
+
+/// The variables that `block` stores to, or lends to somebody who may.
++stored_in(block: Block) : _ => stored_by(in_block(block)).keys()
+
+stored_by(exprs: _) : _ {
+    found = {}
+    for expr in exprs {
+        when expr.kind {
+            ExprKind.Unary { op, value } => { if op == "@" { found[variable(value)] = true } }
+            ExprKind.Assign { op: _, place, value: _ } => { found[variable(place)] = true }
+            else => {}
+        }
+        for name in stored_by(parts(expr)) { found[name] = true }
+    }
+    found
+}
+
+/// What notes about an expression are kept under.
++place_key(expr: Expr) : str => "{expr.lo}:{expr.hi}"
+
+/// `models.Stack` as one name, for what stands before `.Item{…}`; "" if it is anything else.
++type_path(expr: Expr) : str {
+    when expr.kind {
+        ExprKind.Name { name } => name
+        ExprKind.Field { base, name } => {
+            of = type_path(base)
+            of == "" ? "" : of + "." + name
+        }
+        ExprKind.Case { sum, name, args } => len(args) == 0 ? sum + "." + name : ""
+        ExprKind.Applied { types: _, value } => type_path(value)
+        else => ""
+    }
+}
+
+/// The variable that `expr` is, or nothing.
++variable(expr: Expr) : str {
+    when expr.kind {
+        ExprKind.Name { name } => name
+        ExprKind.It => "it"
+        ExprKind.Position => "index"
+        ExprKind.Problem => "err"
+        else => ""
+    }
+}
+
+/// Can evaluating it change a variable?
++changes(expr: Expr) : bool {
+    direct = when expr.kind {
+        ExprKind.Unary { op, value: _ } => op == "@"
+        ExprKind.Assign { op: _, place: _, value: _ } => true
+        ExprKind.Block { block: _ } => true
+        ExprKind.If { cond: _, yes: _, no: _ } => true
+        ExprKind.OrErr { value: _, body: _ } => true
+        else => false
+    }
+    if direct { return true }
+    for part in parts(expr) {
+        if changes(part) { return true }
+    }
+    false
+}
+
+/// Does it store something in a variable, or lend one to somebody who may?
++stores(expr: Expr) : bool {
+    direct = when expr.kind {
+        ExprKind.Unary { op, value: _ } => op == "@"
+        ExprKind.Assign { op: _, place: _, value: _ } => true
+        ExprKind.Block { block } => block.stmts.any(binds(it))
+        else => false
+    }
+    direct || parts(expr).any(stores(it))
+}
+
+/// What it does by itself besides giving a value, or "". Only `super verify` evaluates claims and what `#ensures` says,
+/// so a program that did more there would be two different ones.
++more_than_a_look(expr: Expr) : str {
+    if stores(expr) { return "changes a variable" }
+    if holds_stmt(expr, is_a_claim, false) { return "has a claim about a loop in it" }
+    holds_stmt(expr, is_jump, false) ? "jumps somewhere else" : ""
+}
+
+is_a_claim(stmt: Stmt) : bool {
+    when stmt.kind {
+        StmtKind.Claim { name: _, value: _ } => true
+        else => false
+    }
+}
+
+is_jump(stmt: Stmt) : bool {
+    when stmt.kind {
+        StmtKind.Return { value: _ } => true
+        StmtKind.Break => true
+        StmtKind.Continue => true
+        StmtKind.Fail { message: _ } => true
+        else => false
+    }
+}
+
+binds(stmt: Stmt) : bool {
+    when stmt.kind {
+        StmtKind.Bind { binding: _ } => true
+        StmtKind.AssignAll { places: _, values: _ } => true
+        else => false
+    }
+}
+
+/// `a.b` for a field of a variable, and nothing for all that is no variable and no part of one.
++path_of(expr: Expr) : str {
+    when expr.kind {
+        ExprKind.Field { base, name } => {
+            of = path_of(base)
+            of == "" ? "" : of + "." + name
+        }
+        else => variable(expr)
+    }
+}
+
+/// The same for an argument, where `@a.b` alone only says which place it is.
++disturbs(arg: Expr) : bool => path_of(unlent(arg)) == "" && changes(arg)
+
+/// Can evaluating it change the variable `name`?
++alters(expr: Expr, name: str) : bool {
+    direct = when expr.kind {
+        ExprKind.Unary { op, value } => op == "@" && receiver(value) == name
+        ExprKind.Assign { op: _, place, value: _ } => root(place) == name
+        else => false
+    }
+    direct || parts(expr).any(alters(it, name))
+}
+
+/// What an assignment to `place` gives: the struct or list that it stores in, or the variable.
++given_by(place: Expr) : Expr {
+    when place.kind {
+        ExprKind.Field { base, name: _ } => base
+        ExprKind.Index { base, at: _ } => base
+        else => place
+    }
+}
+
+/// The variable that `@` stands before: `a` in `@a.b` and in `@a.b.push(1)`.
+receiver(expr: Expr) : str {
+    when expr.kind {
+        ExprKind.Method { base, name: _, args: _ } => receiver(base)
+        else => root(expr)
+    }
+}
+
+/// How often a variable is named in it.
++mentions(expr: Expr, name: str) : i64 {
+    count = variable(expr) == name ? 1 : 0
+    for part in parts(expr) { count += mentions(part, name) }
+    count
+}
+
+/// All fields that a function body reads, writes or gives a value.
++fields_in(body: Body) : _ {
+    seen = {}
+    for part in in_body(body) { seen = with_fields(seen, part) }
+    seen
+}
+
+with_fields(seen: _, expr: Expr) : _ {
+    when expr.kind {
+        ExprKind.Field { base: _, name } => { seen[name] = true }
+        ExprKind.Struct { module: _, name: _, fields } => { for fields { seen[it.name] = true } }
+        ExprKind.Inferred { fields } => { for fields { seen[it.name] = true } }
+        else => {}
+    }
+    for part in parts(expr) { seen = with_fields(seen, part) }
+    seen
+}
+
+/// All variables that a function body names, each once.
++names_in(body: Body) : _ {
+    seen = {}
+    for part in in_body(body) { seen = with_names(seen, part) }
+    seen.keys()
+}
+
+with_names(seen: _, expr: Expr) : _ {
+    name = variable(expr)
+    if name != "" { seen[name] = true }
+    for part in parts(expr) { seen = with_names(seen, part) }
+    seen
+}
+
+/// Does it call a function? That may change any `state`.
++has_call(expr: Expr) : bool {
+    direct = when expr.kind {
+        ExprKind.Call { callee: _, args: _, fill: _ } => true
+        ExprKind.Method { base: _, name: _, args: _ } => true
+        else => false
+    }
+    direct || parts(expr).any(has_call(it))
+}
+
+/// Are both the same variable or the same field of one?
++same_place(a: Expr, b: Expr) : bool {
+    if variable(a) != "" { return variable(a) == variable(b) }
+    when a.kind {
+        ExprKind.Field { base, name } => {
+            when b.kind {
+                ExprKind.Field { base: other, name: field } => name == field && same_place(base, other)
+                else => false
+            }
+        }
+        else => false
+    }
+}
+
+/// The variable that a place belongs to: `a` in `a.b[1].c`.
++root(place: Expr) : str {
+    when place.kind {
+        ExprKind.Field { base, name: _ } => root(base)
+        ExprKind.Index { base, at: _ } => root(base)
+        ExprKind.Unary { op, value } => op == "@" ? root(value) : ""
+        else => variable(place)
+    }
+}
+
+/// The expression that `types` stand behind in brackets: `Rates` of `Rates[i].low`.
++before_types(types: _, value: Expr) : Expr {
+    if value.hi <= types[0].lo { return value }
+    when value.kind {
+        ExprKind.Method { base, name: _, args: _ } => before_types(types, base)
+        ExprKind.Field { base, name: _ } => before_types(types, base)
+        ExprKind.Call { callee, args: _, fill: _ } => before_types(types, callee)
+        ExprKind.Case { sum, name: _, args: _ } => {
+            Expr{kind: ExprKind.Name(sum), lo: value.lo, hi: types[0].lo}
+        }
+        ExprKind.Struct { module, name, fields: _ } => {
+            path = module == none ? name or "" : "{module}.{name}"
+            Expr{kind: ExprKind.Name(path), lo: value.lo, hi: types[0].lo}
+        }
+        else => value
+    }
+}
+
+/// `Rates[i].low` looks like a type with an argument until it is known what `Rates` is. This is what
+/// it means where that is a value.
++element_of(types: _, value: Expr) : Expr {
+    if value.hi <= types[0].lo { return indexed(value, types[0]) }
+    kind = when value.kind {
+        ExprKind.Method { base, name, args } => ExprKind.Method(element_of(types, base), name, args)
+        ExprKind.Field { base, name } => ExprKind.Field(element_of(types, base), name)
+        ExprKind.Call { callee, args, fill } => ExprKind.Call(element_of(types, callee), args, fill)
+        ExprKind.Case { sum: _, name, args: _ } => ExprKind.Field(indexed(before_types(types, value), types[0]), name)
+        else => value.kind
+    }
+    Expr{kind, lo: value.lo, hi: value.hi}
+}
+
+indexed(base: Expr, at: TypeExpr) : Expr {
+    Expr{kind: ExprKind.Index(base, named_by(at)), lo: base.lo, hi: at.hi + 1}
+}
+
+/// A type that is only a name, read as a value.
+named_by(type: TypeExpr) : Expr {
+    kind = when type.kind {
+        TypeKind.Named { name } => ExprKind.Name(name)
+        TypeKind.Path { names } => {
+            path = Expr{kind: ExprKind.Name(names[0]), lo: type.lo, hi: type.hi}
+            for names.skip(1) { path = Expr{kind: ExprKind.Field(path, it), lo: type.lo, hi: type.hi} }
+            path.kind
+        }
+        TypeKind.Apply { name, args } => {
+            ExprKind.Index(Expr{kind: ExprKind.Name(name), lo: type.lo, hi: type.lo}, named_by(args[0]))
+        }
+        else => ExprKind.Absent
+    }
+    Expr{kind, lo: type.lo, hi: type.hi}
+}

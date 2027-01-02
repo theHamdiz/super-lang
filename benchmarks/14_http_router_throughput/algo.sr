@@ -1,0 +1,415 @@
+// 14_http_router_throughput — 30k simulated HTTP requests: build wire text → parse request line and
+// headers → radix route match → HMAC-SHA256 bearer token → JSON body validation → status checksum.
+// The router, the string builder and HMAC are from the standard library.
+use std.core.{bytes, str}
+use std.sec.sha2
+use std.core.collections
+use std.net.radix
+
++NREQ = 30000
++NOW = 1700000000
++MAXNODES = 64
+
+// Routes 1..7 and 10 need a bearer token.
+AUTH = [0, 1, 1, 1, 1, 1, 1, 1, 0, 0, 1]
+
+// n random letters, which are only written if `keep`.
+#inline
+letters(@rng: LcgGlibc, n: i64, keep: bool, @sb: StrBuilder) {
+    for 0..n {
+        code = 97 + @rng.draw(26)
+        if keep { @sb.ascii(code) }
+    }
+}
+
+// `text`, then an id in 1..99999, or a wrong one.
+#inline
+with_id(@rng: LcgGlibc, @sb: StrBuilder, text: str) {
+    @sb.lit(text)
+    bad = @rng.draw(50)
+    id = 1 + @rng.draw(99999)
+    if bad == 0 { @sb.lit("abc") } else { @sb.dec(id) }
+}
+
+#inline
+int_field(@sb: StrBuilder, key: str, sp: str, v: i64) {
+    @sb.lit(key)
+    @sb.lit(sp)
+    @sb.dec(v)
+}
+
+// The three request bodies. `v` picks one that leaves out a field, has a bad value or is cut off.
+order_body(@rng: LcgGlibc, v: i64, sp: str, @body: StrBuilder) {
+    user = 1 + @rng.draw(9999)
+    qty = 1 + @rng.draw(100)
+    int_field(@body, "\{\"user\":", sp, if v == 3 { 10000 } else { user })
+    @body.lit(",")
+    @body.lit(sp)
+    int_field(@body, "\"qty\":", sp, if v == 0 { 0 } else { qty })
+    if v != 1 {
+        @body.lit(",")
+        @body.lit(sp)
+        @body.lit("\"sku\":")
+        @body.lit(sp)
+        @body.ascii(34)
+    }
+    letters(@rng, 4, v != 1, @body)
+    if v != 1 { @body.ascii(34) }
+    if v != 2 { @body.ascii(125) }
+}
+
+update_body(@rng: LcgGlibc, v: i64, sp: str, @body: StrBuilder) {
+    qty = 1 + @rng.draw(100)
+    nl = 3 + @rng.draw(5)
+    @body.ascii(123)
+    if v != 1 {
+        int_field(@body, "\"qty\":", sp, if v == 0 { 101 } else { qty })
+        @body.lit(",")
+        @body.lit(sp)
+    }
+    @body.lit("\"note\":")
+    @body.lit(sp)
+    @body.ascii(34)
+    letters(@rng, nl, true, @body)
+    @body.ascii(34)
+    if v != 2 { @body.ascii(125) }
+}
+
+login_body(@rng: LcgGlibc, v: i64, sp: str, @body: StrBuilder) {
+    ul = 4 + @rng.draw(6)
+    @body.ascii(123)
+    if v != 1 {
+        @body.lit("\"user\":")
+        @body.lit(sp)
+        @body.ascii(34)
+    }
+    letters(@rng, ul, v != 1, @body)
+    if v != 1 {
+        @body.lit("\",")
+        @body.lit(sp)
+    }
+    pl = 6 + @rng.draw(7)
+    @body.lit("\"pass\":")
+    @body.lit(sp)
+    @body.ascii(34)
+    letters(@rng, pl, v != 0, @body)
+    @body.lit("\"}")
+    if v == 2 { @body.ascii(120) }
+}
+
+// Method and path of a random endpoint.
+request_line(@rng: LcgGlibc, a: i64, @wire: StrBuilder) {
+    when a {
+        it < 5 => @wire.lit("GET /health")
+        it < 15 => @wire.lit("GET /users")
+        it < 35 => with_id(@rng, @wire, "GET /users/")
+        it < 45 => {
+            with_id(@rng, @wire, "GET /users/")
+            @wire.lit("/orders")
+        }
+        it < 55 => @wire.lit("POST /orders")
+        it < 65 => with_id(@rng, @wire, "GET /orders/")
+        it < 70 => with_id(@rng, @wire, "PUT /orders/")
+        it < 75 => with_id(@rng, @wire, "DELETE /orders/")
+        it < 85 => {
+            a, b = @rng.draw(10), @rng.draw(100)
+            @wire.lit_dec("GET /static/a", a)
+            @wire.lit_dec("/f", b)
+            @wire.lit(".js")
+        }
+        it < 90 => @wire.lit("POST /auth/login")
+        it < 95 => {
+            with_id(@rng, @wire, "GET /v1/items/")
+            tag = @rng.draw(50)
+            @wire.lit_dec("/tags/t", tag)
+        }
+        it < 98 => with_id(@rng, @wire, "GET /nope/")
+        else => @wire.lit("DELETE /users")
+    }
+}
+
+// Writes the request in its own order; only the body waits, since its length comes before it.
+build_request(@rng: LcgGlibc, key, @wire: StrBuilder, @body: StrBuilder) : str {
+    @wire.clear()
+    a = @rng.draw(100)
+    request_line(@rng, a, @wire)
+    @wire.lit(" HTTP/1.1\r\nHost: api.local\r\n")
+    t = @rng.draw(20)
+    uid = 1 + @rng.draw(9999)
+    ex = @rng.draw(1000)
+    if t >= 2 {
+        @wire.lit("Authorization: Bearer ")
+        from = wire.len()
+        @wire.dec(uid)
+        @wire.ascii(46)
+        @wire.dec(if t == 4 { NOW - 1 - ex } else { NOW + 1000 + ex })
+        to = wire.len()
+        @wire.ascii(46)
+        sign(key, wire.text(), from, to, t < 4, @wire)
+        @wire.lit("\r\n")
+    }
+    if (a >= 45 && a < 55) || (a >= 65 && a < 70) || (a >= 85 && a < 90) {
+        v = @rng.draw(10)
+        sp = if @rng.draw(2) == 1 { " " } else { "" }
+        @body.clear()
+        if a < 55 {
+            order_body(@rng, v, sp, @body)
+        } else {
+            if a < 70 { update_body(@rng, v, sp, @body) } else { login_body(@rng, v, sp, @body) }
+        }
+        @wire.lit_dec("Content-Length: ", body.len())
+        @wire.lit("\r\n\r\n")
+        @wire.cat(body)
+    } else {
+        @wire.lit("\r\n")
+    }
+    wire.text()
+}
+
+// Append the first 4 bytes of HMAC-SHA256(key, text[from..to]) in hex, with one wrong bit when `forged`.
+sign(key, text: str, from: i64, to: i64, forged: bool, @out: StrBuilder) {
+    mac = sha2_hmac_range(key, text, from, to)
+    @out.lit(sha2_hex_of([forged ? mac[0] ^ 1 : mac[0], mac[1], mac[2], mac[3]]))
+}
+
+method_of(req: str) : i64 {
+    return GET if byte_match_at(req, "GET ", 0)
+    return POST if byte_match_at(req, "POST ", 0)
+    return PUT if byte_match_at(req, "PUT ", 0)
+    return DELETE if byte_match_at(req, "DELETE ", 0)
+    -1
+}
+
+// The user of a token `uid.exp.signature`, or -1 when it is wrong or too old.
+bearer_uid(s: str, lo: i64, hi: i64, key, now: i64) : i64 {
+    n = hi - lo
+    ensure n > 0 else { return -1 }
+    d1 = byte_find_from(s, ".", lo)
+    ensure d1 > lo && d1 < hi else { return -1 }
+    d2 = byte_find_from(s, ".", d1 + 1)
+    ensure d2 > d1 && d2 < hi && hi - d2 - 1 == 8 else { return -1 }
+    d3 = byte_find_from(s, ".", d2 + 1)
+    ensure d3 < 0 || d3 >= hi else { return -1 }
+    uid = parse_uint_range(s, lo, d1)
+    exp = parse_uint_range(s, d1 + 1, d2)
+    ensure uid >= 0 && exp >= 0 else { return -1 }
+    ensure sha2_hmac_hex_prefix_ok(key, s, lo, d2, 4, s, d2 + 1) && exp > now else { return -1 }
+    uid
+}
+
+skip_ws(s: str, p0: i64, e: i64) : i64 {
+    p = p0
+    while p < e {
+        b = byte_at(s, p)
+        if b != 32 && b != 9 && b != 10 && b != 13 { return p }
+        p += 1
+    }
+    p
+}
+
+key_id(s: str, lo: i64, hi: i64) : i64 {
+    n = hi - lo
+    if n == 4 && byte_eq_range(s, lo, hi, "user") { return 1 }
+    if n == 3 && byte_eq_range(s, lo, hi, "qty") { return 2 }
+    if n == 3 && byte_eq_range(s, lo, hi, "sku") { return 3 }
+    if n == 4 && byte_eq_range(s, lo, hi, "note") { return 4 }
+    if n == 4 && byte_eq_range(s, lo, hi, "pass") { return 5 }
+    0
+}
+
+// Kind (1 number, 2 text) and value (or length) of each known field; false when the JSON is wrong.
+parse_body(s: str, off: i64, nbytes: i64, @ty, @val) : bool {
+    e = off + nbytes
+    for i in 0..6 {
+        ty[i] = 0
+        val[i] = 0
+    }
+    p = skip_ws(s, off, e)
+    ensure p < e && byte_at(s, p) == 123 else { return false }
+    p = skip_ws(s, p + 1, e)
+    if p < e && byte_at(s, p) == 125 {
+        p = skip_ws(s, p + 1, e)
+        return p == e
+    }
+    loop {
+        ensure p < e && byte_at(s, p) == 34 else { return false }
+        p += 1
+        ks = p
+        while p < e && byte_at(s, p) != 34 {
+            if byte_at(s, p) == 92 { return false }
+            p += 1
+        }
+        ensure p < e else { return false }
+        kid = key_id(s, ks, p)
+        p = skip_ws(s, p + 1, e)
+        ensure p < e && byte_at(s, p) == 58 else { return false }
+        p = skip_ws(s, p + 1, e)
+        ensure p < e else { return false }
+        fty, fval = 0, 0
+        if byte_at(s, p) == 34 {
+            p += 1
+            vs = p
+            while p < e && byte_at(s, p) != 34 {
+                if byte_at(s, p) == 92 { return false }
+                p += 1
+            }
+            ensure p < e else { return false }
+            fty = 2
+            fval = p - vs
+            p += 1
+        } else {
+            neg = false
+            if byte_at(s, p) == 45 {
+                neg = true
+                p += 1
+            }
+            ds = p
+            while p < e {
+                d = byte_at(s, p) - 48
+                if d < 0 || d > 9 { break }
+                p += 1
+            }
+            v = parse_uint_range(s, ds, p)
+            ensure v >= 0 else { return false }
+            fty = 1
+            fval = if neg { 0 - v } else { v }
+        }
+        if kid > 0 {
+            ty[kid] = fty
+            val[kid] = fval
+        }
+        p = skip_ws(s, p, e)
+        ensure p < e else { return false }
+        b = byte_at(s, p)
+        if b == 44 {
+            p = skip_ws(s, p + 1, e)
+        } else {
+            ensure b == 125 else { return false }
+            p += 1
+            break
+        }
+    }
+    p = skip_ws(s, p, e)
+    p == e
+}
+
+has_int_field(ty, val, i: i64, lo: i64, hi: i64) : bool =>
+    ty[i] == 1 && val[i] >= lo && val[i] <= hi
+
+has_str_field(ty, val, i: i64, lo: i64, hi: i64) : bool =>
+    ty[i] == 2 && val[i] >= lo && val[i] <= hi
+
+body_valid(rid: i64, s: str, off: i64, nbytes: i64) : bool {
+    ty = [0; 6]
+    val = [0; 6]
+    ok = parse_body(s, off, nbytes, @ty, @val)
+    ensure ok else { return false }
+    when rid {
+        4 => {
+            ensure has_int_field(ty, val, 1, 1, 9999) else { return false }
+            ensure has_int_field(ty, val, 2, 1, 100) else { return false }
+            has_str_field(ty, val, 3, 4, 4)
+        }
+        6 => {
+            ensure has_int_field(ty, val, 2, 1, 100) else { return false }
+            if ty[4] == 0 { return true }
+            has_str_field(ty, val, 4, 0, 1000)
+        }
+        else => {
+            ensure has_str_field(ty, val, 1, 1, 64) else { return false }
+            has_str_field(ty, val, 5, 1, 64)
+        }
+    }
+}
+
+mac_key() {
+    key = [0; 32]
+    for 0..32 { key[it] = (it * 37 + 11) % 256 }
+    key
+}
+
+router() : RadixRouter {
+    r = radix_new(MAXNODES)
+    @r.add("/health", GET, 0)
+    @r.add("/users", GET, 1)
+    @r.add("/users/:id", GET, 2)
+    @r.add("/users/:id/orders", GET, 3)
+    @r.add("/orders", POST, 4)
+    @r.add("/orders/:id", GET, 5)
+    @r.add("/orders/:id", PUT, 6)
+    @r.add("/orders/:id", DELETE, 7)
+    @r.add("/static/*path", GET, 8)
+    @r.add("/auth/login", POST, 9)
+    @r.add("/v1/items/:id/tags/:tag", GET, 10)
+    r
+}
+
+Outcome = {
+    status: i64 = 0
+    pid: i64 = 0
+}
+
+handle(req: str, n: i64, rt: RadixRouter, key) : Outcome {
+    method = method_of(req)
+    ensure method >= 0 else { return Outcome.{status: 400} }
+    po = byte_find(req, " ") + 1
+    pe = byte_find_from(req, " ", po)
+    p = byte_find(req, "\r\n") + 2
+    tok_lo, tok_hi, clen = -1, -1, -1
+    while p < n && !byte_match_at(req, "\r\n", p) {
+        le = byte_find_from(req, "\r\n", p)
+        if byte_match_at(req, "Authorization: Bearer ", p) {
+            tok_lo = p + 22
+            tok_hi = le
+        } else {
+            if byte_match_at(req, "Content-Length: ", p) {
+                clen = parse_uint_range(req, p + 16, le)
+            }
+        }
+        p = le + 2
+    }
+    body_lo = p + 2
+    ensure clen < 0 || clen == n - body_lo else { return Outcome.{status: 400} }
+    m = rt.lookup_range(req, po, pe, method)
+    ensure m.status == 0 else { return Outcome.{status: m.status} }
+    rid, pid = m.rid, m.pid
+    if AUTH[rid] == 1 {
+        uid = if tok_lo >= 0 { bearer_uid(req, tok_lo, tok_hi, key, NOW) } else { -1 }
+        ensure uid >= 0 else { return Outcome.{status: 401, pid} }
+        ensure !((rid == 6 || rid == 7) && uid % 13 == 0) else { return Outcome.{status: 403, pid} }
+    }
+    ensure !m.bad_id else { return Outcome.{status: 400, pid} }
+    if rid == 4 || rid == 6 || rid == 9 {
+        ensure body_valid(rid, req, body_lo, n - body_lo) else { return Outcome.{status: 400, pid} }
+    }
+    Outcome.{status: route_status(rid, pid), pid}
+}
+
+route_status(rid: i64, pid: i64) : i64 {
+    when rid {
+        2 => if pid > 90000 { 404 } else { 200 }
+        4 => 201
+        5 => if pid % 7 == 0 { 404 } else { 200 }
+        7 => 204
+        else => 200
+    }
+}
+
++main() {
+    key, rt, rng = mac_key(), router(), LcgGlibc.{s: 140014}
+    wire = str_builder_fixed(512)
+    body = str_builder_fixed(256)
+    cs, sum_pid, ok2xx = 0, 0, 0
+    by_status = [0; 600]
+    for i in 0..NREQ {
+        req = build_request(@rng, key, @wire, @body)
+        o = handle(req, wire.len(), rt, key)
+        by_status[o.status] += 1
+        cs += o.status * (i % 97 + 1)
+        sum_pid += o.pid
+        ok2xx += 1 if o.status < 300
+    }
+    mix = (0..600).map(by_status[it] * (it % 53 + 1) * (it / 100 + 1)).sum()
+    cs += sum_pid + 5 * ok2xx + 7 * mix
+    print("CHECKSUM={cs}")
+}

@@ -1,0 +1,1090 @@
+//! std.diag.trace — follow one request through many programs
+//!
+//! Import with:
+//!   use std.diag.trace
+//!
+//! A trace is a tree of spans: pieces of work with a name, a begin and an end. The tracer makes
+//! them, the headers `traceparent` and `tracestate` carry their identity from one program to the
+//! next, and a queue sends what is finished in batches to a collector that takes OTLP over HTTP:
+//!
+//!   source = SystemEntropy{}
+//!   tracer = Tracer.new(@source) or return
+//!   queue = SpanQueue{}
+//!
+//!   span = @tracer.join(header("traceparent"), header("tracestate"), "GET /orders", now)
+//!   span.kind = SpanKind.Server
+//!   query = @tracer.child(span.context, "load orders", now)
+//!   @query.set_int("db.rows", 12)
+//!   @query.finish(later)
+//!   @queue.add(query)
+//!   @span.finish(later)
+//!   @queue.add(span)
+//!   _ = @queue.pump(@exporter, later)          // from time to time
+//!
+//! Times are nanoseconds since 1970, and passed in. A wall clock can be set back while work goes on,
+//! so take it once and add what a monotonic clock counts.
+//!
+//! The module opens no connection. `OtlpExporter` builds the request and reads the answer; the way
+//! there is an `OtlpSender`, which is a few lines on top of an HTTP client:
+//!
+//!   HttpSender: OtlpSender = {
+//!       client: Client
+//!       post(@self, url: str, headers: [str], body: str) : OtlpReply! {
+//!           res = @self.client.fetch("POST", url, headers, body) or err { fail err }
+//!           OtlpReply{status: res.status, body: res.body, retry_after: header_of(res, "Retry-After") or ""}
+//!       }
+//!   }
+
+use std.core.str
+use std.diag.sim
+use std.fmt.json
+use std.math.core
+use std.math.rand
+
+// --- identity -------------------------------------------------------------------
+
+/// Most entries that a `tracestate` may have.
++VENDOR_STATE_MAX = 32
+
+/// Entry of a `VendorState`.
++VendorEntry = {
+    /// Which system it belongs to.
+    key: str
+    /// What it says, which only that system knows.
+    value: str
+}
+
+/// What the header `tracestate` carries: values that tracing systems add for themselves, the latest
+/// first. A program passes on what it does not know.
++VendorState = {
+    /// The entries. Use `put`, which keeps to the rules of the header.
+    entries: [VendorEntry] = []
+
+    /// Read the header; several headers of this name are joined with a comma before. Fails for a key
+    /// or value with characters that are not allowed, a key that appears twice and more than 32
+    /// entries. Empty places between commas are fine.
+    parse(text: str) : VendorState! {
+        entries: [VendorEntry] = []
+        seen: {str: bool} = {}
+        for part in split(text, ",") {
+            member = trim_blanks(part)
+            continue if member == ""
+            cut = str_cut(member, "=")
+            ensure cut.found && vendor_key_ok(cut.head) && vendor_value_ok(cut.tail) else { fail "trace: not an entry of tracestate: {member}" }
+            ensure !seen.has(cut.head) else { fail "trace: {cut.head} appears twice in tracestate" }
+            ensure len(entries) < VENDOR_STATE_MAX else { fail "trace: more than {VENDOR_STATE_MAX} entries in tracestate" }
+            seen[cut.head] = true
+            @entries.push(VendorEntry{key: cut.head, value: cut.tail})
+        }
+        VendorState{entries}
+    }
+
+    /// The value for `key`.
+    get(self, key: str) : str? {
+        for self.entries { if it.key == key { return it.value } }
+        none
+    }
+
+    /// Set `key`, which moves it to the front, as the header demands of whoever changes a value.
+    /// If there are more than 32 entries then, the last one goes. Fails for a key or value that the
+    /// header cannot carry: a key is up to 256 of `a-z 0-9 _ - * /`, begins with a letter, and may
+    /// have the form `tenant@system`; a value is up to 256 printable characters without `,` and `=`
+    /// that do not end with a space.
+    put(@self, key: str, value: str) : bool! {
+        ensure vendor_key_ok(key) else { fail "trace: not a key for tracestate: {key}" }
+        ensure vendor_value_ok(value) else { fail "trace: not a value for tracestate: {value}" }
+        self.entries = ([VendorEntry{key, value}] + self.entries.keep(it.key != key)).take(VENDOR_STATE_MAX)
+        true
+    }
+
+    /// Take `key` out. Was it there?
+    remove(@self, key: str) : bool {
+        before = len(self.entries)
+        self.entries = self.entries.keep(it.key != key)
+        len(self.entries) < before
+    }
+
+    /// The header.
+    text(self) : str => self.entries.map("{it.key}={it.value}").join(",")
+
+    /// The header, with whole entries left out until it has at most `max` bytes: first those of more
+    /// than 128 bytes, then the oldest. Every program must pass on at least 512 bytes.
+    text_within(self, max: i64) : str {
+        entries = self.entries
+        size = byte_len(self.text())
+        for pass in 0..2 {
+            for at in 0..len(entries) {
+                break if size <= max
+                e = entries[len(entries) - 1 - at]
+                long = byte_len(e.key) + byte_len(e.value) + 1
+                continue if e.key == "" || (pass == 0 && long <= 128)
+                size -= long + 1
+                entries[len(entries) - 1 - at] = VendorEntry{key: "", value: ""}
+            }
+        }
+        VendorState{entries: entries.keep(it.key != "")}.text()
+    }
+}
+
+/// `s` without spaces and tabs around it; no other white space is allowed in the header.
+trim_blanks(s: str) : str {
+    lo, hi = 0, byte_len(s)
+    while lo < hi && (byte_at(s, lo) == 32 || byte_at(s, lo) == 9) { lo += 1 }
+    while hi > lo && (byte_at(s, hi - 1) == 32 || byte_at(s, hi - 1) == 9) { hi -= 1 }
+    byte_slice(s, lo, hi)
+}
+
+vendor_key_ok(key: str) : bool {
+    size = byte_len(key)
+    at = byte_find(key, "@")
+    // A tenant may begin with a digit, which a system and a key of one part may not.
+    if at < 0 { return size <= 256 && vendor_part_ok(key, 0, size, false) }
+    at <= 241 && size - at - 1 <= 14 && vendor_part_ok(key, 0, at, true) && vendor_part_ok(key, at + 1, size, false)
+}
+
+vendor_part_ok(key: str, lo: i64, hi: i64, digit_first: bool) : bool {
+    if hi <= lo { return false }
+    for i in lo..hi {
+        c = byte_at(key, i)
+        letter, digit = c >= 97 && c <= 122, c >= 48 && c <= 57
+        if !letter && !(digit && (digit_first || i > lo)) && !(i > lo && (c == 95 || c == 45 || c == 42 || c == 47)) { return false }
+    }
+    true
+}
+
+vendor_value_ok(value: str) : bool {
+    size = byte_len(value)
+    if size < 1 || size > 256 || byte_at(value, size - 1) == 32 { return false }
+    for 0..size {
+        c = byte_at(value, it)
+        if c < 32 || c > 126 || c == 44 || c == 61 { return false }
+    }
+    true
+}
+
+// Identities that stand for none.
+NO_TRACE = "00000000000000000000000000000000"
+NO_SPAN = "0000000000000000"
+
+/// What identifies a span, also in other programs.
++SpanContext = {
+    /// 32 hex digits, the same for the whole trace.
+    trace_id: str = ""
+    /// 16 hex digits.
+    span_id: str = ""
+    /// Is the trace recorded?
+    sampled: bool = false
+    /// Did it come from another program?
+    remote: bool = false
+    /// The values of other tracing systems.
+    state: VendorState = VendorState{}
+
+    /// Read the headers of a request. A `traceparent` that breaks a rule fails: the version, 32
+    /// digits, 16 digits and the flags, in lower case, neither identity only zeros. Later versions
+    /// than 00 may add something behind that. A bad `tracestate` loses only itself.
+    parse(traceparent: str, tracestate: str) : SpanContext! {
+        size = byte_len(traceparent)
+        ensure size >= 55 && byte_at(traceparent, 2) == 45 && byte_at(traceparent, 35) == 45 && byte_at(traceparent, 52) == 45 else { fail "trace: not a traceparent" }
+        version, flags = byte_slice(traceparent, 0, 2), byte_slice(traceparent, 53, 55)
+        trace_id, span_id = byte_slice(traceparent, 3, 35), byte_slice(traceparent, 36, 52)
+        ensure is_lower_hex(version) && version != "ff" else { fail "trace: not a version of traceparent" }
+        ensure size == 55 || (version != "00" && byte_at(traceparent, 55) == 45) else { fail "trace: more than a traceparent" }
+        context = SpanContext{trace_id, span_id, remote: true}
+        ensure context.valid() && is_lower_hex(flags) else { fail "trace: not a traceparent" }
+        context.sampled = hex_value(flags, 1) % 2 == 1
+        context.state = VendorState.parse(tracestate) or VendorState{}
+        context
+    }
+
+    /// Are both identities well formed?
+    valid(self) : bool {
+        byte_len(self.trace_id) == 32 && byte_len(self.span_id) == 16 && is_lower_hex(self.trace_id) && is_lower_hex(self.span_id) && self.trace_id != NO_TRACE && self.span_id != NO_SPAN
+    }
+
+    /// The header `traceparent` for a request to another program.
+    traceparent(self) : str {
+        flags = self.sampled ? "01" : "00"
+        "00-{self.trace_id}-{self.span_id}-{flags}"
+    }
+
+    /// The header `tracestate`; do not send it if it is "".
+    tracestate(self) : str => self.state.text()
+}
+
+is_lower_hex(s: str) : bool {
+    for 0..byte_len(s) {
+        c = byte_at(s, it)
+        if !(c >= 48 && c <= 57) && !(c >= 97 && c <= 102) { return false }
+    }
+    s != ""
+}
+
+/// The number that the hex digits of `s` from byte `lo` on make.
+hex_value(s: str, lo: i64) : i64 {
+    value = 0
+    for i in lo..byte_len(s) {
+        c = byte_at(s, i)
+        value = value * 16 + (c < 58 ? c - 48 : c - 87)
+    }
+    value
+}
+
+// --- sampling -------------------------------------------------------------------
+
+/// 2 to the 56th: how many values the random part of a trace identity has.
+SAMPLE_RANGE = 72057594037927936
+
+/// Which traces are recorded. The identity of the trace decides, so that all programs with the same
+/// ratio agree without a word, and a program with a lower ratio takes a part of what one with a
+/// higher ratio takes.
++Sampler = {
+    /// Record every trace.
+    Always
+    /// Record none.
+    Never
+    /// Record a trace if the last 56 bits of its identity are among the `keep` highest values.
+    Ratio(keep: i64)
+
+    /// Record this part of all traces. Fails if `part` is not from 0 to 1.
+    ratio(part: f64) : Sampler! {
+        ensure part >= 0.0 && part <= 1.0 else { fail "trace: a ratio is from 0 to 1" }
+        Sampler.Ratio(to_int(round(part * to_float(SAMPLE_RANGE))))
+    }
+
+    /// Is the trace recorded? Never for an identity that is not well formed.
+    keeps(self, trace_id: str) : bool {
+        when self {
+            Sampler.Always => true
+            Sampler.Never => false
+            Sampler.Ratio { keep } => {
+                if byte_len(trace_id) != 32 || !is_lower_hex(trace_id) { return false }
+                hex_value(trace_id, 18) >= SAMPLE_RANGE - keep
+            }
+        }
+    }
+}
+
+// --- spans ----------------------------------------------------------------------
+
+/// Value of an attribute.
++AttrValue = {
+    Text(value: str)
+    Int(value: i64)
+    Float(value: f64)
+    Bool(value: bool)
+    Texts(values: [str])
+    Ints(values: [i64])
+
+    /// As OTLP writes it in JSON, where 64 bit integers are texts.
+    to_otlp(self) : str {
+        when self {
+            AttrValue.Text { value } => "\{\"stringValue\":{json_quote(value)}}"
+            AttrValue.Int { value } => "\{\"intValue\":\"{value}\"}"
+            AttrValue.Float { value } => "\{\"doubleValue\":{otlp_float(value)}}"
+            AttrValue.Bool { value } => "\{\"boolValue\":{value}}"
+            AttrValue.Texts { values } => otlp_values(values.map(AttrValue.Text(it).to_otlp()))
+            AttrValue.Ints { values } => otlp_values(values.map(AttrValue.Int(it).to_otlp()))
+        }
+    }
+}
+
+otlp_values(parts: [str]) : str => "\{\"arrayValue\":\{\"values\":{json_array(parts)}}}"
+
+otlp_float(x: f64) : str {
+    if x != x { return "\"NaN\"" }
+    if x == M_INF { return "\"Infinity\"" }
+    if x == 0.0 - M_INF { return "\"-Infinity\"" }
+    json_float(x)
+}
+
+/// A property of a span, an event or a program, such as `http.request.method`.
++Attr = {
+    key: str
+    value: AttrValue
+
+    /// A property that is a text.
+    text(key: str, value: str) : Attr => .{key, value: AttrValue.Text(value)}
+    /// A property that is a whole number.
+    int(key: str, value: i64) : Attr => .{key, value: AttrValue.Int(value)}
+}
+
+/// Something that happened at one moment of a span.
++SpanEvent = {
+    name: str
+    /// When, in nanoseconds since 1970.
+    at_ns: i64
+    attrs: [Attr] = []
+}
+
+/// Another span that has to do with this one but is not its parent, such as the one that put a
+/// message into a queue.
++SpanLink = {
+    context: SpanContext
+    attrs: [Attr] = []
+}
+
+/// What role a span has in a call.
++SpanKind = {
+    /// Work inside of one program.
+    Internal
+    /// Answers a request.
+    Server
+    /// Makes a request and waits.
+    Client
+    /// Puts a message somewhere.
+    Producer
+    /// Handles such a message.
+    Consumer
+}
+
+/// How a span went.
++SpanStatus = {
+    /// Nothing was said, which means no error.
+    Unset
+    /// Known to be good, whatever happened below. Final.
+    Ok
+    /// Failed, with a reason for a person to read.
+    Error(message: str)
+}
+
+/// Most attributes, events and links of one span. What is over is counted and left out, so that a
+/// loop cannot fill the memory.
++SPAN_MAX_ITEMS = 128
+
+/// A piece of work. Nothing is kept for a span that is not sampled, and nothing changes after
+/// `finish`.
++Span = {
+    context: SpanContext
+    /// Identity of the span above, "" for the first of a trace.
+    parent_id: str = ""
+    /// Is the span above in another program?
+    parent_remote: bool = false
+    /// What is done, of low variety: `GET /orders/:id` and not `GET /orders/17`.
+    name: str
+    kind: SpanKind = SpanKind.Internal
+    /// Nanoseconds since 1970.
+    start_ns: i64
+    /// Set by `finish`, 0 until then.
+    end_ns: i64 = 0
+    attrs: [Attr] = []
+    events: [SpanEvent] = []
+    links: [SpanLink] = []
+    status: SpanStatus = SpanStatus.Unset
+    /// How many were left out for lack of room.
+    dropped_attrs: i64 = 0
+    dropped_events: i64 = 0
+    dropped_links: i64 = 0
+
+    /// Would it keep what is added now?
+    recording(self) : bool => self.context.sampled && self.end_ns == 0
+
+    /// Set an attribute, or change it. An empty key is ignored.
+    set(@self, key: str, value: AttrValue) {
+        if !self.recording() || key == "" { return }
+        for i in 0..len(self.attrs) {
+            if self.attrs[i].key == key {
+                self.attrs[i] = Attr{key, value}
+                return
+            }
+        }
+        if len(self.attrs) >= SPAN_MAX_ITEMS {
+            self.dropped_attrs += 1
+            return
+        }
+        @self.attrs.push(Attr{key, value})
+    }
+
+    /// `set` for a text.
+    set_text(@self, key: str, value: str) { @self.set(key, AttrValue.Text(value)) }
+    /// `set` for a whole number.
+    set_int(@self, key: str, value: i64) { @self.set(key, AttrValue.Int(value)) }
+
+    /// Note that something happened at `now_ns`.
+    event(@self, name: str, now_ns: i64, attrs: [Attr]) {
+        if !self.recording() { return }
+        if len(self.events) >= SPAN_MAX_ITEMS {
+            self.dropped_events += 1
+            return
+        }
+        @self.events.push(SpanEvent{name, at_ns: now_ns, attrs})
+    }
+
+    /// Point to a span of this or another trace. One that is not well formed is ignored.
+    link(@self, context: SpanContext, attrs: [Attr]) {
+        if !self.recording() || !context.valid() { return }
+        if len(self.links) >= SPAN_MAX_ITEMS {
+            self.dropped_links += 1
+            return
+        }
+        @self.links.push(SpanLink{context, attrs})
+    }
+
+    /// The work failed. The latest message counts, but nothing changes what `succeed` said.
+    error(@self, message: str) {
+        if self.recording() && self.status != SpanStatus.Ok { self.status = SpanStatus.Error(message) }
+    }
+
+    /// The work is known to be good, even if `error` was called.
+    succeed(@self) { if self.recording() { self.status = SpanStatus.Ok } }
+
+    /// The work ended at `now_ns`, or at its begin if that is later. Only the first call counts.
+    finish(@self, now_ns: i64) {
+        if self.end_ns != 0 { return }
+        self.end_ns = now_ns > self.start_ns ? now_ns : self.start_ns
+    }
+
+    /// Time from begin to end, 0 before the end.
+    duration_ns(self) : i64 => self.end_ns == 0 ? 0 : self.end_ns - self.start_ns
+
+    /// The span as OTLP writes it in JSON.
+    to_otlp(self) : str {
+        out = JsonObj.new()
+        @out.str("traceId", self.context.trace_id)
+        @out.str("spanId", self.context.span_id)
+        if self.context.state.entries != [] { @out.str("traceState", self.context.tracestate()) }
+        if self.parent_id != "" { @out.str("parentSpanId", self.parent_id) }
+        @out.int("flags", otlp_flags(self.context.sampled, self.parent_remote))
+        @out.str("name", self.name)
+        @out.int("kind", self.kind_number())
+        @out.str("startTimeUnixNano", "{self.start_ns}")
+        @out.str("endTimeUnixNano", "{self.end_ns}")
+        if self.attrs != [] { @out.raw("attributes", otlp_attrs(self.attrs)) }
+        if self.dropped_attrs > 0 { @out.int("droppedAttributesCount", self.dropped_attrs) }
+        if self.events != [] { @out.raw("events", json_array(self.events.map(otlp_event(it)))) }
+        if self.dropped_events > 0 { @out.int("droppedEventsCount", self.dropped_events) }
+        if self.links != [] { @out.raw("links", json_array(self.links.map(otlp_link(it)))) }
+        if self.dropped_links > 0 { @out.int("droppedLinksCount", self.dropped_links) }
+        when self.status {
+            SpanStatus.Unset => {}
+            SpanStatus.Ok => { @out.raw("status", "\{\"code\":1}") }
+            SpanStatus.Error { message } => { @out.raw("status", "\{\"code\":2,\"message\":{json_quote(message)}}") }
+        }
+        out.end()
+    }
+
+    -kind_number(self) : i64 {
+        when self.kind {
+            SpanKind.Internal => 1
+            SpanKind.Server => 2
+            SpanKind.Client => 3
+            SpanKind.Producer => 4
+            SpanKind.Consumer => 5
+        }
+    }
+}
+
+/// The flags of the header, and two bits more: that it is known whether the other span is in
+/// another program, and whether it is.
+otlp_flags(sampled: bool, remote: bool) : i64 => (sampled ? 1 : 0) + 256 + (remote ? 512 : 0)
+
+otlp_attrs(attrs: [Attr]) : str => json_array(attrs.map(otlp_attr(it)))
+
+otlp_attr(attr: Attr) : str => "\{\"key\":{json_quote(attr.key)},\"value\":{attr.value.to_otlp()}}"
+
+otlp_event(event: SpanEvent) : str {
+    out = JsonObj.new()
+    @out.str("timeUnixNano", "{event.at_ns}")
+    @out.str("name", event.name)
+    if event.attrs != [] { @out.raw("attributes", otlp_attrs(event.attrs)) }
+    out.end()
+}
+
+otlp_link(link: SpanLink) : str {
+    out = JsonObj.new()
+    @out.str("traceId", link.context.trace_id)
+    @out.str("spanId", link.context.span_id)
+    if link.context.state.entries != [] { @out.str("traceState", link.context.tracestate()) }
+    if link.attrs != [] { @out.raw("attributes", otlp_attrs(link.attrs)) }
+    @out.int("flags", otlp_flags(link.context.sampled, link.context.remote))
+    out.end()
+}
+
+// --- the tracer -----------------------------------------------------------------
+
+/// Makes spans. Its identities come from a generator that is set up once from a source of random
+/// bytes. A copy of a tracer would make the same ones again, so pass it on with `@`, and give each
+/// task its own from `new`.
++Tracer = {
+    -rng: Philox4x32
+    /// Which new traces are recorded.
+    sampler: Sampler = Sampler.Always
+    /// Record a trace that another program began if that program does. Otherwise the sampler decides
+    /// here too, which is right for requests from outside that could ask for anything.
+    follow_remote: bool = true
+
+    /// A tracer that records everything. Fails only if the source does.
+    new(@source: Entropy) : Tracer! {
+        data = @source.bytes(16) or err { fail err }
+        seed, stream = 0, 0
+        for data { if index < 8 { seed = (seed << 8) | it } else { stream = (stream << 8) | it } }
+        Tracer{rng: Philox4x32.with_stream(seed, stream)}
+    }
+
+    /// The first span of a new trace.
+    root(@self, name: str, now_ns: i64) : Span {
+        trace_id = @self.id(4)
+        context = SpanContext{trace_id, span_id: @self.id(2), sampled: self.sampler.keeps(trace_id)}
+        Span{context, name, start_ns: now_ns}
+    }
+
+    /// A span below `parent`, in the same trace. Without a well-formed parent it is a new trace.
+    child(@self, parent: SpanContext, name: str, now_ns: i64) : Span {
+        if !parent.valid() { return @self.root(name, now_ns) }
+        sampled = parent.remote && !self.follow_remote ? self.sampler.keeps(parent.trace_id) : parent.sampled
+        context = SpanContext{trace_id: parent.trace_id, span_id: @self.id(2), sampled, state: parent.state}
+        Span{context, parent_id: parent.span_id, parent_remote: parent.remote, name, start_ns: now_ns}
+    }
+
+    /// The span for a request with these headers, "" for one that is missing: below the span of the
+    /// caller, or a new trace if `traceparent` is missing or broken.
+    join(@self, traceparent: str, tracestate: str, name: str, now_ns: i64) : Span {
+        parent = SpanContext.parse(traceparent, tracestate) or SpanContext{}
+        @self.child(parent, name, now_ns)
+    }
+
+    /// `words` times 8 hex digits, not all zero.
+    -id(@self, words: i64) : str {
+        out, any = "", 0
+        while any == 0 {
+            out = ""
+            for 0..words {
+                word = @self.rng.next()
+                any = any | word
+                for shift in 0..8 { out += "0123456789abcdef"[(word >> (28 - 4 * shift)) & 15] }
+            }
+        }
+        out
+    }
+}
+
+// --- export ---------------------------------------------------------------------
+
+/// How an export went.
++ExportResult = {
+    /// The other side has them. It threw `rejected` of them away, for the given reason.
+    Done(rejected: i64, reason: str)
+    /// Not now. The same spans may be sent again, after `wait_ns` if that is above 0.
+    Later(wait_ns: i64, reason: str)
+    /// Sending the same again would be useless.
+    Refused(reason: str)
+}
+
+/// Takes finished spans somewhere.
++SpanExporter = trait {
+    /// Deliver the spans.
+    export(@self, spans: [Span]) : ExportResult
+}
+
+/// Keeps spans in memory, for tests.
++MemSpans: SpanExporter = {
+    /// Everything that was exported.
+    spans: [Span] = []
+    /// What the next exports give instead, first to last; those spans are not kept.
+    answers: [ExportResult] = []
+
+    export(@self, spans: [Span]) : ExportResult {
+        if len(self.answers) > 0 {
+            answer = self.answers[0]
+            self.answers = self.answers.skip(1)
+            return answer
+        }
+        self.spans = self.spans + spans
+        ExportResult.Done(0, "")
+    }
+
+    /// The first span with this name.
+    find(self, name: str) : Span? {
+        for self.spans { if it.name == name { return it } }
+        none
+    }
+
+    /// All spans as text, one a line, each below its parent and in the order of their begin, with
+    /// duration, attributes and error. A span whose parent is missing stands at the left.
+    tree(self) : str {
+        spans = self.spans.sorted_by(|a, b| => a.start_ns < b.start_ns)
+        below: {str: [i64]} = {}
+        known: {str: bool} = {}
+        for spans { known[it.context.trace_id + it.context.span_id] = true }
+        for at in 0..len(spans) {
+            s = spans[at]
+            above = s.context.trace_id + s.parent_id
+            // The empty text stands for the left margin.
+            key = s.parent_id != s.context.span_id && known.has(above) ? above : ""
+            below[key] = (below[key] or []) + [at]
+        }
+        out = ""
+        open = (below[""] or []).reversed()
+        depth = open.map(0)
+        while len(open) > 0 {
+            s = spans[@open.pop() or 0]
+            level = @depth.pop() or 0
+            out += repeat("  ", level) + span_line(s) + "\n"
+            for (below[s.context.trace_id + s.context.span_id] or []).reversed() {
+                @open.push(it)
+                @depth.push(level + 1)
+            }
+        }
+        out
+    }
+}
+
+/// `load orders 12.5 ms db.rows=12 error: gone`
+span_line(s: Span) : str {
+    out = "{s.name} {to_float(s.duration_ns()) / 1000000.0} ms"
+    for s.attrs { out += " {it.key}={attr_text(it.value)}" }
+    when s.status {
+        SpanStatus.Error { message } => out + " error: {message}"
+        else => out
+    }
+}
+
+attr_text(value: AttrValue) : str {
+    when value {
+        AttrValue.Text { value: x } => x
+        AttrValue.Int { value: x } => "{x}"
+        AttrValue.Float { value: x } => "{x}"
+        AttrValue.Bool { value: x } => "{x}"
+        AttrValue.Texts { values } => "[" + values.join(",") + "]"
+        AttrValue.Ints { values } => "[" + values.map("{it}").join(",") + "]"
+    }
+}
+
+/// The answer to a request.
++OtlpReply = {
+    /// HTTP status.
+    status: i64
+    body: str = ""
+    /// The header `Retry-After`, or "".
+    retry_after: str = ""
+}
+
+/// Makes HTTP requests for the exporter.
++OtlpSender = trait {
+    /// POST `body` to `url`. `headers` are names and values in turn. Fails if there is no answer.
+    post(@self, url: str, headers: [str], body: str) : OtlpReply!
+}
+
+/// Sends spans to a collector as OTLP in JSON over HTTP.
++OtlpExporter: SpanExporter = {
+    /// The whole address, such as `http://localhost:4318/v1/traces`.
+    url: str
+    /// Makes the requests.
+    sender: OtlpSender
+    /// More headers, names and values in turn, for example for a key.
+    headers: [str] = []
+    /// What the program is. `service.name` should be there.
+    resource: [Attr] = []
+    /// Name of the library or part of the program that made the spans.
+    scope: str = "std.diag.trace"
+
+    /// An exporter for the service `service`.
+    new(url: str, service: str, sender: OtlpSender) : OtlpExporter {
+        OtlpExporter{url, sender, resource: [Attr.text("service.name", service)]}
+    }
+
+    /// The body of the request that carries `spans`.
+    body(self, spans: [Span]) : str {
+        list = json_array(spans.map(it.to_otlp()))
+        "\{\"resourceSpans\":[\{\"resource\":\{\"attributes\":{otlp_attrs(self.resource)}},\"scopeSpans\":[\{\"scope\":\{\"name\":{json_quote(self.scope)}},\"spans\":{list}}]}]}"
+    }
+
+    /// Send the spans. No answer, and the statuses 429, 502, 503 and 504, mean that it can be tried
+    /// again; `Retry-After` in seconds is respected.
+    export(@self, spans: [Span]) : ExportResult {
+        headers = ["Content-Type", "application/json"] + self.headers
+        reply = @self.sender.post(self.url, headers, self.body(spans)) or err { return ExportResult.Later(0, "{err}") }
+        if reply.status >= 200 && reply.status < 300 {
+            part = json_valid(reply.body) ? json_get_raw_or(reply.body, "partialSuccess", "\{}") : "\{}"
+            // A 64 bit number, which JSON may carry as a text.
+            lost = json_get_str(part, "rejectedSpans") or json_get_raw_or(part, "rejectedSpans", "0")
+            return ExportResult.Done(json_parse_int(lost) or 0, json_get_str(part, "errorMessage") or "")
+        }
+        reason = "the collector answered {reply.status}"
+        for [429, 502, 503, 504] {
+            if it == reply.status { return ExportResult.Later(retry_wait_ns(reply.retry_after), reason) }
+        }
+        ExportResult.Refused(reason)
+    }
+}
+
+/// The nanoseconds that a `Retry-After` in seconds asks for, at most an hour. A date gives 0, which
+/// leaves the wait to the queue.
+retry_wait_ns(value: str) : i64 {
+    if value == "" || byte_len(value) > 9 { return 0 }
+    for 0..byte_len(value) { if byte_at(value, it) < 48 || byte_at(value, it) > 57 { return 0 } }
+    min(to_i64(value) or 0, 3600) * 1000000000
+}
+
+/// Collects finished spans and delivers them in batches, again and again if the other side is not
+/// there for a while. It never blocks and never grows over its limit: what is too much is thrown
+/// away and counted. Call `pump` from time to time and `drain` at the end.
++SpanQueue = {
+    /// Most spans in one export.
+    batch: i64 = 512
+    /// Most spans that wait.
+    max_waiting: i64 = 2048
+    /// A batch that is not full goes when its oldest span waited this long.
+    delay_ns: i64 = 5000000000
+    /// How often one batch is tried, and how long to wait after the first failure; the wait doubles
+    /// with each one, up to 30 seconds.
+    max_tries: i64 = 5
+    retry_ns: i64 = 1000000000
+    /// How many spans were delivered, and how many were lost here or there.
+    sent: i64 = 0
+    dropped: i64 = 0
+    /// Why the latest export went wrong, or "".
+    last_error: str = ""
+    -waiting: [Span] = []
+    -tries: i64 = 0
+    /// Nothing is sent before.
+    -not_before_ns: i64 = 0
+
+    /// Take a finished span. Spans that are not sampled are ignored, and so are unfinished ones.
+    add(@self, span: Span) {
+        if !span.context.sampled || span.end_ns == 0 { return }
+        if len(self.waiting) >= self.max_waiting {
+            self.dropped += 1
+            return
+        }
+        @self.waiting.push(span)
+    }
+
+    /// How many spans wait.
+    len(self) : i64 => len(self.waiting)
+
+    /// Would `pump` send something at `now_ns`?
+    due(self, now_ns: i64) : bool {
+        if len(self.waiting) == 0 || now_ns < self.not_before_ns { return false }
+        self.tries > 0 || len(self.waiting) >= self.batch || now_ns - self.waiting[0].end_ns >= self.delay_ns
+    }
+
+    /// Send one batch if it is time. Was something sent or given up?
+    pump(@self, @exporter: SpanExporter, now_ns: i64) : bool => self.due(now_ns) && @self.deliver(@exporter, now_ns)
+
+    /// Send everything now, for the end of the program. Stops at the first batch that does not get
+    /// through; what is left stays, and its number is given.
+    drain(@self, @exporter: SpanExporter, now_ns: i64) : i64 {
+        while len(self.waiting) > 0 { break if !@self.deliver(@exporter, now_ns) }
+        len(self.waiting)
+    }
+
+    -deliver(@self, @exporter: SpanExporter, now_ns: i64) : bool {
+        spans = self.waiting.take(max(self.batch, 1))
+        when @exporter.export(spans) {
+            ExportResult.Done { rejected, reason } => {
+                lost = clamp(rejected, 0, len(spans))
+                self.sent += len(spans) - lost
+                self.dropped += lost
+                self.last_error = reason
+            }
+            ExportResult.Refused { reason } => {
+                self.dropped += len(spans)
+                self.last_error = reason
+            }
+            ExportResult.Later { wait_ns, reason } => {
+                self.last_error = reason
+                self.tries += 1
+                if self.tries < self.max_tries {
+                    self.not_before_ns = now_ns + (wait_ns > 0 ? wait_ns : self.pause_ns(spans[0]))
+                    return false
+                }
+                self.dropped += len(spans)
+            }
+        }
+        self.waiting = self.waiting.skip(len(spans))
+        self.tries, self.not_before_ns = 0, 0
+        true
+    }
+
+    /// The wait after a failure, between half and the whole of what is due. The identity of a span
+    /// is random, so that many programs do not come back at the same moment.
+    -pause_ns(self, first: Span) : i64 {
+        whole = clamp(self.retry_ns, 1, 30000000000)
+        for 1..self.tries { whole = min(whole * 2, 30000000000) }
+        digits = byte_slice(first.context.span_id, 13, 16)
+        part = is_lower_hex(digits) ? hex_value(digits, 0) : 0
+        whole / 2 + whole / 2 * part / 4096
+    }
+}
+
+// --- tests ----------------------------------------------------------------------
+
+EXAMPLE_PARENT = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+
+test_tracer() : Tracer {
+    source = SeededEntropy.new(7)
+    Tracer.new(@source) or Tracer{rng: Philox4x32.new(0)}
+}
+
+test "traceparent is read and written" {
+    c = SpanContext.parse(EXAMPLE_PARENT, "congo=t61rcWkgMzE") or SpanContext{}
+    #assert(c.valid() && c.sampled && c.remote)
+    assert_eq(c.trace_id, "4bf92f3577b34da6a3ce929d0e0e4736")
+    assert_eq(c.span_id, "00f067aa0ba902b7")
+    assert_eq(c.traceparent(), EXAMPLE_PARENT)
+    assert_eq(c.tracestate(), "congo=t61rcWkgMzE")
+    no = SpanContext.parse(replace(EXAMPLE_PARENT, "-01", "-fe"), "") or SpanContext{}
+    #assert(no.valid() && !no.sampled)
+    // Only the flag that is known goes out.
+    assert_eq(no.traceparent(), replace(EXAMPLE_PARENT, "-01", "-00"))
+    later = SpanContext.parse(replace(EXAMPLE_PARENT, "00-4", "cc-4") + "-what", "a=b,a=c") or SpanContext{}
+    #assert(later.valid() && later.sampled)
+    assert_eq(later.tracestate(), "")
+}
+
+test "a broken traceparent is refused" {
+    for [
+        "", "00", EXAMPLE_PARENT + "-", EXAMPLE_PARENT + "0", " " + EXAMPLE_PARENT, EXAMPLE_PARENT + " ",
+        "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        "0G-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01",
+        "00-00000000000000000000000000000000-00f067aa0ba902b7-01",
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0x",
+        "00-4bf92f3577b34da6a3ce929d0e0e473-600f067aa0ba902b7-01",
+        "00_4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        "cc-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01x",
+        "00-4bf92f3577b34da6a3ce929d0e0e47é-00f067aa0ba902b7-01"
+    ] { #assert_err(SpanContext.parse(it, "")) }
+}
+
+test "tracestate keeps to its grammar" {
+    s = VendorState.parse(" a=1 ,, 0t/x@sys = 2=,") or VendorState{}
+    assert_eq(s.text(), "")
+    s = VendorState.parse("a=1 ,\t, 0t/x@sys=2 3,b_-*/9=~") or VendorState{}
+    assert_eq(s.text(), "a=1,0t/x@sys=2 3,b_-*/9=~")
+    assert_eq(s.get("0t/x@sys"), "2 3")
+    assert_eq(s.get("x"), none)
+    assert_eq((VendorState.parse("") or VendorState{entries: [VendorEntry{key: "x", value: ""}]}).text(), "")
+    for ["a", "a=", "=1", "A=1", "0a=1", "a=1,a=2", "a=b=c", "a=é", "é=1", "a@=1", "@a=1", "a@b@c=1", "a@0=1", "a b=1", "a=\u{7f}", repeat("a", 257) + "=1", "a=" + repeat("b", 257), "a@" + repeat("b", 15) + "=1", repeat("a", 242) + "@b=1"] {
+        #assert_err(VendorState.parse(it))
+    }
+    for [repeat("a", 256) + "=1", "a=" + repeat("b", 256), repeat("0", 241) + "@" + repeat("b", 14) + "=1"] {
+        assert_eq((VendorState.parse(it) or VendorState{}).text(), it)
+    }
+    many: [str] = []
+    for 0..33 { @many.push("k{it}=1") }
+    #assert_err(VendorState.parse(many.join(",")))
+    assert_eq(len((VendorState.parse(many.take(32).join(",")) or VendorState{}).entries), 32)
+}
+
+test "a changed entry of tracestate moves to the front" {
+    s = VendorState.parse("a=1,b=2,c=3") or VendorState{}
+    #assert(@s.put("b", "9") or false)
+    assert_eq(s.text(), "b=9,a=1,c=3")
+    #assert(@s.remove("a") && !@s.remove("a"))
+    #assert_err(@s.put("B", "9"))
+    #assert_err(@s.put("b", "9 "))
+    for 0..40 { _ = @s.put("k{it}", "v") }
+    #assert(len(s.entries) == 32 && s.get("k39") == "v" && s.get("k7") == none)
+}
+
+test "a tracestate that is too long loses the long entries first, then the old ones" {
+    s = VendorState{}
+    _ = @s.put("old", "1")
+    _ = @s.put("long", repeat("x", 200))
+    _ = @s.put("new", "2")
+    assert_eq(byte_len(s.text_within(512)), byte_len(s.text()))
+    assert_eq(s.text_within(100), "new=2,old=1")
+    assert_eq(s.text_within(10), "new=2")
+    assert_eq(s.text_within(4), "")
+}
+
+test "sampling takes the part that was asked for" {
+    tracer = test_tracer()
+    half = Sampler.ratio(0.5) or Sampler.Never
+    taken = 0
+    for 0..4000 { if half.keeps(@tracer.root("x", 1).context.trace_id) { taken += 1 } }
+    #assert(taken > 1850 && taken < 2150)
+    zero = Sampler.ratio(0.0) or Sampler.Always
+    one = Sampler.ratio(1.0) or Sampler.Never
+    low, high = repeat("f", 18) + repeat("0", 14), repeat("f", 32)
+    #assert(!zero.keeps(low) && !zero.keeps(high) && one.keeps(low) && one.keeps(high) && !half.keeps(low) && half.keeps(high))
+    #assert(!half.keeps("") && !half.keeps(repeat("F", 32)))
+    for [0.0 - 0.1, 1.1, 0.0 / 0.0] { #assert_err(Sampler.ratio(it)) }
+}
+
+test "children stay in the trace of their parent" {
+    tracer = test_tracer()
+    root = @tracer.root("root", 5)
+    child = @tracer.child(root.context, "child", 6)
+    #assert(root.context.valid() && root.parent_id == "" && root.context.sampled)
+    #assert(child.context.trace_id == root.context.trace_id && child.parent_id == root.context.span_id && child.context.span_id != root.context.span_id && !child.parent_remote)
+    joined = @tracer.join(EXAMPLE_PARENT, "a=1", "in", 7)
+    #assert(joined.parent_id == "00f067aa0ba902b7" && joined.parent_remote && joined.context.tracestate() == "a=1" && !joined.context.remote)
+    #assert(@tracer.join("nonsense", "a=1", "in", 7).parent_id == "")
+    // A caller that does not record is followed, unless the sampler has the say.
+    quiet = replace(EXAMPLE_PARENT, "-01", "-00")
+    #assert(!@tracer.join(quiet, "", "in", 7).recording())
+    tracer.follow_remote = false
+    #assert(@tracer.join(quiet, "", "in", 7).recording())
+    tracer.sampler = Sampler.Never
+    #assert(!@tracer.join(EXAMPLE_PARENT, "", "in", 7).recording() && !@tracer.root("r", 7).recording() && @tracer.child(root.context, "c", 7).recording())
+}
+
+test "a span keeps what is added until it is finished, up to its limits" {
+    tracer = test_tracer()
+    s = @tracer.root("work", 100)
+    @s.set_int("n", 1)
+    @s.set_int("n", 2)
+    @s.set_text("", "x")
+    @s.error("first")
+    @s.error("second")
+    assert_eq(s.status, SpanStatus.Error("second"))
+    @s.succeed()
+    @s.error("late")
+    assert_eq(s.status, SpanStatus.Ok)
+    @s.link(SpanContext{}, [])
+    for 0..200 {
+        @s.set_int("k{it}", it)
+        @s.event("e", 101, [])
+        @s.link(s.context, [])
+    }
+    #assert(len(s.attrs) == 128 && s.dropped_attrs == 73 && len(s.events) == 128 && s.dropped_events == 72 && len(s.links) == 128 && s.dropped_links == 72)
+    assert_eq(s.duration_ns(), 0)
+    @s.finish(90)
+    @s.finish(500)
+    @s.set_int("n", 3)
+    #assert(s.end_ns == 100 && s.attrs[0] == Attr.int("n", 2))
+    tracer.sampler = Sampler.Never
+    quiet = @tracer.root("work", 100)
+    @quiet.set_int("n", 1)
+    @quiet.error("x")
+    #assert(quiet.attrs == [] && quiet.status == SpanStatus.Unset)
+}
+
+/// Gives a prepared answer, and has no route when the status is 0.
+FakeSender: OtlpSender = {
+    status: i64
+    calls: i64 = 0
+    body: str = ""
+    retry_after: str = ""
+
+    post(@self, url: str, headers: [str], body: str) : OtlpReply! {
+        self.calls += 1
+        ensure self.status != 0 else { fail "no route to {url}" }
+        assert_eq(headers, ["Content-Type", "application/json", "Key", "k"])
+        #assert(json_valid(body))
+        OtlpReply{status: self.status, body: self.body, retry_after: self.retry_after}
+    }
+}
+
+test "spans are written as the collector wants them" {
+    c = SpanContext{trace_id: "4bf92f3577b34da6a3ce929d0e0e4736", span_id: "00f067aa0ba902b7", sampled: true}
+    s = Span{context: c, parent_id: "00f067aa0ba902b8", parent_remote: true, name: "a \"b\"", kind: SpanKind.Server, start_ns: 1700000000000000000}
+    @s.set_text("t", "x\n")
+    @s.set_int("i", 9007199254740993)
+    @s.set("f", AttrValue.Float(1.5))
+    @s.set("nan", AttrValue.Float(0.0 / 0.0))
+    @s.set("b", AttrValue.Bool(true))
+    @s.set("l", AttrValue.Ints([1, 2]))
+    @s.event("e", 1700000000000000001, [Attr.int("n", 1)])
+    @s.link(SpanContext.parse(EXAMPLE_PARENT, "a=1") or c, [])
+    @s.error("bad")
+    @s.finish(1700000000000000002)
+    out = OtlpExporter.new("http://x/v1/traces", "shop", FakeSender{status: 200})
+    text = out.body([s])
+    #assert(json_valid(text))
+    assert_eq(json_get_path(text, "resourceSpans.0.resource.attributes") or "", r#"[{"key":"service.name","value":{"stringValue":"shop"}}]"#)
+    assert_eq(json_get_path(text, "resourceSpans.0.scopeSpans.0.spans.0") or "", s.to_otlp())
+    assert_eq(s.to_otlp(), r#"{"traceId":"4bf92f3577b34da6a3ce929d0e0e4736","spanId":"00f067aa0ba902b7","parentSpanId":"00f067aa0ba902b8","flags":769,"name":"a \"b\"","kind":2,"startTimeUnixNano":"1700000000000000000","endTimeUnixNano":"1700000000000000002","attributes":[{"key":"t","value":{"stringValue":"x\n"}},{"key":"i","value":{"intValue":"9007199254740993"}},{"key":"f","value":{"doubleValue":1.5}},{"key":"nan","value":{"doubleValue":"NaN"}},{"key":"b","value":{"boolValue":true}},{"key":"l","value":{"arrayValue":{"values":[{"intValue":"1"},{"intValue":"2"}]}}}],"events":[{"timeUnixNano":"1700000000000000001","name":"e","attributes":[{"key":"n","value":{"intValue":"1"}}]}],"links":[{"traceId":"4bf92f3577b34da6a3ce929d0e0e4736","spanId":"00f067aa0ba902b7","traceState":"a=1","flags":769}],"status":{"code":2,"message":"bad"}}"#)
+}
+
+/// What the exporter makes of an answer.
+export_with(sender: FakeSender) : ExportResult {
+    tracer = test_tracer()
+    out = OtlpExporter.new("http://x/v1/traces", "shop", sender)
+    out.headers = ["Key", "k"]
+    @out.export([@tracer.root("a", 1)])
+}
+
+test "answers of the collector" {
+    assert_eq(export_with(FakeSender{status: 200, body: "\{}"}), ExportResult.Done(0, ""))
+    assert_eq(export_with(FakeSender{status: 200}), ExportResult.Done(0, ""))
+    assert_eq(export_with(FakeSender{status: 200, body: r#"{"partialSuccess":{"rejectedSpans":"3","errorMessage":"old"}}"#}), ExportResult.Done(3, "old"))
+    assert_eq(export_with(FakeSender{status: 200, body: r#"{"partialSuccess":{"rejectedSpans":2}}"#}), ExportResult.Done(2, ""))
+    assert_eq(export_with(FakeSender{status: 503, retry_after: "7"}), ExportResult.Later(7000000000, "the collector answered 503"))
+    assert_eq(export_with(FakeSender{status: 429, retry_after: "Wed, 21 Oct 2015 07:28:00 GMT"}), ExportResult.Later(0, "the collector answered 429"))
+    assert_eq(export_with(FakeSender{status: 429, retry_after: "999999999"}), ExportResult.Later(3600000000000, "the collector answered 429"))
+    assert_eq(export_with(FakeSender{status: 400}), ExportResult.Refused("the collector answered 400"))
+    assert_eq(export_with(FakeSender{status: 0}), ExportResult.Later(0, "no route to http://x/v1/traces"))
+}
+
+/// `n` finished spans, which end at `at_ns`.
+some_spans(n: i64, at_ns: i64) : [Span] {
+    tracer = test_tracer()
+    out: [Span] = []
+    for 0..n {
+        s = @tracer.root("s{it}", at_ns)
+        @s.finish(at_ns)
+        @out.push(s)
+    }
+    out
+}
+
+test "a queue sends full batches at once and others after a while" {
+    queue = SpanQueue{batch: 3, delay_ns: 100, max_waiting: 7}
+    out = MemSpans{}
+    for some_spans(9, 1000) { @queue.add(it) }
+    #assert(queue.len() == 7 && queue.dropped == 2)
+    #assert(@queue.pump(@out, 1000) && @queue.pump(@out, 1000) && !@queue.pump(@out, 1099) && @queue.pump(@out, 1100) && !@queue.pump(@out, 9999))
+    #assert(queue.sent == 7 && queue.len() == 0 && len(out.spans) == 7 && out.spans[6].name == "s6")
+    tracer = test_tracer()
+    @queue.add(@tracer.root("not finished", 1))
+    tracer.sampler = Sampler.Never
+    quiet = @tracer.root("not sampled", 1)
+    @quiet.finish(2)
+    @queue.add(quiet)
+    assert_eq(queue.len(), 0)
+}
+
+test "a queue tries again, later and later, and gives up in the end" {
+    away = ExportResult.Later(0, "away")
+    queue = SpanQueue{delay_ns: 0, retry_ns: 1000, max_tries: 4}
+    out = MemSpans{answers: [away, away, ExportResult.Later(77, "busy")]}
+    for some_spans(2, 0) { @queue.add(it) }
+    // An end of 0 stands for no end.
+    assert_eq(queue.len(), 0)
+    for some_spans(2, 1) { @queue.add(it) }
+    now, waits = 1, [0]
+    for 0..3 {
+        #assert(!@queue.pump(@out, now))
+        from = now
+        while !queue.due(now) { now += 1 }
+        @waits.push(now - from)
+    }
+    #assert(waits[1] >= 500 && waits[1] <= 1000 && waits[2] >= 1000 && waits[2] <= 2000 && waits[3] == 77)
+    assert_eq(queue.last_error, "busy")
+    #assert(@queue.pump(@out, now) && queue.sent == 2 && queue.last_error == "")
+    out.answers = [away, away, away, away, ExportResult.Refused("bad"), ExportResult.Done(1, "old"), away]
+    for 0..4 {
+        for some_spans(2, 1) { @queue.add(it) }
+        now += 100000
+        if it == 0 { for 0..3 { #assert(!@queue.pump(@out, now + it * 100000)) } }
+        now += 300000
+        _ = @queue.pump(@out, now)
+    }
+    #assert(queue.dropped >= 5 && queue.sent + queue.dropped + queue.len() == 10)
+    out.answers = [away]
+    left = queue.len()
+    assert_eq(@queue.drain(@out, now), left)
+    assert_eq(@queue.drain(@out, now), 0)
+}
+
+test "spans in memory are shown as a tree" {
+    tracer, out, queue = test_tracer(), MemSpans{}, SpanQueue{}
+    root = @tracer.root("GET /orders", 1000000)
+    a = @tracer.child(root.context, "load", 2000000)
+    @a.set_int("rows", 12)
+    @a.finish(3500000)
+    b = @tracer.child(root.context, "render", 4000000)
+    c = @tracer.child(b.context, "template", 4000000)
+    @c.error("missing")
+    @c.finish(5000000)
+    @b.finish(5000000)
+    @root.finish(9000000)
+    for [c, b, a, root, @tracer.join(EXAMPLE_PARENT, "", "never finished", 0)] { @queue.add(it) }
+    assert_eq(@queue.drain(@out, 9000000), 0)
+    assert_eq(out.tree(), "GET /orders 8 ms\n  load 1.5 ms rows=12\n  render 1 ms\n    template 1 ms error: missing\n")
+    #assert(out.find("load") != none && out.find("x") == none)
+}

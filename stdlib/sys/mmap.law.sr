@@ -1,0 +1,115 @@
+//! Laws for `std.sys.mmap`: pages, permissions, bounds and names of shared memory.
+
+/// A readable and writable region over `xs`.
+law_region(xs: _) : MmapRegion => MmapRegion.over(xs, MM_PROT_READ | MM_PROT_WRITE, false)
+
+#law("rounding up gives the next page boundary")
+mmap_pages(n: i64) {
+    ensure n >= 0 && n <= 9223372036854771712 else { return }
+    r = mm_round_up(n)
+    #assert((r & 4095) == 0 && r >= n && r - n < 4096 && mm_page_count(n) * 4096 == r)
+}
+
+#law("no size rounds to a negative one")
+mmap_page_limits(n: i64) {
+    #assert(mm_round_up(n) >= 0 && (n > 0 || mm_round_up(n) == 0))
+}
+
+#law("permissions are the three bits, in the text too")
+mmap_permissions(prot: i64) {
+    r = MmapRegion.over([1], prot, false)
+    #assert(r.can_read() == ((prot & 1) != 0) && r.can_write() == ((prot & 2) != 0) && r.can_exec() == ((prot & 4) != 0))
+    t = mm_prot_str(prot)
+    #assert((t[0] == "r") == r.can_read() && (t[1] == "w") == r.can_write() && (t[2] == "x") == r.can_exec())
+    #assert((r.read_u8(0) or -1) == if r.can_read() { 1 } else { -1 } && (@r.write_u8(0, 2) or false) == r.can_write())
+}
+
+#law("a range is inside exactly when both ends are, however large")
+mmap_bounds(size: i64, off: i64, n: i64) {
+    ensure size >= 0 else { return }
+    r = MmapRegion.{size}
+    #assert(r.in_bounds(off, n) == (off >= 0 && n >= 0 && off <= size && n <= size - off))
+}
+
+#law("a byte is stored as its low eight bits, and only there")
+mmap_byte(xs: _, off: i64, v: i64) {
+    r = law_region(xs)
+    before = r.data
+    n = host.sys_arr_len(xs)
+    #assert((@r.write_u8(off, v) or false) == (off >= 0 && off < n) && r.dirty == (off >= 0 && off < n))
+    for before { #assert((r.read_u8(index) or -1) == if index == off { v & 255 } else { xs[index] & 255 }) }
+    #assert((r.read_u8(n) or -1) == -1 && (r.read_u8(-1) or -1) == -1)
+}
+
+#law("a 32-bit number is four bytes with the lowest first")
+mmap_word(v: i64, off: i64) {
+    r = law_region([1, 2, 3, 4, 5, 6, 7, 8])
+    at = off & 7
+    ok = @r.write_u32_le(at, v) or false
+    #assert(ok == (at <= 4))
+    if ok {
+        #assert((r.read_u32_le(at) or -1) == (v & 4294967295))
+        for 0..8 { #assert(r.data[it] == if it >= at && it < at + 4 { (v >> (8 * (it - at))) & 255 } else { it + 1 }) }
+    } else {
+        #assert(r.data == [1, 2, 3, 4, 5, 6, 7, 8] && !r.dirty && (r.read_u32_le(at) or -1) == -1)
+    }
+}
+
+#law("a block is written whole or not at all, and reads back")
+mmap_block(xs: _, ys: _, off: i64) {
+    r = law_region(xs)
+    before = r.data
+    n = host.sys_arr_len(ys)
+    fits = off >= 0 && off <= host.sys_arr_len(xs) && n <= host.sys_arr_len(xs) - off
+    #assert((@r.write_bytes(off, ys) or -1) == if fits { n } else { -1 })
+    if fits {
+        #assert((r.read_bytes(off, n) or [-1]) == law_region(ys).data)
+        #assert(r.data[0..off] == before[0..off] && r.data[(off + n)..r.size] == before[(off + n)..r.size])
+    } else {
+        #assert(r.data == before)
+    }
+}
+
+#law("an unmapped region has nothing left")
+mmap_unmapped(xs: _, off: i64) {
+    r = law_region(xs)
+    #assert(@r.unmap() && !@r.unmap() && r.size == 0 && r.data == [])
+    #assert((r.read_u8(off) or -1) == -1 && !(@r.write_u8(off, 1) or false) && !(@r.fill(1) or false) && !(@r.sync() or false))
+}
+
+#law("a private or unnamed region never writes a file")
+mmap_private(xs: _) {
+    r = law_region(xs)
+    @r.fill(3) or false
+    #assert(!(@r.sync() or true) && r.dirty)
+    q = MmapRegion.over(xs, MM_PROT_READ | MM_PROT_WRITE, true)
+    #assert(!(@q.sync() or true))
+}
+
+#law("a shared memory path is a file directly in its directory")
+mmap_shm(name: str) {
+    path = mm_shm_path(name) or ""
+    #assert((path != "") == mm_shm_valid(name))
+    full = mm_shm_name(name) or ""
+    #assert(full == "" || mm_shm_valid(full) && (full == name || full == "/" + name))
+    ensure full != "" else { return }
+    file = full[1..host.sys_str_len(full)]
+    #assert(file != "" && file != "." && file != ".." && host.sys_str_find(file, "/") < 0 && host.sys_byte_len(full) <= 255)
+    #assert((mm_shm_path(full) or "") == "/dev/shm/" + file && (mm_shm_name(name + "/x") or "") == "")
+}
+
+#law("of all short names only plain files are valid")
+mmap_shm_names(a: i64, b: i64, c: i64, n: i64) {
+    pieces = ["/", ".", "x", host.sys_chr(0), ""]
+    p = pieces[(a & 0xFFFF) % 5]
+    q = pieces[(b & 0xFFFF) % 5]
+    r = pieces[(c & 0xFFFF) % 5]
+    rest = p + q + r
+    plain = rest != "" && rest != "." && rest != ".." && p != "/" && q != "/" && r != "/" && p != pieces[3] && q != pieces[3] && r != pieces[3]
+    #assert(mm_shm_valid("/" + rest) == plain && !mm_shm_valid("y" + rest))
+    #assert((mm_shm_name("/" + rest) or "no") == if plain { "/" + rest } else { "no" })
+    // At most 255 bytes, counted with the slash.
+    long = "/"
+    for 0..(240 + (n & 31)) { long = long + "y" }
+    #assert(mm_shm_valid(long) == (240 + (n & 31) <= 254))
+}

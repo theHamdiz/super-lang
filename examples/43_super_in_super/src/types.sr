@@ -1,0 +1,725 @@
+//! What the checker knows about a value, and which types fit where.
+
+use std.core.str.{to_i64}
+use program
+use token
+use tree
+
++Type = {
+    /// Nothing is known: it fits everywhere, and everything fits.
+    Any
+    /// There is no value.
+    Nothing
+    /// The program does not get this far.
+    Never
+    Bool
+    Int(name: str)
+    Float(name: str)
+    Str
+    Duration
+    /// What a parameter `t: type` takes.
+    Meta
+    Optional(of: Type)
+    Fallible(of: Type)
+    List(of: Type)
+    Map(of: Type)
+    /// `{a: 1}`: types by the names of the fields.
+    Record(fields: _)
+    /// A struct or a sum: its number in `Program.types`, and the types that stand for its type
+    /// parameters, or nothing if they are not known.
+    Own(id: i64, args: _)
+    Fn(params: _, result: Type)
+    Chan(of: Type)
+    Task(of: Type)
+    Shared(of: Type)
+    /// A value of some type that declares the trait, which has this key in `TypeEntry.declared`.
+    Trait(key: str)
+    /// The number of a unit, or -1 for `host`.
+    Module(unit: i64)
+    /// A type parameter of the function that is called.
+    Param(name: str)
+    /// A place for values of the type `of` that meet the condition with the number `id`. A value is
+    /// never of such a type.
+    Where(id: i64, name: str, of: Type)
+}
+
++Fit = {
+    Yes
+    /// The value may be `none` or an error, and would fit without that.
+    Unhandled
+    No
+}
+
++INT = Type.Int("i64")
++FLOAT = Type.Float("f64")
++NONE = Type.Optional(Type.Never)
+
++is_any(type: Type) : bool {
+    when type {
+        Type.Any => true
+        else => false
+    }
+}
+
++is_nothing(type: Type) : bool {
+    when type {
+        Type.Nothing => true
+        else => false
+    }
+}
+
++is_never(type: Type) : bool {
+    when type {
+        Type.Never => true
+        else => false
+    }
+}
+
++is_int(type: Type) : bool {
+    when type {
+        Type.Where { id: _, name: _, of } => is_int(of)
+        Type.Int { name: _ } => true
+        else => false
+    }
+}
+
++is_number(type: Type) : bool {
+    when type {
+        Type.Where { id: _, name: _, of } => is_number(of)
+        Type.Int { name: _ } => true
+        Type.Float { name: _ } => true
+        else => false
+    }
+}
+
+/// What numbers of fewer than 64 bits go from and to, by the names of their types.
++BOUNDS = {
+    i8: [-128, 127], i16: [-32768, 32767], i32: [-2147483648, 2147483647]
+    u8: [0, 255], u16: [0, 65535], u32: [0, 4294967295]
+}
+
+/// What stands for them in a shape. The letters of `runtime.c` are the same.
+LETTERS = {i8: "x", i16: "h", i32: "w", u8: "X", u16: "H", u32: "W", f32: "g"}
+
+/// The name of the type if its numbers have fewer than 64 bits, or "".
++narrow(type: Type) : str {
+    when type {
+        Type.Where { id: _, name: _, of } => narrow(of)
+        Type.Int { name } => LETTERS.has(name) ? name : ""
+        Type.Float { name } => LETTERS.has(name) ? name : ""
+        else => ""
+    }
+}
+
+/// The type that numbers of the type `type` are computed with, which a variable has as well that
+/// begins as one: `i64` for `u8`, and `f64` for `f32`.
++wide(type: Type) : Type {
+    when type {
+        Type.Int { name } => LETTERS.has(name) ? INT : type
+        Type.Float { name } => LETTERS.has(name) ? FLOAT : type
+        Type.Optional { of } => is_number(of) ? Type.Optional(wide(of)) : type
+        else => type
+    }
+}
+
+/// Is every number of the type `got` one of the type `want`?
++covers(got: Type, want: Type) : bool {
+    a, b = narrow(got), narrow(want)
+    if b == "" || a == b { return true }
+    if a == "" || !BOUNDS.has(a) || !BOUNDS.has(b) { return false }
+    given, wanted = BOUNDS[a], BOUNDS[b]
+    wanted[0] <= given[0] && given[1] <= wanted[1]
+}
+
+/// The width of the numbers in a list, or in the lists in it: "" if that is 64 bits, or if they are no numbers.
++stored_as(type: Type) : str {
+    of = item_of(type) or return ""
+    is_number(of) ? narrow(of) : stored_as(of)
+}
+
+/// Is it known what a list of the type `type` holds?
++says_width(type: Type) : bool {
+    of = item_of(type) or return !is_any(type)
+    says_width(of)
+}
+
+/// Also `f64?` and `f64!`.
++is_float(type: Type) : bool {
+    when type {
+        Type.Where { id: _, name: _, of } => is_float(of)
+        Type.Float { name: _ } => true
+        Type.Optional { of } => is_float(of)
+        Type.Fallible { of } => is_float(of)
+        else => false
+    }
+}
+
+/// `T` of `T?` and `T!`, or `none` for any other type.
++inside(type: Type) : Type? {
+    when type {
+        Type.Optional { of } => of
+        Type.Fallible { of } => of
+        else => none
+    }
+}
+
+/// `type` without any `?` and `!`.
++handled(type: Type) : Type {
+    of = inside(type) or return type
+    handled(of)
+}
+
+/// The type of the values that a place of the type `type` holds.
++plain_type(type: Type) : Type {
+    when type {
+        Type.Where { id: _, name: _, of } => plain_type(of)
+        Type.Optional { of } => condition_of(of) == none ? type : Type.Optional(plain_type(of))
+        Type.Fallible { of } => condition_of(of) == none ? type : Type.Fallible(plain_type(of))
+        else => type
+    }
+}
+
+/// The type with a condition that `type` is, also as a `T?` or `T!`.
++condition_of(type: Type) : Type? {
+    when type {
+        Type.Where { id: _, name: _, of: _ } => type
+        Type.Optional { of } => condition_of(of)
+        Type.Fallible { of } => condition_of(of)
+        else => none
+    }
+}
+
+/// `T` of `[T]`, or `none`.
++item_of(type: Type) : Type? {
+    when type {
+        Type.List { of } => of
+        else => none
+    }
+}
+
++optional(type: Type) : Type {
+    when type {
+        Type.Optional { of: _ } => type
+        else => Type.Optional(type)
+    }
+}
+
+yes(is_so: bool) : Fit => is_so ? Fit.Yes : Fit.No
+
+/// How well all of several fit.
++both(a: Fit, b: Fit) : Fit {
+    if a == Fit.No || b == Fit.No { return Fit.No }
+    a == Fit.Unhandled || b == Fit.Unhandled ? Fit.Unhandled : Fit.Yes
+}
+
+/// Does a value of any type do for `want`?
+takes_all(want: Type) : bool {
+    when want {
+        Type.Any => true
+        Type.Never => true
+        Type.Nothing => true
+        Type.Meta => true
+        Type.Module { unit: _ } => true
+        Type.Param { name: _ } => true
+        else => false
+    }
+}
+
+/// The rules about types, for the types of a program.
++Types = {
+    /// Array of `TypeEntry`.
+    entries: _
+    /// Array of `TraitEntry`.
+    traits: _
+    /// What stands for the parameters of copies like `Stack[i64]`, by the number of the type.
+    args: _ = {}
+
+    /// The number of the pattern that the type `id` is a copy of, or `id`.
+    origin_of(self, id: i64) : i64 {
+        origin = self.entries[id].origin
+        origin < 0 ? id : origin
+    }
+
+    /// What stands for the type parameters of a struct or sum.
+    arguments(self, type: Type) : _ {
+        when type {
+            Type.Own { id, args } => len(args) > 0 ? args : self.args["{id}"] or []
+            else => []
+        }
+    }
+
+    /// The type as messages show it.
+    name(self, type: Type) : str {
+        when type {
+            Type.Any => "_"
+            Type.Nothing => "void"
+            Type.Never => "never"
+            Type.Bool => "bool"
+            Type.Int { name } => name
+            Type.Float { name } => name
+            Type.Str => "str"
+            Type.Duration => "duration"
+            Type.Meta => "type"
+            Type.Optional { of } => is_never(of) ? "none" : self.name(of) + "?"
+            Type.Fallible { of } => self.name(of) + "!"
+            Type.List { of } => "[" + self.name(of) + "]"
+            Type.Map { of } => "\{str: " + self.name(of) + "}"
+            Type.Record { fields: _ } => "\{…}"
+            Type.Own { id, args } => {
+                names = args.map(self.name(it)).join(", ")
+                len(args) == 0 || args.all(is_any(it)) ? self.entries[id].name : self.entries[id].name + "[" + names + "]"
+            }
+            Type.Fn { params, result } => {
+                names = []
+                for params { @names.push(self.name(it)) }
+                "(" + names.join(", ") + ") → " + self.name(result)
+            }
+            Type.Chan { of } => "chan[" + self.name(of) + "]"
+            Type.Task { of } => "task[" + self.name(of) + "]"
+            Type.Shared { of } => "shared " + self.name(of)
+            Type.Trait { key } => "trait " + self.trait_name(key)
+            Type.Module { unit: _ } => "module"
+            Type.Param { name } => name
+            Type.Where { id: _, name, of: _ } => name
+        }
+    }
+
+    /// The type as every file of the program can write it, with `_` for what is not known.
+    written(self, type: Type, program: Program, at: Expr) : TypeExpr {
+        kind = when type {
+            Type.Bool => TypeKind.Named("bool")
+            Type.Int { name } => TypeKind.Named(name)
+            Type.Float { name } => TypeKind.Named(name)
+            Type.Str => TypeKind.Named("str")
+            Type.Duration => TypeKind.Named("duration")
+            Type.Optional { of } => TypeKind.Optional(self.written(of, program, at))
+            Type.Fallible { of } => TypeKind.Fallible(self.written(of, program, at))
+            Type.List { of } => TypeKind.List(self.written(of, program, at))
+            Type.Chan { of } => TypeKind.Chan(self.written(of, program, at))
+            Type.Map { of } => TypeKind.Map(self.written(Type.Str, program, at), self.written(of, program, at))
+            Type.Record { fields } => {
+                all = Type.Never
+                for name in fields { all = self.join(all, fields[name]) or Type.Any }
+                TypeKind.Map(self.written(Type.Str, program, at), self.written(all, program, at))
+            }
+            Type.Own { id } => {
+                entry = self.entries[id]
+                TypeKind.Named(with_home(entry.key == "" ? entry.name : entry.key, entry.unit))
+            }
+            Type.Fn { params, result } => {
+                args = []
+                for params { @args.push(self.written(it, program, at)) }
+                TypeKind.Apply("Fn", args + [self.written(result, program, at)])
+            }
+            Type.Trait { key } => {
+                id = trait_id(key)
+                TypeKind.Named(id < 0 ? key : with_home(self.traits[id].item.name, self.traits[id].unit))
+            }
+            Type.Where { id, name, of: _ } => TypeKind.Named(with_home(name, program.conditionals[id].unit))
+            else => TypeKind.Named("_")
+        }
+        TypeExpr{kind, lo: at.lo, hi: at.hi}
+    }
+
+    trait_name(self, key: str) : str {
+        LANGUAGE_TRAITS.has(key) ? key : self.traits[trait_id(key)].item.name
+    }
+
+    /// Has the sum a case without fields? Those stand for their position as an integer.
+    has_plain_case(self, type: Type) : bool {
+        when type {
+            Type.Own { id } => self.entries[id].is_sum && self.entries[id].cases.any(len(it.fields) == 0)
+            else => false
+        }
+    }
+
+    /// Does the type declare the trait? Those that are built in have the traits of the language.
+    conforms(self, type: Type, key: str) : bool {
+        when type {
+            Type.Any => true
+            Type.Never => true
+            Type.Param { name: _ } => true
+            Type.Trait { key: _ } => true
+            Type.Own { id } => self.entries[id].declared.has(key)
+            else => LANGUAGE_TRAITS.has(key)
+        }
+    }
+
+    /// Does a `got` fit where a `want` is expected?
+    fit(self, got: Type, want: Type) : Fit {
+        if takes_all(want) || got == want { return Fit.Yes }
+        when want {
+            Type.Where { id: _, name: _, of } => { return self.fit(got, of) }
+            else => {}
+        }
+        when got {
+            Type.Where { id: _, name: _, of } => { return self.fit(of, want) }
+            Type.Any => { return Fit.Yes }
+            Type.Never => { return Fit.Yes }
+            Type.Module { unit: _ } => { return Fit.Yes }
+            Type.Param { name: _ } => { return Fit.Yes }
+            Type.Trait { key } => { return self.behind_trait(key, got, want) }
+            else => {}
+        }
+        when want {
+            Type.Trait { key } => { return yes(self.conforms(got, key)) }
+            else => {}
+        }
+        given, wanted = inside(got), inside(want)
+        if wanted != none {
+            if given != none && is_optional(got) == is_optional(want) { return self.fit(given, wanted) }
+            if is_nothing(got) && is_optional(want) || self.fit(got, wanted) == Fit.Yes { return Fit.Yes }
+        }
+        if given != none { return self.fit(given, want) == Fit.No ? Fit.No : Fit.Unhandled }
+        wanted == none ? self.fit_plain(got, want) : Fit.No
+    }
+
+    /// `s: Shape` is a value of one of the types that declare `Shape`. Which one it is, shows when
+    /// the program runs.
+    behind_trait(self, key: str, got: Type, want: Type) : Fit {
+        when want {
+            Type.Trait { key: other } => yes(key == other)
+            Type.Optional { of } => self.fit(got, of)
+            Type.Fallible { of } => self.fit(got, of)
+            else => yes(self.conforms(want, key))
+        }
+    }
+
+    /// The same for the elements of a list and other parts, which nothing looks at one by one.
+    fit_part(self, got: Type, want: Type) : Fit {
+        condition = condition_of(want)
+        if condition == none || is_any(got) || is_never(got) || condition_of(got) == condition { return self.fit(got, want) }
+        got == NONE ? Fit.Yes : Fit.No
+    }
+
+    /// Two known types, neither of them optional or fallible.
+    fit_plain(self, got: Type, want: Type) : Fit {
+        when want {
+            Type.Map { of } => {
+                when got {
+                    Type.Map { of: values } => self.fit_part(values, of)
+                    Type.Record { fields } => {
+                        fits = Fit.Yes
+                        for name in fields { fits = both(fits, self.fit_part(fields[name], of)) }
+                        fits
+                    }
+                    else => Fit.No
+                }
+            }
+            Type.Record { fields } => {
+                when got {
+                    Type.Map { of: _ } => Fit.Yes
+                    Type.Record { fields: given } => {
+                        fits = Fit.Yes
+                        for name in fields {
+                            fits = both(fits, given.has(name) ? self.fit(given[name], fields[name]) : Fit.No)
+                        }
+                        fits
+                    }
+                    else => Fit.No
+                }
+            }
+            Type.Fn { params, result } => {
+                when got {
+                    Type.Fn { params: takes, result: gives } => {
+                        if len(takes) != len(params) { return Fit.No }
+                        // A function gets what its caller passes, so parameters fit the other way.
+                        fits = self.fit(gives, result)
+                        for params { fits = both(fits, self.fit(it, takes[index])) }
+                        fits
+                    }
+                    else => Fit.No
+                }
+            }
+            Type.Int { name: _ } => yes(is_int(got) || self.has_plain_case(got))
+            Type.Float { name: _ } => yes(is_number(got))
+            else => {
+                if self.same_kind(got, want) { return self.fit_arguments(got, want) }
+                a, b = content(got), content(want)
+                if a == none || b == none || holder(got) != holder(want) { return Fit.No }
+                self.fit_part(a, b)
+            }
+        }
+    }
+
+    /// Are both values of one struct or sum, whatever stands for its type parameters?
+    same_kind(self, a: Type, b: Type) : bool {
+        when a {
+            Type.Own { id } => {
+                when b {
+                    Type.Own { id: other } => self.origin_of(id) == self.origin_of(other)
+                    else => false
+                }
+            }
+            else => false
+        }
+    }
+
+    /// A `Box[str]` is no `Box[i64]`. Nothing is said about numbers of different kinds.
+    fit_arguments(self, got: Type, want: Type) : Fit {
+        a, b = self.arguments(got), self.arguments(want)
+        if len(a) != len(b) { return Fit.Yes }
+        fits = Fit.Yes
+        for a { fits = both(fits, is_number(it) && is_number(b[index]) ? Fit.Yes : self.fit(it, b[index])) }
+        fits == Fit.No ? Fit.No : Fit.Yes
+    }
+
+    /// The type of a value that is an `a` on one path and a `b` on another; `none` if nothing but
+    /// `_` covers both.
+    join(self, a: Type, b: Type) : Type? {
+        if a == b || is_never(b) { return a }
+        if is_never(a) { return b }
+        if is_any(a) || is_any(b) { return Type.Any }
+        if condition_of(a) != none || condition_of(b) != none { return self.join(plain_type(a), plain_type(b)) }
+        // A path without a value gives `none`.
+        if is_nothing(a) { return optional(b) }
+        if is_nothing(b) { return optional(a) }
+        x, y = inside(a), inside(b)
+        if x != none || y != none {
+            if x != none && y != none && is_optional(a) != is_optional(b) { return none }
+            of = self.join(x or a, y or b) or return none
+            return is_optional(x == none ? b : a) ? Type.Optional(of) : Type.Fallible(of)
+        }
+        if is_number(a) && is_number(b) { return wide(is_int(a) ? b : a) }
+        if self.same_kind(a, b) {
+            if self.fit(a, b) != Fit.Yes { return none }
+            return id_of(a) == id_of(b) ? without_arguments(a) : Type.Any
+        }
+        when a {
+            Type.List { of } => {
+                when b {
+                    Type.List { of: other } => { return Type.List(self.join_items(of, other)) }
+                    else => {}
+                }
+            }
+            Type.Map { of } => {
+                when b {
+                    Type.Map { of: other } => { return Type.Map(self.join_items(of, other)) }
+                    else => {}
+                }
+            }
+            Type.Trait { key: _ } => { return self.fit(b, a) == Fit.Yes ? a : none }
+            else => {}
+        }
+        when b {
+            Type.Trait { key: _ } => { return self.fit(a, b) == Fit.Yes ? b : none }
+            else => {}
+        }
+        self.fit(a, b) == Fit.Yes && self.fit(b, a) == Fit.Yes ? a : none
+    }
+
+    /// Integers in one list do not become floats because of another list.
+    join_items(self, a: Type, b: Type) : Type {
+        if is_float(a) != is_float(b) { return Type.Any }
+        self.join(a, b) or Type.Any
+    }
+
+    /// Is a `got` known to be a `want`, with all that is in it?
+    sure(self, got: Type, want: Type) : bool {
+        if got == want || is_never(got) || is_nothing(got) || is_any(want) { return true }
+        if is_any(got) { return false }
+        when want {
+            Type.Where { id: _, name: _, of: _ } => { return false }
+            else => {}
+        }
+        given, wanted = inside(got), inside(want)
+        if wanted != none { return self.sure(given or got, wanted) }
+        if given != none { return false }
+        when got {
+            Type.Trait { key: _ } => false
+            Type.List { of } => {
+                item = item_of(want) or return true
+                // Lists of different widths are stored in different ways.
+                if is_number(of) && is_number(item) && narrow(of) != narrow(item) { return false }
+                self.sure(of, item)
+            }
+            Type.Map { of } => {
+                when want {
+                    Type.Map { of: values } => self.sure(of, values)
+                    else => true
+                }
+            }
+            Type.Record { fields } => {
+                when want {
+                    Type.Map { of } => fields.keys().all(self.sure(fields[it], of))
+                    else => true
+                }
+            }
+            Type.Own { id: _ } => !is_int(want)
+            else => (is_float(got) || !is_float(want)) && (!is_number(got) || covers(got, want))
+        }
+    }
+
+    /// Is there a part of `type` that nothing is known about?
+    has_unknown(self, type: Type) : bool {
+        when type {
+            Type.Any => true
+            Type.Optional { of } => self.has_unknown(of)
+            Type.Fallible { of } => self.has_unknown(of)
+            Type.List { of } => self.has_unknown(of)
+            Type.Map { of } => self.has_unknown(of)
+            Type.Chan { of } => self.has_unknown(of)
+            Type.Fn { params, result } => self.has_unknown(result) || params.any(self.has_unknown(it))
+            else => false
+        }
+    }
+
+    /// Is the type parameter `name` in `type`?
+    mentions(self, type: Type, name: str) : bool => self.filled(type, {[name]: Type.Str}) != self.filled(type, {[name]: Type.Bool})
+
+    /// `type` with the types in `known` in place of the type parameters of these names, and `_` for
+    /// the others.
+    filled(self, type: Type, known: _) : Type {
+        when type {
+            Type.Param { name } => known[name] or Type.Any
+            Type.Optional { of } => Type.Optional(self.filled(of, known))
+            Type.Fallible { of } => Type.Fallible(self.filled(of, known))
+            Type.List { of } => Type.List(self.filled(of, known))
+            Type.Map { of } => Type.Map(self.filled(of, known))
+            Type.Chan { of } => Type.Chan(self.filled(of, known))
+            Type.Task { of } => Type.Task(self.filled(of, known))
+            Type.Shared { of } => Type.Shared(self.filled(of, known))
+            Type.Own { id, args } => Type.Own(id, args.map(self.filled(it, known)))
+            Type.Fn { params, result } => {
+                takes = []
+                for params { @takes.push(self.filled(it, known)) }
+                Type.Fn(takes, self.filled(result, known))
+            }
+            else => type
+        }
+    }
+
+    /// `known` with what the type parameters in `want` have to be for a `got`.
+    learned(self, known: _, want: Type, got: Type) : _ {
+        found = known
+        when want {
+            Type.Param { name } => {
+                if is_any(got) || is_nothing(got) || is_never(got) { return found }
+                before = found[name]
+                found[name] = before == none || plain_type(got) == before ? got : plain_type(before) == plain_type(got) ? before : self.join(before, got) or before
+            }
+            Type.Own { id: _ } => {
+                args = self.arguments(want)
+                given = self.same_kind(want, got) ? self.arguments(got) : []
+                if len(given) == len(args) { for args { found = self.learned(found, it, given[index]) } }
+            }
+            Type.Optional { of } => { return self.learned(found, of, inside(got) or got) }
+            Type.Fallible { of } => { return self.learned(found, of, inside(got) or got) }
+            Type.Fn { params, result } => {
+                when got {
+                    Type.Fn { params: takes, result: gives } => {
+                        for 0..min_of(len(params), len(takes)) { found = self.learned(found, params[it], takes[it]) }
+                        // `rows.map(it.level)` makes a list of `i64` also where `level` is a `u8`.
+                        found = self.learned(found, result, wide(gives))
+                    }
+                    else => {}
+                }
+            }
+            Type.Map { of } => {
+                when got {
+                    Type.Map { of: values } => { found = self.learned(found, of, values) }
+                    Type.Record { fields } => {
+                        for name in fields { found = self.learned(found, of, fields[name]) }
+                    }
+                    else => {}
+                }
+            }
+            else => {
+                a, b = content(want), content(got)
+                if a != none && b != none { found = self.learned(found, a, b) }
+            }
+        }
+        found
+    }
+
+    /// What a value has to be to be a `want`, for the running program: `i`, `f`, `b` and `s` stand for
+    /// an integer, a float, a `bool` and a text, `n7;` for the type with the number 7, `[` for a list,
+    /// `\{` for a map and `?` for what may be absent; `*` is anything. `c2;` stands before what has to
+    /// meet the condition with the number 2. Numbers of fewer than 64 bits have a letter for each width.
+    shape(self, want: Type) : str {
+        when want {
+            Type.Int { name } => LETTERS[name] or "i"
+            Type.Float { name } => LETTERS[name] or "f"
+            Type.Bool => "b"
+            Type.Str => "s"
+            Type.Duration => "d"
+            Type.Own { id } => "n{id};"
+            Type.Optional { of } => "?" + self.shape(of)
+            Type.Fallible { of } => "?" + self.shape(of)
+            Type.List { of } => "[" + self.shape(of)
+            Type.Map { of } => "\{" + self.shape(of)
+            Type.Where { id, name: _, of } => "c{id};" + self.shape(of)
+            else => "*"
+        }
+    }
+}
+
+/// Is there a condition to meet?
++has_condition(shape: str) : bool => shape.contains("c")
+
+/// Does it stand for a whole number?
++is_whole(shape: str) : bool => shape == "i" || shape != "g" && is_narrow(shape)
+
+/// Is it one of the whole numbers that this letter stands for?
++is_within(value: i64, letter: str) : bool {
+    for name in BOUNDS { if LETTERS[name] == letter { return BOUNDS[name][0] <= value && value <= BOUNDS[name][1] } }
+    true
+}
+
+/// Does it stand for a number of fewer than 64 bits?
++is_narrow(shape: str) : bool => len(shape) == 1 && "xhwXHWg".contains(shape)
+
+/// Are there numbers in it? They may have to change on their way to a place of this shape.
++has_numbers(shape: str) : bool => ["i", "f", "x", "h", "w", "X", "H", "W", "g"].any(shape.contains(it))
+
+/// Is there anything that a value of this shape has to be?
++asks_nothing(shape: str) : bool => shape[0] == "*" || shape[0] == "?" && asks_nothing(shape[1..len(shape)])
+
++is_optional(type: Type) : bool {
+    when type {
+        Type.Optional { of: _ } => true
+        else => false
+    }
+}
+
+/// The number of a struct or sum, or -1.
++id_of(type: Type) : i64 {
+    when type {
+        Type.Own { id } => id
+        else => -1
+    }
+}
+
+without_arguments(type: Type) : Type {
+    when type {
+        Type.Own { id } => Type.Own(id, [])
+        else => type
+    }
+}
+
+/// The type of what is in a list, channel, task or cell.
+content(type: Type) : Type? {
+    when type {
+        Type.List { of } => of
+        Type.Chan { of } => of
+        Type.Task { of } => of
+        Type.Shared { of } => of
+        else => none
+    }
+}
+
+/// Which of them `type` is.
+holder(type: Type) : i64 {
+    when type {
+        Type.List { of: _ } => 1
+        Type.Chan { of: _ } => 2
+        Type.Task { of: _ } => 3
+        Type.Shared { of: _ } => 4
+        else => 0
+    }
+}
+
++min_of(a: i64, b: i64) : i64 => a < b ? a : b
+
+/// The number of the trait in `Program.traits`.
++trait_id(key: str) : i64 => to_i64(key) or -1

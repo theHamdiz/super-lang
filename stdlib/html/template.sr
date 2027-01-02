@@ -1,0 +1,1534 @@
+//! std.html.template — Html/Text string templates with comptime diagnostics
+//!
+//! Import: use std.html.template
+//!
+//! Modes:
+//!   - Html: contextual auto-escaping (text / quoted attr / URL / script|style)
+//!   - Text: plain (LLM prompt assembly); no escaping
+//!
+//! Minimal logic: path interp, filters, raw/js/css, if/else, for, partials.
+//! Whitespace trim is opt-in via {{- / -}}. Stable codes T001–T004 never renumber.
+//! Escape hatch raw(x) is greppable. Destination-driven via TplWriter.
+//!
+//! `compile_html` reads the markup once from front to back and notes for every value where it
+//! stands. A value cannot be a name inside a tag, nor stand in an attribute without quotes. In a
+//! script or an attribute such as `onclick` it needs `js(x)`: inside a string literal that is the
+//! escaped text, elsewhere a number, `true`, `false`, `null` or a quoted text. In a style it needs
+//! `css(x)`. The branches of an `#if` have to end in the same kind of place, and so has the body
+//! of a `#for`. An `#if` takes the else branch for `false`, `0`, `none`, a missing name, and an empty
+//! text, array or map. `raw(x)` is allowed everywhere and never checked.
+
+use std.core.str
+use std.html.core
+
++T001 = "T001"
++T002 = "T002"
++T003 = "T003"
++T004 = "T004"
+
++MODE_HTML = 0
++MODE_TEXT = 1
+
++NK_LIT = 0
++NK_INTERP = 1
++NK_IF = 2
++NK_FOR = 3
++NK_PARTIAL = 4
+
++CTX_TEXT = 0
++CTX_ATTR_Q = 1
++CTX_ATTR_U = 2
++CTX_URL = 3
++CTX_SCRIPT = 4
++CTX_STYLE = 5
+/// In a script, but outside its texts.
++CTX_SCRIPT_VALUE = 6
+/// In a text inside an attribute such as `onclick`, and in its code.
++CTX_HANDLER = 7
++CTX_HANDLER_VALUE = 8
+/// In a URL that has begun without a scheme, and in one after that.
++CTX_URL_OPEN = 9
++CTX_URL_PART = 10
++CTX_STYLE_ATTR = 11
+/// In a whole document inside an attribute.
++CTX_SRCDOC = 12
+/// In a tag outside of any value.
++CTX_NAME = 13
+
++Escaped: Display = {
+    s: str = ""
+    display(self) : str => self.s
+    of(s: str) : Escaped => Escaped.{s}
+}
+
++Raw: Display = {
+    s: str = ""
+    display(self) : str => self.s
+    of(s: str) : Raw => Raw.{s}
+}
+
++Js: Display = {
+    s: str = ""
+    display(self) : str => escape_js(self.s)
+    of(s: str) : Js => Js.{s}
+}
+
++Css: Display = {
+    s: str = ""
+    display(self) : str => escape_css(self.s)
+    of(s: str) : Css => Css.{s}
+}
+
++TplNode = {
+    kind: i64 = 0
+    text: str = ""
+    path: str = ""
+    filter: str = ""
+    item: str = ""
+    raw: bool = false
+    js: bool = false
+    css: bool = false
+    /// Where the value stands, one of the `CTX_` numbers.
+    ctx: i64 = 0
+    then_body: _ = []
+    else_body: _ = []
+    for_body: _ = []
+}
+
++Template = {
+    mode: i64 = 0
+    nodes: _ = []
+    src: str = ""
+    /// Whether the markup ends between tags.
+    whole: bool = true
+}
+
++PartialRegistry = {
+    names: _ = []
+    bodies: _ = []
+
+    empty() : PartialRegistry => PartialRegistry.{names: [], bodies: []}
+
+    put(@self, name: str, tpl: Template) : PartialRegistry {
+        self.names = host.sys_arr_push(self.names, name)
+        self.bodies = host.sys_arr_push(self.bodies, tpl)
+        self
+    }
+
+    get(self, name: str) : Template! {
+        n = host.sys_arr_len(self.names)
+        for 0..n {
+            if self.names[it] == name {
+                return self.bodies[it]
+            }
+        }
+        fail "{T002}: unknown partial"
+    }
+}
+
++TplWriter = {
+    buf: str = ""
+    writes: i64 = 0
+    bytes: i64 = 0
+    allocs: i64 = 0
+
+    new() : TplWriter => TplWriter.{buf: "", writes: 0, bytes: 0, allocs: 0}
+
+    write(@self, s: str) : i64 {
+        self.writes += 1
+        if s != "" {
+            self.buf = self.buf + s
+            self.bytes += char_count(s)
+            self.allocs += 1
+        }
+        self.bytes
+    }
+
+    finish(self) : str => self.buf
+}
+
+tpl_filter_ok(f: str) : bool {
+    if f == "" { return true }
+    if f == "upper" { return true }
+    if f == "lower" { return true }
+    if f == "trim" { return true }
+    if f == "len" { return true }
+    if f == "json" { return true }
+    if f == "escape" { return true }
+    false
+}
+
+tpl_is_ident(s: str) : bool {
+    n = char_count(s)
+    if n == 0 { return false }
+    c0 = host.sys_ord(s[0])
+    ok0 = false
+    if c0 >= 65 {
+        if c0 <= 90 { ok0 = true }
+    }
+    if c0 >= 97 {
+        if c0 <= 122 { ok0 = true }
+    }
+    if c0 == 95 { ok0 = true }
+    if !ok0 { return false }
+    for 1..n {
+        c = host.sys_ord(s[it])
+        ok = false
+        if c >= 48 {
+            if c <= 57 { ok = true }
+        }
+        if c >= 65 {
+            if c <= 90 { ok = true }
+        }
+        if c >= 97 {
+            if c <= 122 { ok = true }
+        }
+        if c == 95 { ok = true }
+        if !ok { return false }
+    }
+    true
+}
+
+tpl_is_path(s: str) : bool {
+    parts = split(s, ".")
+    n = host.sys_arr_len(parts)
+    if n == 0 { return false }
+    for 0..n {
+        if !tpl_is_ident(parts[it]) { return false }
+    }
+    true
+}
+
++compile_html(src: str) : Template! => tpl_compile(src, MODE_HTML, [], [])
++compile_html(src: str, known: _) : Template! => tpl_compile(src, MODE_HTML, known, [])
++compile_html(src: str, known: _, partials: _) : Template! => tpl_compile(src, MODE_HTML, known, partials)
+
++compile_text(src: str) : Template! => tpl_compile(src, MODE_TEXT, [], [])
++compile_text(src: str, known: _) : Template! => tpl_compile(src, MODE_TEXT, known, [])
++compile_text(src: str, known: _, partials: _) : Template! => tpl_compile(src, MODE_TEXT, known, partials)
+
+/// Frontend comptime checker recognizes HtmlTpl.compile / TextTpl.compile.
++HtmlTpl = {
+    compile(src: str) : Template! => compile_html(src)
+    compile(src: str, known: _) : Template! => compile_html(src, known)
+    compile(src: str, known: _, partials: _) : Template! => compile_html(src, known, partials)
+}
+
++TextTpl = {
+    compile(src: str) : Template! => compile_text(src)
+    compile(src: str, known: _) : Template! => compile_text(src, known)
+    compile(src: str, known: _, partials: _) : Template! => compile_text(src, known, partials)
+}
+
+/// Deepest nesting of blocks, and of partials that use partials.
+TPL_MAX_DEPTH = 200
+
+tpl_compile(src: str, mode: i64, known: _, partials: _) : Template! {
+    toks = tpl_tokens(src) or err { fail err }
+    span = tpl_parse_nodes(toks, 0, 0) or err { fail err }
+    if span.end != "" {
+        if span.end == "#else" { fail "{T001}: #else without matching #if" }
+        fail "{T001}: unexpected closing tag"
+    }
+    nodes = span.nodes
+    _ = tpl_check_names(nodes, known, partials) or err { fail err }
+    whole = true
+    if mode == MODE_HTML {
+        placed = tpl_place(nodes, TplAt.{}) or err { fail err }
+        nodes = placed.nodes
+        whole = placed.at.place == P_TEXT
+    }
+    Template.{mode, nodes, src, whole}
+}
+
+tpl_is_ws(c: str) : bool => c == " " || c == "\t" || c == "\n" || c == "\r" || c == "\u{c}"
+
+tpl_rtrim_ws(s: str) : str {
+    n = 0
+    for s { if !tpl_is_ws(it) { n = index + 1 } }
+    s[0..n]
+}
+
+tpl_ltrim_ws(s: str) : str {
+    n = 0
+    for s {
+        if !tpl_is_ws(it) { break }
+        n += 1
+    }
+    tpl_from(s, n)
+}
+
+/// `s` from character `n` on.
+tpl_from(s: str, n: i64) : str => s[n..char_count(s)]
+
+/// A tag of the template and the text up to the next one. The first has no tag.
+TplTok = {
+    tag: str = ""
+    text: str = ""
+}
+
+tpl_tokens(src: str) : _! {
+    toks = []
+    for split(src, "{{") {
+        if index == 0 {
+            toks = [TplTok.{text: it}]
+            continue
+        }
+        close = find(it, "}}")
+        if close < 0 { fail "{T001}: unclosed template tag" }
+        tag = it[0..close]
+        text = tpl_from(it, close + 2)
+        if starts_with(tag, "-") {
+            last = len(toks) - 1
+            before = toks[last]
+            before.text = tpl_rtrim_ws(before.text)
+            toks = host.sys_arr_set(toks, last, before)
+            tag = strip_prefix(tag, "-")
+        }
+        if ends_with(tag, "-") {
+            tag = strip_suffix(tag, "-")
+            text = tpl_ltrim_ws(text)
+        }
+        tag = trim(tag)
+        if tag == "" { fail "{T001}: empty template tag" }
+        toks = host.sys_arr_push(toks, TplTok.{tag, text})
+    }
+    toks
+}
+
+/// Nodes up to the tag `end` that closes or splits the block, or up to the end of the template. `next` is
+/// the place of that tag.
+TplSpan = {
+    nodes: _ = []
+    next: i64 = 0
+    end: str = ""
+}
+
+/// Parse from the text after the tag at `from`.
+tpl_parse_nodes(toks: _, from: i64, depth: i64) : TplSpan! {
+    ensure depth <= TPL_MAX_DEPTH else {
+        fail "{T001}: blocks nested too deep"
+    }
+    out = []
+    at = from
+    while true {
+        if toks[at].text != "" { out = host.sys_arr_push(out, TplNode.{kind: NK_LIT, text: toks[at].text}) }
+        at += 1
+        if at >= host.sys_arr_len(toks) { return TplSpan.{nodes: out, next: at, end: ""} }
+        tag = toks[at].tag
+        if tag == "#else" || tag == "/if" || tag == "/for" { return TplSpan.{nodes: out, next: at, end: tag} }
+        if starts_with(tag, "/") { fail "{T001}: unexpected closing tag" }
+        if tag == "#if" || starts_with(tag, "#if ") {
+            path = trim(tpl_from(tag, 3))
+            if !tpl_is_path(path) { fail "{T001}: #if expects a dotted path" }
+            yes = tpl_parse_nodes(toks, at, depth + 1) or err { fail err }
+            no = TplSpan.{end: yes.end, next: yes.next}
+            if yes.end == "#else" { no = tpl_parse_nodes(toks, yes.next, depth + 1) or err { fail err } }
+            if no.end != "/if" { fail "{T001}: unclosed #if" }
+            at = no.next
+            out = host.sys_arr_push(out, TplNode.{kind: NK_IF, path, then_body: yes.nodes, else_body: no.nodes})
+            continue
+        }
+        if starts_with(tag, "#for ") {
+            rest = trim(tpl_from(tag, 5))
+            sp = find(rest, " in ")
+            if sp < 0 { fail "{T001}: #for expects x in path" }
+            item = trim(rest[0..sp])
+            path = trim(tpl_from(rest, sp + 4))
+            if !tpl_is_ident(item) || !tpl_is_path(path) { fail "{T001}: #for has invalid item or path" }
+            body = tpl_parse_nodes(toks, at, depth + 1) or err { fail err }
+            if body.end != "/for" { fail "{T001}: unclosed block" }
+            at = body.next
+            out = host.sys_arr_push(out, TplNode.{kind: NK_FOR, item, path, for_body: body.nodes})
+            continue
+        }
+        if starts_with(tag, "#else") { fail "{T001}: #else without matching #if" }
+        if starts_with(tag, ">") {
+            name = trim(tpl_from(tag, 1))
+            if !tpl_is_ident(name) { fail "{T001}: partial name must be an identifier" }
+            out = host.sys_arr_push(out, TplNode.{kind: NK_PARTIAL, text: name})
+            continue
+        }
+        interp = tpl_parse_interp(tag) or err { fail err }
+        out = host.sys_arr_push(out, interp)
+    }
+    fail "{T001}: unclosed block"
+}
+
+tpl_parse_interp(tag: str) : TplNode! {
+    t = trim(tag)
+    if starts_with(t, "raw(") {
+        if ends_with(t, ")") {
+            p = trim(t[4..(char_count(t) - 1)])
+            if !tpl_is_path(p) {
+                fail "{T001}: raw(...) expects a dotted path"
+            }
+            return TplNode.{kind: NK_INTERP, path: p, raw: true}
+        }
+    }
+    if starts_with(t, "js(") {
+        if ends_with(t, ")") {
+            p = trim(t[3..(char_count(t) - 1)])
+            if !tpl_is_path(p) {
+                fail "{T001}: js(...) expects a dotted path"
+            }
+            return TplNode.{kind: NK_INTERP, path: p, js: true}
+        }
+    }
+    if starts_with(t, "css(") {
+        if ends_with(t, ")") {
+            p = trim(t[4..(char_count(t) - 1)])
+            if !tpl_is_path(p) {
+                fail "{T001}: css(...) expects a dotted path"
+            }
+            return TplNode.{kind: NK_INTERP, path: p, css: true}
+        }
+    }
+    path_part = t
+    filter = ""
+    bar = find(t, "|")
+    if bar >= 0 {
+        path_part = trim(t[0..bar])
+        filter = trim(t[(bar + 1)..char_count(t)])
+    }
+    if !tpl_is_path(path_part) {
+        fail "{T001}: invalid interpolation path"
+    }
+    if !tpl_filter_ok(filter) {
+        fail "{T001}: unknown filter"
+    }
+    TplNode.{kind: NK_INTERP, path: path_part, filter}
+}
+
+// --- where a value stands -------------------------------------------------------------------------
+
+/// Places in markup between two characters.
+P_TEXT = 0
+/// After `<`.
+P_LT = 1
+/// Inside the name of an element.
+P_ELEMENT = 2
+/// Between attributes. The last name still waits for a `=`.
+P_TAG = 3
+/// Inside the name of an attribute.
+P_NAME = 4
+/// After the `=` of an attribute.
+P_EQ = 5
+/// Inside the value of an attribute.
+P_VALUE = 6
+/// Inside an element that holds only text up to its closing tag.
+P_ELEMENT_TEXT = 7
+P_COMMENT = 8
+/// Inside `<!…>` or `<?…>`.
+P_DECL = 9
+
+/// How far the scheme of a URL is written: nothing yet, maybe a part, done.
+URL_START = 0
+URL_OPEN = 1
+URL_DONE = 2
+
+/// Stands for a name that depends on a value or a branch.
+TPL_UNKNOWN = "?"
+
+/// Elements whose content is not markup.
+TPL_TEXT_ELEMENTS = ["script", "style", "textarea", "title", "iframe", "noembed", "noframes", "xmp"]
+
+/// Words after which a `/` starts a regular expression.
+TPL_JS_WORDS = ["return", "typeof", "case", "in", "of", "delete", "void", "throw", "new", "else", "do", "instanceof"]
+
+/// The position inside a script.
+TplJs = {
+    /// What the position is inside of: "" code, a quote, `//`, `/*`, `/` a regular expression, `[` a
+    /// class in one, `$` a value in a template literal, `?` after a slash that is not decided yet.
+    inside: str = ""
+    /// Whether a backslash stands before.
+    escaped: bool = false
+    /// The last character of code that is not a space, and the last word.
+    last: str = ""
+    word: str = ""
+    gap: bool = false
+    /// Open braces of a value in a template literal.
+    depth: i64 = 0
+
+    /// Go on by the character `c`.
+    step(@self, c: str) {
+        if self.escaped {
+            self.escaped = false
+            return
+        }
+        where = self.inside
+        if where == "?" {
+            self.inside = ""
+            if c == "/" {
+                self.inside = "//"
+                return
+            }
+            if c == "*" {
+                self.inside = "/*"
+                self.last = ""
+                return
+            }
+            if !self.starts_regex() {
+                self.last = "/"
+                @self.code(c)
+                return
+            }
+            self.inside = "/"
+            @self.step(c)
+            return
+        }
+        if where == "" {
+            @self.code(c)
+            return
+        }
+        if where == "//" {
+            if c == "\n" || c == "\r" || c == "\u{2028}" || c == "\u{2029}" { self.inside = "" }
+            return
+        }
+        if where == "/*" {
+            if c == "/" && self.last == "*" {
+                self.inside = ""
+                self.last = ""
+            } else {
+                self.last = c
+            }
+            return
+        }
+        if where == "$" {
+            if c == "\{" { self.depth += 1 }
+            if c == "}" { self.depth -= 1 }
+            if self.depth == 0 {
+                self.inside = "`"
+                self.last = ""
+            }
+            return
+        }
+        if c == "\\" {
+            self.escaped = true
+            return
+        }
+        if where == "`" && c == "\{" && self.last == "$" {
+            self.inside = "$"
+            self.depth = 1
+            return
+        }
+        self.last = c
+        if where == "/" && c == "[" {
+            self.inside = "["
+            return
+        }
+        if where == "[" {
+            if c == "]" { self.inside = "/" }
+            return
+        }
+        // A line break ends a quoted text that was not closed.
+        if c == where || (c == "\n" && where != "`") {
+            self.inside = ""
+            self.word = ""
+            self.last = ")"
+        }
+    }
+
+    -code(@self, c: str) {
+        if c == "\"" || c == "'" || c == "`" {
+            self.inside = c
+            self.last = ""
+            return
+        }
+        if c == "/" {
+            self.inside = "?"
+            return
+        }
+        if tpl_is_ws(c) {
+            self.gap = true
+            return
+        }
+        if tpl_is_ident(c) || (self.word != "" && !self.gap && c >= "0" && c <= "9") {
+            if self.gap { self.word = "" }
+            self.word = self.word + c
+        } else {
+            self.word = ""
+        }
+        self.gap = false
+        self.last = c
+    }
+
+    /// Whether a slash here starts a regular expression and is not a division.
+    -starts_regex(self) : bool {
+        if html_among(TPL_JS_WORDS, self.word) { return true }
+        self.last == "" || contains("(,=:[!&|?{};+-*%~^<>", self.last)
+    }
+
+    /// A value was written here.
+    value(@self) {
+        if self.inside == "?" { self.inside = "" }
+        self.escaped = false
+        if self.inside == "" {
+            self.last = ")"
+            self.word = ""
+        }
+    }
+
+    /// Whether a value here is part of a text, for which escaping is enough.
+    in_text(self) : bool => self.inside != "" && self.inside != "$" && self.inside != "?" && self.inside != "/" && self.inside != "["
+}
+
+/// The position inside a document.
+TplAt = {
+    place: i64 = 0
+    /// The element of the tag or content, and the text read of a name or an ending.
+    element: str = ""
+    word: str = ""
+    attr: str = ""
+    /// The quote around the attribute value, or "".
+    quote: str = ""
+    /// For URLs: how far the scheme is written, its start, and whether a value took part in it.
+    zone: i64 = 0
+    head: str = ""
+    mixed: bool = false
+    /// Whether only some branches of a block before have begun this value without quotes.
+    loose: bool = false
+    /// For scripts.
+    js: TplJs = TplJs.{}
+    entity: str = ""
+    /// Why the markup cannot be followed, or "".
+    bad: str = ""
+
+    /// Go on by the text `s` of the template.
+    read(@self, s: str) {
+        for s { @self.step(it) }
+    }
+
+    -step(@self, c: str) {
+        p = self.place
+        if p == P_TEXT {
+            if c == "<" { self.place = P_LT }
+            return
+        }
+        if p == P_LT {
+            self.word = ""
+            self.place = P_TEXT
+            low = to_lower(c)
+            if c == "<" { self.place = P_LT }
+            if c == "!" || c == "?" { self.place = P_DECL }
+            if c == "/" || (low >= "a" && low <= "z") {
+                self.place = P_ELEMENT
+                self.word = low
+            }
+            return
+        }
+        if p == P_ELEMENT {
+            if c == ">" || c == "/" && self.word != "/" || tpl_is_ws(c) {
+                self.element = self.word
+                self.word = ""
+                self.attr = ""
+                self.place = P_TAG
+                if c == ">" { @self.close_tag() }
+                return
+            }
+            if self.word != TPL_UNKNOWN { self.word = self.word + to_lower(c) }
+            return
+        }
+        if p == P_TAG || p == P_NAME {
+            @self.step_tag(c)
+            return
+        }
+        if p == P_EQ {
+            if tpl_is_ws(c) { return }
+            if c == ">" {
+                @self.close_tag()
+                return
+            }
+            @self.open_value()
+            if c == "\"" || c == "'" { self.quote = c } else { @self.step_value(c) }
+            return
+        }
+        if p == P_VALUE {
+            ends = if self.quote == "" { tpl_is_ws(c) || c == ">" } else { c == self.quote }
+            if !ends {
+                @self.step_value(c)
+                return
+            }
+            self.place = P_TAG
+            self.attr = ""
+            if c == ">" { @self.close_tag() }
+            return
+        }
+        if p == P_ELEMENT_TEXT {
+            @self.step_element_text(c)
+            return
+        }
+        if p == P_COMMENT {
+            if c == ">" && (ends_with(self.word, "--") || self.word == "--!" || self.word == "" || self.word == "-") {
+                self.place = P_TEXT
+                self.word = ""
+                return
+            }
+            // Only the end of what was read can matter; "." stands for a start that does not.
+            if c == "-" {
+                self.word = self.word == ".--" ? ".--" : self.word + "-"
+            } else {
+                self.word = c == "!" && ends_with(self.word, "--") ? "--!" : "."
+            }
+            return
+        }
+        // Inside a declaration, which becomes a comment with two dashes.
+        self.word = self.word + c
+        if self.word == "--" {
+            self.place = P_COMMENT
+            self.word = ""
+            return
+        }
+        if c == ">" { self.place = P_TEXT }
+    }
+
+    -step_tag(@self, c: str) {
+        if c == ">" {
+            @self.close_tag()
+            return
+        }
+        if c == "/" || tpl_is_ws(c) {
+            self.place = P_TAG
+            if c == "/" { self.attr = "" }
+            return
+        }
+        if c == "=" && self.attr != "" {
+            self.place = P_EQ
+            return
+        }
+        if self.place == P_TAG { self.attr = "" }
+        self.place = P_NAME
+        if self.attr != TPL_UNKNOWN { self.attr = self.attr + to_lower(c) }
+    }
+
+    -close_tag(@self) {
+        self.place = P_TEXT
+        self.word = ""
+        self.attr = ""
+        if html_among(TPL_TEXT_ELEMENTS, self.element) {
+            self.place = P_ELEMENT_TEXT
+            self.js = TplJs.{}
+        }
+    }
+
+    -open_value(@self) {
+        self.place = P_VALUE
+        self.quote = ""
+        self.zone = URL_START
+        self.head = ""
+        self.mixed = false
+        self.loose = false
+        self.js = TplJs.{}
+        self.entity = ""
+    }
+
+    -step_value(@self, c: str) {
+        if self.loose { self.bad = "a value without quotes has to end before the block does" }
+        kind = tpl_attr_kind(self.attr)
+        if kind == CTX_SCRIPT {
+            // The script sees the characters behind `&quot;` and the like.
+            if self.entity == "" && c != "&" {
+                @self.js.step(c)
+                return
+            }
+            self.entity = self.entity + c
+            if c == ";" || char_count(self.entity) > 8 {
+                @self.js.step(tpl_entity(self.entity))
+                self.entity = ""
+            }
+            return
+        }
+        if kind != CTX_URL { return }
+        if char_count(self.head) < 16 { self.head = self.head + c }
+        if self.zone == URL_DONE || (self.zone == URL_START && host.sys_ord(c) <= 32) { return }
+        self.zone = URL_OPEN
+        if contains("/?#\\", c) { self.zone = URL_DONE }
+        if c == ":" {
+            self.zone = URL_DONE
+            if self.mixed { self.bad = "the scheme of a URL has to come from the template or whole from one value" }
+        }
+    }
+
+    -step_element_text(@self, c: str) {
+        ending = "</" + self.element
+        if self.word == ending && (c == ">" || c == "/" || tpl_is_ws(c)) {
+            self.element = tpl_from(self.word, 1)
+            self.word = ""
+            self.attr = ""
+            self.place = P_TAG
+            if c == ">" { @self.close_tag() }
+            return
+        }
+        low = to_lower(c)
+        self.word = if starts_with(ending, self.word + low) { self.word + low } else if c == "<" { "<" } else { "" }
+        if self.element == "script" { @self.js.step(c) }
+    }
+
+    /// The kind of place this is, one of the `CTX_` numbers.
+    kind(self) : i64 {
+        p = self.place
+        if p == P_TEXT || p == P_COMMENT || p == P_DECL { return CTX_TEXT }
+        if p == P_EQ { return CTX_ATTR_U }
+        if p == P_ELEMENT_TEXT {
+            if self.element == "script" { return self.js.in_text() ? CTX_SCRIPT : CTX_SCRIPT_VALUE }
+            return self.element == "style" ? CTX_STYLE : CTX_TEXT
+        }
+        if p != P_VALUE { return CTX_NAME }
+        if self.quote == "" { return CTX_ATTR_U }
+        kind = tpl_attr_kind(self.attr)
+        if kind == CTX_SCRIPT { return self.js.in_text() ? CTX_HANDLER : CTX_HANDLER_VALUE }
+        if kind == CTX_URL {
+            if self.zone == URL_START { return CTX_URL }
+            if self.zone == URL_OPEN { return CTX_URL_OPEN }
+            return html_url_blocked(self.head) ? CTX_NAME : CTX_URL_PART
+        }
+        kind
+    }
+
+    /// Go on by a value of any text.
+    value(@self) {
+        p = self.place
+        if p == P_LT || p == P_ELEMENT {
+            self.place = P_ELEMENT
+            self.word = TPL_UNKNOWN
+        }
+        if p == P_TAG || p == P_NAME {
+            self.place = P_NAME
+            self.attr = TPL_UNKNOWN
+        }
+        if p == P_EQ { @self.open_value() }
+        if p == P_ELEMENT_TEXT || p == P_VALUE { @self.js.value() }
+        if p == P_ELEMENT_TEXT || p == P_COMMENT { self.word = p == P_COMMENT ? "." : "" }
+        if p == P_VALUE && self.zone != URL_DONE {
+            self.zone = URL_OPEN
+            self.mixed = true
+        }
+    }
+}
+
+/// The kind of place the value of attribute `name` is.
+tpl_attr_kind(name: str) : i64 {
+    if name == TPL_UNKNOWN { return CTX_NAME }
+    if starts_with(name, "on") { return CTX_SCRIPT }
+    if name == "style" { return CTX_STYLE_ATTR }
+    if name == "srcdoc" { return CTX_SRCDOC }
+    html_among(HTML_URL_ATTRS, name) ? CTX_URL : CTX_ATTR_Q
+}
+
+/// The character of a script behind an entity; those without a meaning there are ".".
+tpl_entity(s: str) : str {
+    if s == "&quot;" || s == "&#34;" || s == "&#x22;" { return "\"" }
+    if s == "&apos;" || s == "&#39;" || s == "&#x27;" { return "'" }
+    if s == "&#96;" || s == "&#x60;" || s == "&grave;" { return "`" }
+    if s == "&#92;" || s == "&#x5c;" || s == "&bsol;" { return "\\" }
+    "."
+}
+
+/// The position after a block that ended in `a` or in `b`.
+tpl_join(a: TplAt, b: TplAt) : TplAt {
+    if a.bad != "" { return a }
+    if b.bad != "" { return b }
+    out = a
+    bare_a = a.place == P_VALUE && a.quote == ""
+    bare_b = b.place == P_VALUE && b.quote == ""
+    inside_a = bare_a || a.place == P_ELEMENT || a.place == P_TAG || a.place == P_NAME
+    inside_b = bare_b || b.place == P_ELEMENT || b.place == P_TAG || b.place == P_NAME
+    if inside_a && inside_b && !(bare_a && bare_b && a.attr == b.attr) {
+        ea = a.place == P_ELEMENT ? a.word : a.element
+        eb = b.place == P_ELEMENT ? b.word : b.element
+        if ea != eb && (html_among(TPL_TEXT_ELEMENTS, ea) || html_among(TPL_TEXT_ELEMENTS, eb) || ea == TPL_UNKNOWN || eb == TPL_UNKNOWN) {
+            out.bad = "the branches of a block name different elements"
+            return out
+        }
+        if a.place == b.place && a.word == b.word && a.attr == b.attr { return out }
+        if bare_a || bare_b {
+            // Only the end of the value can follow.
+            out = bare_a ? a : b
+            out.attr = TPL_UNKNOWN
+            out.loose = true
+            return out
+        }
+        // Whatever name goes on from here cannot be told.
+        out.place = P_NAME
+        out.element = ea
+        out.word = ""
+        out.attr = TPL_UNKNOWN
+        return out
+    }
+    same = a.place == b.place
+    if a.place == P_VALUE || a.place == P_EQ {
+        same = same && a.quote == b.quote && a.js.inside == b.js.inside && a.js.escaped == b.js.escaped && a.js.depth == b.js.depth && a.entity == b.entity
+        out.loose = a.loose || b.loose
+        if a.attr != b.attr { out.attr = TPL_UNKNOWN }
+        if a.zone != b.zone || a.head != b.head {
+            out.zone = a.zone == URL_DONE && b.zone == URL_DONE ? URL_DONE : URL_OPEN
+            // The less harmless start counts.
+            if html_url_blocked(b.head) { out.head = b.head }
+        }
+        out.mixed = a.mixed || b.mixed || (out.zone == URL_OPEN && a.head != b.head)
+    }
+    if a.place == P_ELEMENT_TEXT {
+        same = same && a.element == b.element && a.js.inside == b.js.inside && a.js.escaped == b.js.escaped && a.js.depth == b.js.depth
+        if a.word != b.word { out.word = "" }
+    }
+    if a.place == P_COMMENT && a.word != b.word { out.word = "." }
+    if !same { out.bad = "the branches of a block end in different kinds of places" }
+    out
+}
+
+/// Nodes with the kind of place noted in each, and the position after them.
+TplPlaced = {
+    nodes: _ = []
+    at: TplAt = TplAt.{}
+}
+
+/// Follow the markup through `nodes`, starting at `start`.
+tpl_place(nodes: _, start: TplAt) : TplPlaced! {
+    out = []
+    at = start
+    for nodes {
+        node = it
+        if node.kind == NK_LIT { @at.read(node.text) }
+        if node.kind == NK_INTERP {
+            node.ctx = at.kind()
+            why = tpl_refuse(node)
+            if why != "" { fail "{T004}: {why}" }
+            @at.value()
+        }
+        if node.kind == NK_PARTIAL {
+            node.ctx = at.kind()
+            @at.value()
+        }
+        if node.kind == NK_IF {
+            yes = tpl_place(node.then_body, at) or err { fail err }
+            no = tpl_place(node.else_body, at) or err { fail err }
+            node.then_body = yes.nodes
+            node.else_body = no.nodes
+            at = tpl_join(yes.at, no.at)
+        }
+        if node.kind == NK_FOR {
+            once = tpl_place(node.for_body, at) or err { fail err }
+            before = tpl_join(at, once.at)
+            // A later round may start in another place than the first.
+            if before != at && before.bad == "" {
+                once = tpl_place(node.for_body, before) or err { fail err }
+                before = tpl_join(before, once.at)
+            }
+            node.for_body = once.nodes
+            at = before
+        }
+        if at.bad != "" { fail "{T004}: {at.bad}" }
+        out = host.sys_arr_push(out, node)
+    }
+    TplPlaced.{nodes: out, at}
+}
+
+/// Why the value of `node` cannot stand where it does, or "".
+tpl_refuse(node: TplNode) : str {
+    if node.raw { return "" }
+    c = node.ctx
+    if c == CTX_SCRIPT || c == CTX_SCRIPT_VALUE || c == CTX_HANDLER || c == CTX_HANDLER_VALUE {
+        if node.js { return "" }
+        return c == CTX_SCRIPT || c == CTX_SCRIPT_VALUE ? "interpolation in script requires js(x) or raw(x)" : "interpolation in an event attribute requires js(x) or raw(x)"
+    }
+    if c == CTX_STYLE || c == CTX_STYLE_ATTR {
+        if node.css { return "" }
+        return "interpolation in style requires css(x) or raw(x)"
+    }
+    if c == CTX_ATTR_U { return "unquoted attribute interpolation is unsafe" }
+    if c == CTX_NAME { return "interpolation inside a tag or in a script URL requires raw(x)" }
+    ""
+}
+
+tpl_known_has(known: _, name: str) : bool {
+    n = host.sys_arr_len(known)
+    for 0..n {
+        if known[it] == name { return true }
+    }
+    false
+}
+
+tpl_known_unrenderable(known: _, name: str) : bool {
+    mark = "!" + name
+    n = host.sys_arr_len(known)
+    for 0..n {
+        if known[it] == mark { return true }
+    }
+    false
+}
+
+tpl_check_names(nodes: _, known: _, partials: _) : bool! {
+    kn = host.sys_arr_len(known)
+    pn = host.sys_arr_len(partials)
+    if kn == 0 {
+        if pn == 0 {
+            return true
+        }
+    }
+    n = host.sys_arr_len(nodes)
+    for 0..n {
+        node = nodes[it]
+        if node.kind == NK_INTERP {
+            root = split(node.path, ".")[0]
+            if tpl_known_unrenderable(known, root) {
+                fail "{T003}: value is not renderable (needs Display, Escaped, Raw, Js, or Css)"
+            }
+            if tpl_known_unrenderable(known, node.path) {
+                fail "{T003}: value is not renderable (needs Display, Escaped, Raw, Js, or Css)"
+            }
+            if kn > 0 {
+                if !tpl_known_has(known, root) {
+                    if !tpl_known_has(known, node.path) {
+                        fail "{T002}: unknown template name"
+                    }
+                }
+            }
+        }
+        if node.kind == NK_IF {
+            root = split(node.path, ".")[0]
+            if kn > 0 {
+                if !tpl_known_has(known, root) {
+                    if !tpl_known_has(known, node.path) {
+                        fail "{T002}: unknown template name"
+                    }
+                }
+            }
+            _ = tpl_check_names(node.then_body, known, partials) or err {
+                fail err
+            }
+            _ = tpl_check_names(node.else_body, known, partials) or err {
+                fail err
+            }
+        }
+        if node.kind == NK_FOR {
+            root = split(node.path, ".")[0]
+            if kn > 0 {
+                if !tpl_known_has(known, root) {
+                    if !tpl_known_has(known, node.path) {
+                        fail "{T002}: unknown template name"
+                    }
+                }
+            }
+            nested = known
+            nested = host.sys_arr_push(nested, node.item)
+            _ = tpl_check_names(node.for_body, nested, partials) or err {
+                fail err
+            }
+        }
+        if node.kind == NK_PARTIAL {
+            if pn > 0 {
+                if !tpl_known_has(partials, node.text) {
+                    fail "{T002}: unknown partial"
+                }
+            }
+        }
+    }
+    true
+}
+
+/// The value behind the dotted `path`: a name of its own in `ctx`, or a field of a value found there.
+tpl_lookup(ctx: _, path: str) : _! {
+    parts = split(path, ".")
+    n = host.sys_arr_len(ctx)
+    root = -1
+    i = 0
+    while i + 1 < n {
+        if ctx[i] == path { return ctx[i + 1] }
+        if root < 0 && ctx[i] == parts[0] { root = i + 1 }
+        i += 2
+    }
+    ensure root >= 0 else {
+        fail "{T002}: unknown template name: {path}"
+    }
+    value = ctx[root]
+    for name in parts[1..host.sys_arr_len(parts)] {
+        ensure host.sys_map_has(value, name) else {
+            fail "{T002}: unknown template name: {path}"
+        }
+        value = value[name]
+    }
+    value
+}
+
+tpl_apply_filter(s: str, filter: str) : str {
+    if filter == "" { return s }
+    if filter == "upper" { return to_upper(s) }
+    if filter == "lower" { return to_lower(s) }
+    if filter == "trim" { return trim(s) }
+    if filter == "len" { return "{len(s)}" }
+    if filter == "escape" { return escape_text(s) }
+    if filter == "json" { return "\"" + escape_text(s) + "\"" }
+    s
+}
+
+/// `s` as a value of a script: a number or a word like `true` as it is, anything else as a quoted text.
+tpl_js_value(s: str) : str {
+    if s == "true" || s == "false" || s == "null" { return s }
+    plain = s != ""
+    for s { if !contains("0123456789.eE+-", it) { plain = false } }
+    // A zero in front would make another number of it.
+    bare = strip_prefix(s, "-")
+    if starts_with(bare, "0") && char_count(bare) > 1 && contains("0123456789", bare[1]) { plain = false }
+    if plain {
+        _ = to_f64(s) or err { return "\"" + s + "\"" }
+        // A minus sign must not join one in front of it.
+        return starts_with(s, "-") ? " " + s : s
+    }
+    "\"" + escape_js(s) + "\""
+}
+
+/// The text `s` made safe for the place of `node`.
+tpl_escape_for(mode: i64, node: TplNode, s: str) : str! {
+    if mode == MODE_TEXT || node.raw { return s }
+    c = node.ctx
+    out = s
+    if node.js { out = c == CTX_SCRIPT_VALUE || c == CTX_HANDLER_VALUE ? tpl_js_value(s) : escape_js(s) }
+    if node.css { out = escape_css(s) }
+    if c == CTX_SCRIPT || c == CTX_SCRIPT_VALUE || c == CTX_STYLE { return out }
+    if c == CTX_URL { out = escape_url(out) or err { fail err } }
+    if c == CTX_URL_OPEN || c == CTX_URL_PART { out = escape_url_part(out) }
+    if c == CTX_URL_OPEN {
+        // A colon in front of the path would end a scheme that no check has seen whole.
+        end = char_count(out)
+        for out {
+            if contains("/?#", it) {
+                end = index
+                break
+            }
+        }
+        out = replace(out[0..end], ":", "%3A") + tpl_from(out, end)
+    }
+    if c == CTX_SRCDOC { out = escape_text(out) }
+    escape_text(out)
+}
+
++render_to(@w: TplWriter, tpl: Template, ctx: _) : str! {
+    render_to_reg(@w, tpl, ctx, PartialRegistry.empty())
+}
+
++render_to_reg(@w: TplWriter, tpl: Template, ctx: _, reg: PartialRegistry) : str! {
+    _ = tpl_render_nodes(@w, tpl.mode, tpl.nodes, ctx, reg, 0) or err {
+        fail err
+    }
+    w.finish()
+}
+
++render(tpl: Template, ctx: _) : str! {
+    w = TplWriter.new()
+    render_to(@w, tpl, ctx)
+}
+
++render_reg(tpl: Template, ctx: _, reg: PartialRegistry) : str! {
+    w = TplWriter.new()
+    render_to_reg(@w, tpl, ctx, reg)
+}
+
+/// Which branch of an `#if`: nothing, `false`, `0` and what is empty count as no.
+tpl_holds(value: _) : bool {
+    kind = host.__kind(value)
+    if kind == "array" || kind == "map" { return len(value) > 0 }
+    shown = "{value}"
+    shown != "" && shown != "false" && shown != "0" && shown != "none"
+}
+
+tpl_render_nodes(@w: TplWriter, mode: i64, nodes: _, ctx: _, reg: PartialRegistry, depth: i64) : bool! {
+    for nodes {
+        node = it
+        if node.kind == NK_LIT { @w.write(node.text) }
+        if node.kind == NK_INTERP {
+            value = tpl_lookup(ctx, node.path) or err { fail err }
+            shown = tpl_escape_for(mode, node, tpl_apply_filter("{value}", node.filter)) or err { fail err }
+            @w.write(shown)
+        }
+        if node.kind == NK_IF {
+            value = tpl_lookup(ctx, node.path) or "false"
+            body = tpl_holds(value) ? node.then_body : node.else_body
+            _ = tpl_render_nodes(@w, mode, body, ctx, reg, depth) or err { fail err }
+        }
+        if node.kind == NK_FOR {
+            items = tpl_lookup(ctx, node.path) or err { fail err }
+            for item in items {
+                _ = tpl_render_nodes(@w, mode, node.for_body, tpl_ctx_with(ctx, node.item, item), reg, depth) or err { fail err }
+            }
+        }
+        if node.kind == NK_PARTIAL { _ = tpl_render_partial(@w, mode, node, ctx, reg, depth) or err { fail err } }
+    }
+    true
+}
+
+/// An Html partial is markup and can only stand between tags. A Text partial is a value like any other.
+tpl_render_partial(@w: TplWriter, mode: i64, node: TplNode, ctx: _, reg: PartialRegistry, depth: i64) : bool! {
+    ensure depth < TPL_MAX_DEPTH else {
+        fail "{T002}: partials nested too deep"
+    }
+    sub = reg.get(node.text) or err { fail err }
+    if mode == MODE_TEXT || sub.mode == MODE_HTML {
+        if mode == MODE_HTML && (node.ctx != CTX_TEXT || !sub.whole) {
+            fail "{T004}: an Html partial has to stand between tags and to close its own"
+        }
+        return tpl_render_nodes(@w, sub.mode, sub.nodes, ctx, reg, depth + 1)
+    }
+    why = tpl_refuse(node)
+    if why != "" { fail "{T004}: {why}" }
+    part = TplWriter.new()
+    _ = tpl_render_nodes(@part, sub.mode, sub.nodes, ctx, reg, depth + 1) or err { fail err }
+    shown = tpl_escape_for(mode, node, part.finish()) or err { fail err }
+    @w.write(shown)
+    true
+}
+
+tpl_ctx_with(ctx: _, key: str, val: _) : _ {
+    out = []
+    n = host.sys_arr_len(ctx)
+    i = 0
+    replaced = false
+    while i + 1 < n {
+        k = ctx[i]
+        v = ctx[i + 1]
+        if k == key {
+            out = host.sys_arr_push(out, k)
+            out = host.sys_arr_push(out, val)
+            replaced = true
+        } else {
+            out = host.sys_arr_push(out, k)
+            out = host.sys_arr_push(out, v)
+        }
+        i = i + 2
+    }
+    if !replaced {
+        out = host.sys_arr_push(out, key)
+        out = host.sys_arr_push(out, val)
+    }
+    out
+}
+
+/// Independent XSS oracle (hand-rolled; must not call escape_text).
++xss_ref_oracle(s: str) : str {
+    out = ""
+    n = char_count(s)
+    for 0..n {
+        c = s[it]
+        if c == "&" {
+            out = out + "&amp;"
+        } else {
+            if c == "<" {
+                out = out + "&lt;"
+            } else {
+                if c == ">" {
+                    out = out + "&gt;"
+                } else {
+                    if c == "\"" {
+                        out = out + "&quot;"
+                    } else {
+                        if c == "'" {
+                            out = out + "&#39;"
+                        } else {
+                            out = out + c
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Alias kept for callers; differential tests use xss_ref_oracle.
++ref_escape_text(s: str) : str => xss_ref_oracle(s)
+
+test "T001 malformed unclosed tag" {
+    // Non-literal so comptime checker does not fail the file; runtime still returns T001.
+    src = "{" + "{" + "name"
+    bad = false
+    code = ""
+    _ = compile_text(src) or err {
+        bad = true
+        code = err
+        Template.{}
+    }
+    #assert(bad)
+    #assert(contains(code, T001))
+}
+
+test "T002 unknown name at compile" {
+    src = "{" + "{" + "name" + "}" + "}"
+    bad = false
+    code = ""
+    _ = compile_text(src, ["title"]) or err {
+        bad = true
+        code = err
+        Template.{}
+    }
+    #assert(bad)
+    #assert(contains(code, T002))
+}
+
+test "T003 not renderable known bang" {
+    src = "{" + "{" + "blob" + "}" + "}"
+    bad = false
+    code = ""
+    _ = compile_text(src, ["!blob"]) or err {
+        bad = true
+        code = err
+        Template.{}
+    }
+    #assert(bad)
+    #assert(contains(code, T003))
+}
+
+test "T004 script context requires js" {
+    src = "<script>" + "{" + "{" + "x" + "}" + "}" + "</script>"
+    bad = false
+    code = ""
+    _ = compile_html(src) or err {
+        bad = true
+        code = err
+        Template.{}
+    }
+    #assert(bad)
+    #assert(contains(code, T004))
+}
+
+test "html text interpolation escapes" {
+    t = compile_html(r"<p>{{name}}</p>", ["name"]) or Template.{}
+    s = render(t, ["name", "<script>"]) or ""
+    assert_eq(s, "<p>&lt;script&gt;</p>")
+}
+
+test "quoted attr escapes" {
+    t = compile_html(r#"<div title="{{t}}"></div>"#, ["t"]) or Template.{}
+    s = render(t, ["t", "x\" onmouseover=\"alert(1)"]) or ""
+    #assert(contains(s, "&quot;"))
+    #assert(!(contains(s, "title=\"x\" onmouseover")))
+}
+
+test "url attr blocks javascript" {
+    t = compile_html(r#"<a href="{{u}}">x</a>"#, ["u"]) or Template.{}
+    bad = false
+    _ = render(t, ["u", "javascript:alert(1)"]) or err {
+        bad = true
+        ""
+    }
+    #assert(bad)
+}
+
+test "text mode no escape for prompts" {
+    t = compile_text(r"User: {{q}}", ["q"]) or Template.{}
+    s = render(t, ["q", "<b>"]) or ""
+    assert_eq(s, "User: <b>")
+}
+
+test "if else for partials" {
+    card = compile_text(r"[{{name}}]", ["name"]) or Template.{}
+    reg = PartialRegistry.empty()
+    @reg.put("card", card)
+    t = compile_text(r"{{#if on}}Y{{#else}}N{{/if}}-{{#for i in xs}}{{i}}{{/for}}-{{> card}}", ["on", "xs", "name"], ["card"]) or Template.{}
+    s = render_reg(t, ["on", "true", "xs", ["a", "b"], "name", "Z"], reg) or ""
+    assert_eq(s, "Y-ab-[Z]")
+}
+
+test "raw is greppable escape hatch" {
+    t = compile_html(r"<div>{{raw(html)}}</div>", ["html"]) or Template.{}
+    s = render(t, ["html", "<b>ok</b>"]) or ""
+    assert_eq(s, "<div><b>ok</b></div>")
+}
+
+test "whitespace trim is opt-in" {
+    // Default: surrounding spaces preserved exactly.
+    t = compile_text(r"A {{ name }} B", ["name"]) or Template.{}
+    s = render(t, ["name", "X"]) or ""
+    assert_eq(s, "A X B")
+    // Opt-in {{- / -}} trims adjacent whitespace.
+    t2 = compile_text(r"A {{- name -}} B", ["name"]) or Template.{}
+    s2 = render(t2, ["name", "X"]) or ""
+    assert_eq(s2, "AXB")
+}
+
+test "destination writer counts growth allocs for prompt assembly" {
+    sys = compile_text(r"system: {{sys}}\n", ["sys"]) or Template.{}
+    msg = compile_text(r"{{#for m in messages}}{{m}}\n{{/for}}", ["messages", "m"]) or Template.{}
+    w = TplWriter.new()
+    _ = render_to(@w, sys, ["sys", "You are helpful."]) or ""
+    before_allocs = w.allocs
+    before_writes = w.writes
+    _ = render_to(@w, msg, ["messages", ["hi", "there", "friend"]]) or ""
+    // One destination buffer: every write grows that buffer (allocs track growth copies).
+    #assert(w.allocs >= before_allocs)
+    #assert(w.writes > before_writes)
+    assert_eq(w.allocs, w.writes)
+    out = w.finish()
+    #assert(contains(out, "system: You are helpful."))
+    #assert(contains(out, "hi"))
+    #assert(contains(out, "friend"))
+    #assert(char_count(out) > 0)
+    // Size is bounded by summed pieces (no extra retained intermediates beyond buf).
+    assert_eq(w.bytes, char_count(out))
+}
+
+test "XSS corpus at least 30 payloads escaped in text context" {
+    payloads = [
+        "<script>alert(1)</script>",
+        "\" onmouseover=\"alert(1)",
+        "' onfocus='alert(1)",
+        "</script><script>alert(1)",
+        "<img src=x onerror=alert(1)>",
+        "<svg onload=alert(1)>",
+        "javascript:alert(1)",
+        "JAVASCRIPT:alert(1)",
+        "vbscript:msgbox(1)",
+        "data:text/html,<script>alert(1)</script>",
+        "&lt;script&gt;",
+        ";alert(1)//",
+        "<iframe src=javascript:alert(1)>",
+        "<body onload=alert(1)>",
+        "<input onfocus=alert(1) autofocus>",
+        "<math><mtext></table><script>alert(1)</script>",
+        "<link rel=stylesheet href=javascript:alert(1)>",
+        "<meta http-equiv=refresh content=0>",
+        "<form action=javascript:alert(1)><input type=submit>",
+        "<object data=javascript:alert(1)>",
+        "<embed src=javascript:alert(1)>",
+        "<a href=javascript:alert(1)>x</a>",
+        "<scr<script>ipt>alert(1)</script>",
+        "7*7 template injection",
+        "dollar template injection",
+        "u003cscriptu003e",
+        "<style>@import javascript:alert(1)</style>",
+        "1; DROP TABLE users",
+        "<img src=x onerror=alert(xss)>",
+        "script alert script",
+        "<div style=width:expression(alert(1))>",
+        "<!-- --!><script>alert(1)</script>",
+        "<svg><desc><![CDATA[</desc><script>alert(1)</script>]]></svg>",
+        "<img src=1 href=1 onerror=alert(1)>",
+    ]
+    n = host.sys_arr_len(payloads)
+    #assert(n >= 30)
+    t = compile_html(r"<p>{{x}}</p>", ["x"]) or Template.{}
+    i = 0
+    while i < n {
+        p = payloads[i]
+        got = render(t, ["x", p]) or ""
+        // Differential vs independent oracle (not escape_text).
+        ref = "<p>" + xss_ref_oracle(p) + "</p>"
+        assert_eq(got, ref)
+        #assert(!(contains(got, "<script>")))
+        i = i + 1
+    }
+    // Hand-known goldens (oracle sanity).
+    assert_eq(xss_ref_oracle("&<>\"'"), "&amp;&lt;&gt;&quot;&#39;")
+    assert_eq(render(t, ["x", "&<>\"'"]) or "", "<p>&amp;&lt;&gt;&quot;&#39;</p>")
+}
+
+test "property: Html escapes untrusted; Text does not; raw is greppable" {
+    evil = "<script>x</script>"
+    th = compile_html(r"<p>{{x}}</p>", ["x"]) or Template.{}
+    tt = compile_text(r"p={{x}}", ["x"]) or Template.{}
+    tr = compile_html(r"<p>{{raw(x)}}</p>", ["x"]) or Template.{}
+    assert_eq(render(th, ["x", evil]) or "", "<p>&lt;script&gt;x&lt;/script&gt;</p>")
+    assert_eq(render(tt, ["x", evil]) or "", "p=<script>x</script>")
+    assert_eq(render(tr, ["x", evil]) or "", "<p><script>x</script></p>")
+}
+
+test "js encoder allowed in script" {
+    t = compile_html(r#"<script>var x="{{js(v)}}";</script>"#, ["v"]) or Template.{}
+    s = render(t, ["v", "</script>"]) or ""
+    // Payload must be JS-escaped; template tags still contain '<'.
+    #assert(contains(s, "\\u003c"))
+    #assert(!(contains(s, "var x=\"</script>\"")))
+}
+
+/// What `src` renders to, or the reason why it does not. Built at run time, so that the check while
+/// compiling does not see the templates that are wrong on purpose.
+tpl_shown(src: str, ctx: _) : str {
+    t = compile_html(src + "") or err { return "compile: {err}" }
+    render(t, ctx) or err { "render: {err}" }
+}
+
+test "a value is escaped for its own place, also after a block" {
+    ctx = ["s", "1", "u", "javascript:alert(1)", "n", "x onerror=alert(1)", "t", "T"]
+    #assert(starts_with(tpl_shown(r#"{{#if s}}<b>hi</b>{{/if}}<a href="{{u}}">x</a>"#, ctx), "render: html: URLs that run code"))
+    #assert(contains(tpl_shown(r"<p>{{t}}</p><script>{{#if s}}var a = {{n}};{{/if}}</script>", ctx), T004))
+    #assert(contains(tpl_shown(r"{{#if s}}<b>hi</b>{{/if}}<img src={{n}}>", ctx), T004))
+    #assert(contains(tpl_shown(r"{{#for i in s}}<script>{{n}}</script>{{/for}}", ctx), T004))
+    #assert(contains(tpl_shown(r"<script></script><!-- <script> --><p>{{t}}</p>", ctx), "<p>T</p>"))
+    assert_eq(tpl_shown(r#"{{#if s}}<b>hi</b>{{/if}}<i title="{{n}}">{{t}}</i>"#, ctx), "<b>hi</b><i title=\"x onerror=alert(1)\">T</i>")
+}
+
+test "code in an attribute needs js, and its texts are escaped for both" {
+    ctx = ["x", "');alert(1)//", "n", "7", "w", "a\"b"]
+    #assert(contains(tpl_shown(r#"<a onclick="f('{{x}}')">"#, ctx), T004))
+    #assert(contains(tpl_shown(r#"<a style="{{x}}">"#, ctx), T004))
+    assert_eq(tpl_shown(r#"<a onclick="f('{{js(x)}}')">"#, ctx), "<a onclick=\"f('\\u0027);alert(1)\\/\\/')\">")
+    assert_eq(tpl_shown(r#"<a onclick="f({{js(n)}}, {{js(w)}}, &quot;{{js(w)}}&quot;)">"#, ctx), "<a onclick=\"f(7, &quot;a\\&quot;b&quot;, &quot;a\\&quot;b&quot;)\">")
+}
+
+test "js writes a whole value outside of texts" {
+    ctx = ["x", "alert(document.cookie)", "n", "-1.5", "z", "010", "b", "true", "e", ""]
+    assert_eq(tpl_shown(r"<script>a = {{js(x)}}; b = 3-{{js(n)}}; c = {{js(z)}}; d = {{js(b)}}; e = {{js(e)}}</script>", ctx), "<script>a = \"alert(document.cookie)\"; b = 3- -1.5; c = \"010\"; d = true; e = \"\"</script>")
+    // Quotes in comments and regular expressions do not start a text; the ones in a division do.
+    #assert(contains(tpl_shown(r#"<script>// it's
+a = {{js(x)}}</script>"#, ctx), "a = \"alert"))
+    #assert(contains(tpl_shown(r#"<script>s.replace(/["']/g, {{js(x)}})</script>"#, ctx), ", \"alert"))
+    #assert(contains(tpl_shown(r#"<script>a = 6 / 2; b = "{{js(x)}}"</script>"#, ctx), "b = \"alert"))
+    #assert(contains(tpl_shown(r"<script>a = `${ {{js(x)}} } {{js(x)}}`</script>", ctx), "`$\{ \"alert(document.cookie)\" } alert"))
+}
+
+test "a URL keeps the scheme that was checked" {
+    ctx = ["a", "java", "b", "script:alert(1)", "h", "http://x.org/a?b=1&c", "p", "/q:1", "t", "it's"]
+    assert_eq(tpl_shown(r#"<a href="{{a}}{{b}}">"#, ctx), "<a href=\"javascript%3Aalert(1)\">")
+    assert_eq(tpl_shown(r#"<a href="{{h}}{{p}}">"#, ctx), "<a href=\"http://x.org/a?b=1&amp;c/q:1\">")
+    assert_eq(tpl_shown(r#"<a href="/s?q={{b}}">"#, ctx), "<a href=\"/s?q=script:alert(1)\">")
+    assert_eq(tpl_shown(r#"<a href='mailto:{{t}}'>"#, ctx), "<a href='mailto:it%27s'>")
+    #assert(contains(tpl_shown(r#"<a href="{{a}}://x">"#, ctx), T004))
+    #assert(contains(tpl_shown(r#"<a href="javascript:f({{a}})">"#, ctx), T004))
+    assert_eq(tpl_shown(r#"<a href="{{h}}{{#if a}}#{{t}}{{/if}}">"#, ctx), "<a href=\"http://x.org/a?b=1&amp;c#it%27s\">")
+}
+
+test "values cannot name parts of a tag, and blocks end where they began" {
+    ctx = ["x", "a onclick=b", "s", "1", "none", ""]
+    for [r"<p {{x}}>", r"<{{x}}>", r"<h{{x}}>", r#"<p {{x}}="1">"#, r#"<p {{#if s}}on{{/if}}click="{{x}}">"#] { #assert(contains(tpl_shown(it, ctx), T004)) }
+    #assert(contains(tpl_shown(r#"<p {{#if s}}title="{{/if}}{{x}}">"#, ctx), T004))
+    #assert(contains(tpl_shown(r#"{{#for i in s}}<p title="{{/for}}"#, ctx), T004))
+    assert_eq(tpl_shown(r#"<option{{#if s}} selected{{/if}} value="{{x}}">"#, ctx), "<option selected value=\"a onclick=b\">")
+    assert_eq(tpl_shown(r#"<p {{#if s}}id=a{{/if}} title="{{x}}">"#, ctx), "<p id=a title=\"a onclick=b\">")
+    #assert(contains(tpl_shown(r#"<p {{#if s}}id=a{{/if}}b="{{x}}">"#, ctx), T004))
+    assert_eq(tpl_shown(r#"<p {{raw(x)}} title="{{x}}">"#, ctx), "<p a onclick=b title=\"a onclick=b\">")
+    assert_eq(tpl_shown(r#"<iframe srcdoc="{{x}}<b>">"#, ["x", "<i>"]), "<iframe srcdoc=\"&amp;lt;i&amp;gt;<b>\">")
+}
+
+TplUser = { name: str = "Ann"  mail: str = "a@b" }
+
+test "a dotted path reads the field, and only that" {
+    ctx = ["user", TplUser.{}, "m", {in: {deep: "<d>"}}, "a.b", "own", "xs", {list: ["1", "2"]}, "n", 5]
+    assert_eq(tpl_shown(r"<p>{{user.name}}{{m.in.deep}}{{a.b}}</p>{{#for i in xs.list}}{{i}}{{/for}}", ctx), "<p>Ann&lt;d&gt;own</p>12")
+    #assert(contains(tpl_shown(r"{{user.zip}}", ctx), T002) && contains(tpl_shown(r"{{n.name}}", ctx), T002))
+    assert_eq(tpl_shown(r"{{#if user.zip}}y{{#else}}n{{/if}}", ctx), "n")
+}
+
+test "nothing, no and empty values take the else branch" {
+    for value in ["", false, 0, none, [], {}] { assert_eq(tpl_shown(r"{{#if x}}y{{#else}}n{{/if}}", ["x", value]), "n") }
+    for value in ["a", true, 1, [0], [""], {a: 0}, "[]"] { assert_eq(tpl_shown(r"{{#if x}}y{{#else}}n{{/if}}", ["x", value]), "y") }
+}
+
+tpl_shown_with(src: str, reg: PartialRegistry) : str {
+    t = compile_html(src + "") or err { return "{err}" }
+    render_reg(t, ["x", "&"], reg) or err { "{err}" }
+}
+
+test "a text partial is a value and an html partial stands between tags" {
+    reg = PartialRegistry.empty()
+    @reg.put("note", compile_text(r"<{{x}}>") or Template.{})
+    @reg.put("card", compile_html(r"<b>{{x}}</b>") or Template.{})
+    @reg.put("open", compile_html(r"<b title='") or Template.{})
+    @reg.put("loop", compile_html(r"{{> loop}}") or Template.{})
+    assert_eq(tpl_shown_with(r#"{{> note}}{{> card}}<i title="{{> note}}">"#, reg), "&lt;&amp;&gt;<b>&amp;</b><i title=\"&lt;&amp;&gt;\">")
+    for [r#"<i title="{{> card}}">"#, r"<script>{{> note}}</script>", r"{{> open}}"] { #assert(contains(tpl_shown_with(it, reg), T004)) }
+    #assert(contains(tpl_shown_with(r"{{> loop}}", reg), T002))
+}
+
+test "blocks are matched, and too many of them are an error" {
+    for [r"{{#if a}}", r"{{/if}}", r"{{#if a}}{{/for}}", r"{{#for x in a}}{{#else}}{{/for}}", r"{{#if a}}{{#else}}{{#else}}{{/if}}", r"{{#else}}", r"{{}}", r"a}}{{"] { #assert(contains(tpl_shown(it, []), T001)) }
+    deep = 5000
+    #assert(contains(tpl_shown(repeat(r"{{#if a}}", deep) + repeat(r"{{/if}}", deep), []), T001))
+}

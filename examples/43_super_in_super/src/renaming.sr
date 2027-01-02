@@ -1,0 +1,230 @@
+//! Where a name is used, in all files of a project, and other names for it.
+
+use std.core.str.{byte_len, byte_slice, contains, ends_with, starts_with}
+use std.sys.fs.{fs_is_dir, fs_is_link, fs_list_dir, fs_read_str}
+use std.sys.path.{path_basename, path_dirname, path_has_prefix, path_join, path_normalize, path_stem}
+use insight
+use parser
+use program
+use tree
+use words
+
+/// A folder outside of any project may have everything in it that the user has.
+MOST_FILES = 2000
+MOST_FOLDERS = 2000
+
+/// The name that someone chose in an editor, and what it means.
++Chosen = {
+    word: Word
+    sense: Sense
+    /// The same text for the same thing, whatever file it is seen from.
+    identity: str
+    /// The file that declares it.
+    home: str
+    /// The bytes of the file in which the name can be used.
+    lo: i64
+    hi: i64
+    /// Only this file can use the name.
+    is_local: bool
+    exported: bool
+}
+
++Place = {
+    lo: i64
+    hi: i64
+    is_declaration: bool
+    /// `{host}` stands for `{host: host}`: the field keeps its name.
+    is_pun: bool
+}
+
+/// A file and the places in it.
++Found = {
+    path: str
+    source: str
+    places: [Place]
+}
+
+/// The name at `at`, or why it cannot be followed.
++chosen(view: Insight, at: i64) : Chosen! {
+    number = word_at(view.words, at)
+    ensure number >= 0 else { fail "there is no name here" }
+    word = view.words[number]
+    name = word.text
+    sense = view.sense(number)
+    ensure name != "self" else { fail "`self` is the only name for it" }
+    part = "`{name}` is a field, a method or a variant; only variables, functions, constants and types can be followed"
+    when sense {
+        Sense.Variable { key } => { ensure view.placed.has(key) else { fail "`{name}` has no definition: the language gives it" } }
+        Sense.Functions { ids } => { ensure view.program.functions[ids[0]].owner < 0 else { fail part } }
+        Sense.Field { type: _, at: _ } | Sense.Payload { type: _, case: _, at: _ } | Sense.Promise { of: _, at: _ } => { fail part }
+        Sense.Case { type: _, at: _ } | Sense.Member { type: _, at: _ } => { fail part }
+        Sense.Unit { id: _ } => { fail "`{name}` is a module: its file gives it the name" }
+        Sense.Unknown => {
+            ensure !word.fixed else { fail "there is no name here" }
+            ensure !word.member && !word.label else { fail part }
+            fail "`{name}` is not defined in this program"
+        }
+        else => {}
+    }
+    spot = view.spot(sense) or { fail "`{name}` is not defined in this program" }
+    home = view.program.units[spot.unit]
+    library = view.program.library
+    ensure spot.unit == view.unit || !path_has_prefix(home.path, library) || path_has_prefix(view.path, library) else {
+        fail "`{name}` belongs to the standard library"
+    }
+    lo, hi = 0, byte_len(view.source)
+    is_local = false
+    when sense {
+        Sense.Variable { key: _ } => {
+            is_local = true
+            for view.module.items { if it.lo() <= word.lo { lo = it.lo() } }
+            hi = next_item(view, lo)
+        }
+        Sense.Parameter { at: scope } => {
+            is_local = true
+            lo, hi = view.scopes[scope].lo, view.scopes[scope].hi
+        }
+        // `use a.{x as y}`: `y` is a name of this file only.
+        else => { is_local = byte_slice(home.source, spot.lo, spot.hi) != name }
+    }
+    exported = ["", "type ", "trait ", "#"].any(home.exported_own.has(it + name)) || home.exported_own.has(name + "()")
+    Chosen{word, sense, identity: view.identity(sense), home: home.path, lo, hi, is_local, exported}
+}
+
+/// Where the item behind the one at `lo` begins, or the end of the file.
+next_item(view: Insight, lo: i64) : i64 {
+    for view.module.items { if it.lo() > lo { return it.lo() } }
+    byte_len(view.source)
+}
+
+/// The places of a name in one file.
+places_in(view: Insight, name: str, identity: str) : [Place] {
+    found: [Place] = []
+    for word in view.words {
+        if word.text != name { continue }
+        sense = view.sense(index)
+        if view.identity(sense) != identity { continue }
+        spot = view.spot(sense) or continue
+        @found.push(Place{
+            lo: word.lo, hi: word.hi, is_declaration: spot.unit == view.unit && spot.lo == word.lo, is_pun: view.is_pun(index)
+        })
+    }
+    found
+}
+
+/// Everywhere that the chosen name is used. `open` has the texts of files that an editor has open, by path.
++places_of(view: Insight, chosen: Chosen, folders: [str], open: _) : [Found] {
+    name = chosen.word.text
+    here = Found{path: view.path, source: view.source, places: places_in(view, name, chosen.identity)}
+    if chosen.is_local { return [here] }
+    found = [here]
+    others = files_around(chosen.home, folders).keep(chosen.exported || is_about(it, chosen.home))
+    for path in others.contains(chosen.home) ? others : [chosen.home] + others {
+        if path_normalize(path) == path_normalize(view.path) { continue }
+        source = open[path] or fs_read_str(path) or continue
+        if !contains(source, name) || path != chosen.home && !is_about(path, chosen.home) && !may_import(source, chosen.home) { continue }
+        places = places_in(insight(path, source, open), name, chosen.identity)
+        if len(places) > 0 { @found.push(Found{path, source, places}) }
+    }
+    found.sorted_by(|a, b| => a.path < b.path)
+}
+
+/// Are there laws or proofs in `path` for the file `home`?
+is_about(path: str, home: str) : bool => path == home || subject_of(path) == home
+
+/// Can a file with this text see the names of `home`? Only its imports are looked at, so that not every file
+/// with the word in it has to be checked.
+may_import(source: str, home: str) : bool {
+    // `use std.sys` can stand for a whole folder.
+    names = [path_stem(home), path_basename(path_dirname(home)), path_basename(path_dirname(path_dirname(home)))]
+    for parse(source).module.items {
+        when it {
+            Item.Use { item } => {
+                written = byte_slice(source, item.lo, item.hi)
+                if names.any(it != "" && contains(written, it)) { return true }
+            }
+            else => {}
+        }
+    }
+    false
+}
+
+/// The files of the project around `home` and of those folders that it is in.
+files_around(home: str, folders: [str]) : [str] {
+    around = path_dirname(home)
+    pending = [package_of(around) or around] + folders.keep(path_has_prefix(home, it))
+    seen, known = {}, {}
+    files: [str] = []
+    at = 0
+    while at < len(pending) && len(seen) < MOST_FOLDERS && len(files) < MOST_FILES {
+        folder = path_normalize(pending[at])
+        at += 1
+        if seen.has(folder) { continue }
+        seen[folder] = true
+        for name in fs_list_dir(folder) {
+            path = path_join(folder, name)
+            if fs_is_dir(path) {
+                // Links may lead in a circle.
+                if !starts_with(name, ".") && name != "target" && name != "node_modules" && !fs_is_link(path) { @pending.push(path) }
+            } else if ends_with(name, ".sr") && !known.has(path) {
+                known[path] = true
+                @files.push(path)
+            }
+        }
+    }
+    files.sorted()
+}
+
+/// What is to be written at a place instead.
++written_at(place: Place, old: str, new: str) : str => place.is_pun ? "{old}: {new}" : new
+
+/// The files with another name for it, or why that does not work. `found` is what `places_of` gives.
++renamed(chosen: Chosen, found: [Found], new: str, open: _) : [str]! {
+    old = chosen.word.text
+    ensure is_name(new) else { fail "`{new}` cannot be a name" }
+    texts = open
+    sources: [str] = []
+    for file in found {
+        lo, hi = chosen.is_local ? chosen.lo : 0, chosen.is_local ? chosen.hi : byte_len(file.source)
+        for names_used(file.source) {
+            ensure it.text != new || it.member || it.lo < lo || it.hi > hi else { fail "`{new}` is already a name in `{path_basename(file.path)}`" }
+        }
+        text, at = "", 0
+        for file.places {
+            text += byte_slice(file.source, at, it.lo) + written_at(it, old, new)
+            at = it.hi
+        }
+        text += byte_slice(file.source, at, byte_len(file.source))
+        texts[file.path] = text
+        @sources.push(text)
+    }
+    // The compiler has the last word: what was right before has to be right after.
+    for file in found {
+        before = insight(file.path, file.source, open).troubles
+        after = insight(file.path, sources[index], texts).troubles
+        ensure len(after) <= len(before) else { fail "`{new}` does not work here: {unmarked_text(after[0].problem.message)}" }
+    }
+    sources
+}
+
+try_to_rename(source: str, part: str, behind: i64, new: str) : str! {
+    view = insight("/nowhere/a.sr", source, {})
+    choice = chosen(view, find_name(source, part, 0) + behind) or err { fail err }
+    texts = renamed(choice, places_of(view, choice, [], {}), new, {}) or err { fail err }
+    texts[0]
+}
+
+test "other names" {
+    source = "P = \{ host: str }\nmake(host: str) : P => .\{host}\ntwice(n: i64) => n * 2\nmain() \{\n    n = twice(3)\n    print(\"\{n} \{twice(n)}\")\n    print(make(\"a\").host)\n}\n"
+    assert_eq(try_to_rename(source, "host: str)", 0, "name") or err { "{err}" }, source.replace("make(host: str) : P => .\{host}", "make(name: str) : P => .\{host: name}"))
+    assert_eq(try_to_rename(source, "twice", 0, "double") or err { "{err}" }, source.replace("twice", "double"))
+    assert_eq(try_to_rename(source, "main", 13, "m") or err { "{err}" }, source.replace("    n = ", "    m = ").replace("\{n} \{twice(n)}", "\{m} \{twice(m)}"))
+    assert_eq(try_to_rename(source, "twice", 0, "make") or err { "{err}" }, "`make` is already a name in `a.sr`")
+    assert_eq(try_to_rename(source, "twice", 0, "for") or err { "{err}" }, "`for` cannot be a name")
+    #assert(starts_with(try_to_rename(source, "P", 6, "x") or err { "{err}" }, "`host` is a field"))
+    pattern = "S = \{ One(n: i64), Two }\nmain() \{\n    a, b, c = 1, 2, 3\n    \{p, q} = \{p: a, q: b}\n    \{p, q} = \{p: b, q: c}\n    for p..q \{ print(it) }\n    when S.One(1) \{ S.One \{ n } => print(n), else => \{} }\n}\n"
+    assert_eq(try_to_rename(pattern, "p, q", 0, "x") or err { "{err}" }, pattern.replace("\{p, q}", "\{p: x, q}").replace("for p", "for x"))
+    assert_eq(try_to_rename(pattern, "b, c", 0, "x") or err { "{err}" }, pattern.replace("a, b, c", "a, x, c").replace("q: b", "q: x").replace("p: b", "p: x"))
+    assert_eq(try_to_rename(pattern, "n } =>", 0, "x") or err { "{err}" }, pattern.replace("\{ n } => print(n)", "\{ n: x } => print(x)"))
+    #assert(starts_with(try_to_rename(source, "print", 1, "x") or err { "{err}" }, "`print` is not defined"))
+}

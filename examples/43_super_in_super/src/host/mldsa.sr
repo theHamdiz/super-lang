@@ -1,0 +1,380 @@
+//! ML-DSA-65 (FIPS 204): signatures that not even a quantum computer can forge.
+//!
+//! A polynomial is a list of 256 numbers modulo 8380417. How often signing has to begin again says nothing about the
+//! key; apart from that, no branch and no place in a list depends on a secret.
+
+use der.{joined}
+use sha3.{shake128, shake256}
+use words.{is_same}
+
+Q = 8380417
+/// The rows and columns of the matrix.
+ROWS = 6
+COLUMNS = 5
+/// The lower bits of the public vector that are left out.
+LEFT_OUT = 13
+/// The numbers of a mask are at most that large, and what is cut off when a number is rounded.
+MASK_SIZE = 1 << 19
+CUT = (Q - 1) / 32
+/// So many numbers of a challenge are 1 or -1, and how much a secret times a challenge may be.
+ONES = 49
+MOST_CHANGE = 196
+MOST_HINTS = 55
+HASH_SIZE = 48
++VERIFY_SIZE = 1952
++SIGNATURE_SIZE = 3309
+
+/// Powers of 1753, a root of one, in the order in which the transform needs them.
+ROOTS = powers()
+
+powers() : [i64] {
+    all = [1; 256]
+    for 1..256 { all[it] = all[it - 1] * 1753 % Q }
+    (0..256).map(all[reversed(it)])
+}
+
+reversed(n: i64) : i64 {
+    out = 0
+    for 0..8 { out = out << 1 | n >>> it & 1 }
+    out
+}
+
+// --- polynomials ---
+
+/// The changed form, in which a product is one for each number (algorithm 41).
+transformed(from: [i64]) : [i64] {
+    f = from
+    root = 1
+    half = 128
+    while half >= 1 {
+        start = 0
+        while start < 256 {
+            by = ROOTS[root]
+            root += 1
+            for at in start..start + half {
+                t = by * f[at + half] % Q
+                f[at + half] = f[at] + Q - t
+                f[at] = f[at] + t
+            }
+            start += 2 * half
+        }
+        half = half / 2
+    }
+    for 0..256 { f[it] = f[it] % Q }
+    f
+}
+
+/// The way back (algorithm 42).
+restored(from: [i64]) : [i64] {
+    f = from
+    root = 255
+    half = 1
+    while half <= 128 {
+        start = 0
+        while start < 256 {
+            by = ROOTS[root]
+            root -= 1
+            for at in start..start + half {
+                t = f[at]
+                f[at] = (t + f[at + half]) % Q
+                f[at + half] = by * (f[at + half] + Q - t) % Q
+            }
+            start += 2 * half
+        }
+        half = half * 2
+    }
+    for 0..256 { f[it] = f[it] * 8347681 % Q }
+    f
+}
+
+sum(a: [i64], b: [i64]) : [i64] => (0..256).map((a[it] + b[it]) % Q)
+difference(a: [i64], b: [i64]) : [i64] => (0..256).map((a[it] + Q - b[it]) % Q)
+times(a: [i64], b: [i64]) : [i64] => (0..256).map(a[it] * b[it] % Q)
+
+/// The matrix times a vector, all in the changed form.
+applied(matrix: [[[i64]]], v: [[i64]]) : [[i64]] => matrix.map(line_times(it, v))
+
+line_times(line: [[i64]], v: [[i64]]) : [i64] {
+    out = [0; 256]
+    for f in line {
+        g = v[index]
+        for 0..256 { out[it] = out[it] + f[it] * g[it] }
+    }
+    out.map(it % Q)
+}
+
+/// The distance from 0, for a number modulo Q.
+distance(n: i64) : i64 {
+    // Q - n for the upper half.
+    upper = (Q - 1) / 2 - n >> 63
+    n & ~upper | Q - n & upper
+}
+
+/// Is every number nearer to 0 than that? Looks at all of them.
+is_below(v: [[i64]], limit: i64) : bool {
+    over = 0
+    for f in v {
+        for f { over = over | limit - 1 - distance(it) }
+    }
+    over >= 0
+}
+
+/// Any numbers, made of a seed that everybody may know.
+spread(seed: _, column: i64, row: i64) : [i64] {
+    text = joined([seed, host.sys_io_array_to_bytes([column, row])])
+    size = 840
+    while true {
+        data = shake128(text, size)
+        out = [0; 256]
+        count = 0
+        at = 0
+        while at < size && count < 256 {
+            n = data[at] | data[at + 1] << 8 | (data[at + 2] & 127) << 16
+            if n < Q {
+                out[count] = n
+                count += 1
+            }
+            at += 3
+        }
+        if count == 256 { return out }
+        size += 840
+    }
+    []
+}
+
+matrix_for(seed: _) : [[[i64]]] => (0..ROWS).map(row_for(seed, it))
+row_for(seed: _, row: i64) : [[i64]] => (0..COLUMNS).map(spread(seed, it, row))
+
+/// Numbers from -4 to 4, made of a secret seed.
+small(seed: _, number: i64) : [i64] {
+    text = joined([seed, two_bytes(number)])
+    size = 272
+    while true {
+        data = shake256(text, size)
+        out = [0; 256]
+        count = 0
+        for 0..2 * size {
+            half = data[it / 2] >>> 4 * (it % 2) & 15
+            if half < 9 && count < 256 {
+                out[count] = (Q + 4 - half) % Q
+                count += 1
+            }
+        }
+        if count == 256 { return out }
+        size += 272
+    }
+    []
+}
+
+/// Numbers from 1 - 2^19 to 2^19, made of a secret seed.
+mask(seed: _, number: i64) : [i64] {
+    unpacked(shake256(joined([seed, two_bytes(number)]), 640), 0, 20).map((MASK_SIZE + Q - it) % Q)
+}
+
+two_bytes(n: i64) : _ => host.sys_io_array_to_bytes([n & 255, n >>> 8 & 255])
+
+/// 49 numbers that are 1 or -1, the others are 0. Everybody may know them.
+challenge(seed: _) : [i64] {
+    size = 272
+    while true {
+        data = shake256(seed, size)
+        out = [0; 256]
+        at = 8
+        done = 256 - ONES
+        while done < 256 && at < size {
+            place = data[at]
+            at += 1
+            if place > done { continue }
+            bit = done - 256 + ONES
+            out[done] = out[place]
+            out[place] = (data[bit / 8] >>> bit % 8 & 1) == 1 ? Q - 1 : 1
+            done += 1
+        }
+        if done == 256 { return out }
+        size += 272
+    }
+    []
+}
+
+// --- rounding ---
+
+/// Which of the 16 parts of the numbers it is in (algorithm 37).
+high(n: i64) : i64 => (n + 127 >>> 7) * 1025 + (1 << 21) >>> 22 & 15
+
+/// What is left then, from 1 - CUT to CUT.
+low(n: i64) : i64 {
+    rest = n - high(n) * 2 * CUT
+    rest - ((Q - 1) / 2 - rest >> 63 & Q)
+}
+
+// --- bytes ---
+
+/// The numbers with so many bits each, the lowest first.
+packed(f: [i64], bits: i64) : _ {
+    out = host.sys_bytes_new(32 * bits)
+    held = 0
+    count = 0
+    at = 0
+    for n in f {
+        held = held | n << count
+        count += bits
+        while count >= 8 {
+            out[at] = held & 255
+            held = held >>> 8
+            count -= 8
+            at += 1
+        }
+    }
+    out
+}
+
+unpacked(data: _, from: i64, bits: i64) : [i64] {
+    out = [0; 256]
+    held = 0
+    count = 0
+    at = from
+    for 0..256 {
+        while count < bits {
+            held = held | data[at] << count
+            count += 8
+            at += 1
+        }
+        out[it] = held & (1 << bits) - 1
+        held = held >>> bits
+        count -= bits
+    }
+    out
+}
+
+/// Where the hints are: their places, and for each row how many there are up to it (algorithm 20).
+packed_hints(hints: [[i64]]) : _ {
+    out = host.sys_bytes_new(MOST_HINTS + ROWS)
+    count = 0
+    for row in hints {
+        for row {
+            if it != 0 {
+                out[count] = index
+                count += 1
+            }
+        }
+        out[MOST_HINTS + index] = count
+    }
+    out
+}
+
+/// None if they are not written in the one way that is right (algorithm 21).
+unpacked_hints(data: _, from: i64) : [[i64]]? {
+    out: [[i64]] = []
+    count = 0
+    for row in 0..ROWS {
+        line = [0; 256]
+        end = data[from + MOST_HINTS + row]
+        if end < count || end > MOST_HINTS { return none }
+        for at in count..end {
+            if at > count && data[from + at - 1] >= data[from + at] { return none }
+            line[data[from + at]] = 1
+        }
+        count = end
+        @out.push(line)
+    }
+    for count..MOST_HINTS {
+        if data[from + it] != 0 { return none }
+    }
+    out
+}
+
+// --- keys and signatures ---
+
+/// What signing needs of a key, and the key for others.
++Signer = {
+    public: _
+    known: _
+    secret: _
+    about: _
+    s: [[i64]]
+    e: [[i64]]
+    rest: [[i64]]
+
+    /// From a seed of 32 bytes (algorithm 6).
+    of(seed: _) : Signer {
+        all = shake256(joined([seed, host.sys_io_array_to_bytes([ROWS, COLUMNS])]), 128)
+        known, small_seed = host.sys_bytes_slice(all, 0, 32), host.sys_bytes_slice(all, 32, 96)
+        s = (0..COLUMNS).map(small(small_seed, it))
+        e = (0..ROWS).map(small(small_seed, COLUMNS + it))
+        s_changed = s.map(transformed(it))
+        product = applied(matrix_for(known), s_changed)
+        upper: [_] = []
+        rest: [[i64]] = []
+        for product {
+            t = sum(restored(it), e[index])
+            half = (1 << LEFT_OUT - 1) - 1
+            tops = t.map(it + half >>> LEFT_OUT)
+            @upper.push(packed(tops, 10))
+            @rest.push(transformed((0..256).map((t[it] - (tops[it] << LEFT_OUT) + Q) % Q)))
+        }
+        public = joined([known] + upper)
+        Signer{
+            public, known, secret: host.sys_bytes_slice(all, 96, 128), about: shake256(public, 64), s: s_changed
+            e: e.map(transformed(it)), rest
+        }
+    }
+
+    /// Always the same for the same message (algorithm 7 without randomness).
+    signed(self, message: _) : _ {
+        text = shake256(joined([self.about, host.sys_bytes_new(2), message]), 64)
+        seed = shake256(joined([self.secret, host.sys_bytes_new(32), text]), 64)
+        matrix = matrix_for(self.known)
+        turn = 0
+        while true {
+            y = (0..COLUMNS).map(mask(seed, turn + it))
+            turn += COLUMNS
+            w = applied(matrix, y.map(transformed(it))).map(restored(it))
+            hash = shake256(joined([text] + w.map(packed(it.map(high(it)), 4))), HASH_SIZE)
+            c = transformed(challenge(hash))
+            z = (0..COLUMNS).map(sum(y[it], restored(times(c, self.s[it]))))
+            less = (0..ROWS).map(difference(w[it], restored(times(c, self.e[it]))))
+            lows = less.map(it.map((low(it) + Q) % Q))
+            if !is_below(z, MASK_SIZE - MOST_CHANGE) || !is_below(lows, CUT - MOST_CHANGE) { continue }
+            rest = self.rest.map(restored(times(c, it)))
+            if !is_below(rest, CUT) { continue }
+            hints = (0..ROWS).map(hints_for(less[it], rest[it]))
+            count = 0
+            for hints {
+                for it { count += it }
+            }
+            if count > MOST_HINTS { continue }
+            answers = z.map(packed(it.map((MASK_SIZE + Q - it) % Q), 20))
+            return joined([hash] + answers + [packed_hints(hints)])
+        }
+        none
+    }
+}
+
+/// 1 where the upper part of a number changes when the rest is added.
+hints_for(less: [i64], rest: [i64]) : [i64] {
+    (0..256).map(high(less[it]) != high((less[it] + rest[it]) % Q) ? 1 : 0)
+}
+
+/// Is it the signature of the owner of the key `public` (algorithm 8)?
++is_signed_pq(public: _, message: _, signature: _) : bool {
+    if len(public) != VERIFY_SIZE || len(signature) != SIGNATURE_SIZE { return false }
+    known = host.sys_bytes_slice(public, 0, 32)
+    hash = host.sys_bytes_slice(signature, 0, HASH_SIZE)
+    z = (0..COLUMNS).map(unpacked(signature, HASH_SIZE + 640 * it, 20).map((MASK_SIZE + Q - it) % Q))
+    hints = unpacked_hints(signature, HASH_SIZE + 640 * COLUMNS) or return false
+    if !is_below(z, MASK_SIZE - MOST_CHANGE) { return false }
+    text = shake256(joined([shake256(public, 64), host.sys_bytes_new(2), message]), 64)
+    c = transformed(challenge(hash))
+    w = applied(matrix_for(known), z.map(transformed(it)))
+    parts = [text]
+    for row in 0..ROWS {
+        t = transformed(unpacked(public, 32 + 320 * row, 10).map(it << LEFT_OUT))
+        near = restored(difference(w[row], times(c, t)))
+        hint = hints[row]
+        @parts.push(packed((0..256).map(corrected(near[it], hint[it])), 4))
+    }
+    is_same(hash, shake256(joined(parts), HASH_SIZE))
+}
+
+/// The upper part of the number that the signer had (algorithm 40).
+corrected(n: i64, hint: i64) : i64 => hint == 0 ? high(n) : (high(n) + (low(n) > 0 ? 1 : 15)) % 16

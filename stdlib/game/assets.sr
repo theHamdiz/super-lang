@@ -1,0 +1,400 @@
+//! std.game.assets — hot-reloadable asset cache (state-backed) for PNG/WAV
+//!
+//! Import: use std.game.assets
+//!
+//!   state cache = AssetCache.new()
+//!   img = @cache.load_png("ship.png") or AssetImage.empty()
+//!   wav = @cache.load_wav("shot.wav") or AssetSound.empty()
+//!   @cache.poll_reloads()   // file-watch hook (time and size of the file)
+//!
+//! PNG files of every colour type and bit depth decode to 8-bit RGBA (interlaced ones are
+//! refused); WAV files of 8 or 16-bit PCM decode to 16-bit samples. A file that is missing or
+//! damaged yields an error, so callers choose policy with `or`; it is not cached.
+
+use std.core.collections
+use std.core.str
+use std.fmt.xlsx.{xl_inflate}
+use std.game.audio
+
+/// `AssetImage` is a decoded image: path, size, RGBA pixels, and mtime.
++AssetImage = {
+    /// Path on `AssetImage` (`str`). Defaults to `""`.
+    path: str = ""
+    /// Width on `AssetImage` (`i64`). Defaults to `0`.
+    width: i64 = 0
+    /// Height on `AssetImage` (`i64`). Defaults to `0`.
+    height: i64 = 0
+    /// Rgba on `AssetImage`. Defaults to `[]`.
+    rgba: _ = []
+    /// When the file was last changed, in nanoseconds (whole seconds). Defaults to `0`.
+    mtime_ns: i64 = 0
+    /// Size of the file in bytes. Defaults to `0`.
+    file_size: i64 = 0
+
+    /// Empty on this `AssetImage`. Returns `AssetImage`.
+    empty() : AssetImage => AssetImage{}
+
+    /// Pixels on this `AssetImage`. Returns `i64`.
+    pixels(self) : i64 => self.width * self.height
+    /// Same as `len`.
+    bytes(self) : i64 => len(self.rgba)
+}
+
+/// `AssetSound` is decoded PCM audio plus its sample rate and channel count.
++AssetSound = {
+    /// Path on `AssetSound` (`str`). Defaults to `""`.
+    path: str = ""
+    /// Sample rate on `AssetSound` (`i64`). Defaults to `0`.
+    sample_rate: i64 = 0
+    /// Channels on `AssetSound` (`i64`). Defaults to `0`.
+    channels: i64 = 0
+    /// Pcm on `AssetSound`. Defaults to `[]`.
+    pcm: _ = []
+    /// When the file was last changed, in nanoseconds (whole seconds). Defaults to `0`.
+    mtime_ns: i64 = 0
+    /// Size of the file in bytes. Defaults to `0`.
+    file_size: i64 = 0
+
+    /// Empty on this `AssetSound`. Returns `AssetSound`.
+    empty() : AssetSound => AssetSound{}
+
+    /// Frames on this `AssetSound`. Returns `i64`.
+    frames(self) : i64 {
+        ensure self.channels > 0 else { return 0 }
+        len(self.pcm) / self.channels
+    }
+}
+
+/// `AssetCache` caches images and sounds and counts hits, misses, and reloads.
++AssetCache = {
+    /// Images on `AssetCache`. Defaults to `[]`.
+    images: _ = []
+    /// Sounds on `AssetCache`. Defaults to `[]`.
+    sounds: _ = []
+    /// Hits on `AssetCache` (`i64`). Defaults to `0`.
+    hits: i64 = 0
+    /// Misses on `AssetCache` (`i64`). Defaults to `0`.
+    misses: i64 = 0
+    /// Reloads on `AssetCache` (`i64`). Defaults to `0`.
+    reloads: i64 = 0
+
+    /// Create a fresh `AssetCache`.
+    new() : AssetCache => AssetCache.{images: [], sounds: [], hits: 0, misses: 0, reloads: 0}
+
+    /// Find image on this `AssetCache` (`path`). Returns `i64`.
+    find_image(self, path: str) : i64 {
+        pos = -1
+        imgs = self.images
+        for imgs {
+            img = it
+            p = img.path
+            if (pos < 0) {
+                if (p == path) { pos = index }
+            }
+        }
+        pos
+    }
+
+    /// Find sound on this `AssetCache` (`path`). Returns `i64`.
+    find_sound(self, path: str) : i64 {
+        pos = -1
+        snds = self.sounds
+        for snds {
+            snd = it
+            p = snd.path
+            if (pos < 0) {
+                if (p == path) { pos = index }
+            }
+        }
+        pos
+    }
+
+    /// Load png on this `AssetCache` (`path`). Returns `AssetImage`, or fails.
+    load_png(@self, path: str) : AssetImage! {
+        idx = self.find_image(path)
+        if idx >= 0 {
+            self.hits += 1
+            return self.images[idx]
+        }
+        self.misses += 1
+        img = assets_parse_png(path) or err {
+            fail "assets: cannot load png {path}: {err}"
+        }
+        self.images = arr_push(self.images, img)
+        img
+    }
+
+    /// Load wav on this `AssetCache` (`path`). Returns `AssetSound`, or fails.
+    load_wav(@self, path: str) : AssetSound! {
+        idx = self.find_sound(path)
+        if idx >= 0 {
+            self.hits += 1
+            return self.sounds[idx]
+        }
+        self.misses += 1
+        snd = assets_parse_wav(path) or err {
+            fail "assets: cannot load wav {path}: {err}"
+        }
+        self.sounds = arr_push(self.sounds, snd)
+        snd
+    }
+
+    /// File-watch reload: read again every file whose time or size changed. An entry whose file is
+    /// gone or cannot be read yet keeps its old content and is tried again at the next poll.
+    /// Returns how many were read.
+    poll_reloads(@self) : i64 {
+        n = 0
+        for 0..len(self.images) {
+            old = self.images[it]
+            if assets_changed(old.path, old.mtime_ns, old.file_size) {
+                next = assets_parse_png(old.path) or old
+                if next.mtime_ns != old.mtime_ns || next.file_size != old.file_size {
+                    self.images = arr_set(self.images, it, next)
+                    n += 1
+                }
+            }
+        }
+        for 0..len(self.sounds) {
+            old = self.sounds[it]
+            if assets_changed(old.path, old.mtime_ns, old.file_size) {
+                next = assets_parse_wav(old.path) or old
+                if next.mtime_ns != old.mtime_ns || next.file_size != old.file_size {
+                    self.sounds = arr_set(self.sounds, it, next)
+                    n += 1
+                }
+            }
+        }
+        self.reloads += n
+        n
+    }
+}
+
+/// When `path` was last changed, in nanoseconds (whole seconds); 0 when it is not there.
++assets_mtime(path: str) : i64 {
+    secs = host.sys_mtime_unix(path) or 0
+    secs * 1000000000
+}
+
+/// Whether the file at `path` is there and is not the one of time `mtime` and size `size`.
+assets_changed(path: str, mtime: i64, size: i64) : bool {
+    now = assets_mtime(path)
+    now > 0 && (now != mtime || (host.sys_file_size(path) or size) != size)
+}
+
+/// Read bytes (`path`), or fail.
++assets_read_bytes(path: str) : _! {
+    ensure path != "" else {
+        fail "assets: empty path"
+    }
+    raw = host.sys_read_bytes(path) or err { fail "assets: read failed: {err}" }
+    host.sys_io_bytes_to_array(raw)
+}
+
+/// The PNG file at `path`.
++assets_parse_png(path: str) : AssetImage! {
+    // The time is taken first: a change while reading is seen at the next poll.
+    mtime_ns = assets_mtime(path)
+    raw = assets_read_bytes(path) or err { fail "{err}" }
+    img = assets_decode_png(raw) or err { fail "{err}" }
+    AssetImage.{path, width: img.width, height: img.height, rgba: img.rgba, mtime_ns, file_size: len(raw)}
+}
+
+/// The WAV file at `path`: samples of 16 bits, interleaved.
++assets_parse_wav(path: str) : AssetSound! {
+    mtime_ns = assets_mtime(path)
+    raw = assets_read_bytes(path) or err { fail "{err}" }
+    info = au_wav_parse(raw) or err { fail "assets: {err}" }
+    AssetSound.{path, sample_rate: info.rate, channels: info.channels, pcm: au_wav_samples(raw, info), mtime_ns, file_size: len(raw)}
+}
+
+/// U32 be (`b`, `i`). Returns `i64`.
++assets_u32_be(b: _, i: i64) : i64 {
+    b[i] * 16777216 + b[i + 1] * 65536 + b[i + 2] * 256 + b[i + 3]
+}
+
+// --- PNG ----------------------------------------------------------------------------------------
+
+/// The image in the bytes of a PNG file, as 8-bit RGBA. Fails on damaged and interlaced files.
++assets_decode_png(raw: _) : AssetImage! {
+    n = len(raw)
+    ensure n >= 45 && raw[0] == 137 && au_tag_at(raw, 1, "PNG\r") && raw[5] == 10 && raw[6] == 26 && raw[7] == 10 else { fail "assets: not a png" }
+    ensure au_tag_at(raw, 12, "IHDR") && assets_u32_be(raw, 8) == 13 else { fail "assets: png without a header" }
+    w = assets_u32_be(raw, 16)
+    h = assets_u32_be(raw, 20)
+    depth = raw[24]
+    kind = raw[25]
+    ensure w > 0 && h > 0 && w < 8192 && h < 8192 else { fail "assets: bad png size" }
+    ensure png_format_ok(kind, depth) && raw[26] == 0 && raw[27] == 0 else { fail "assets: bad png format" }
+    ensure raw[28] == 0 else { fail "assets: interlaced png files are not supported" }
+    palette = []
+    clear = []
+    packed = []
+    pos = 8
+    done = false
+    while !done {
+        ensure pos + 12 <= n else { fail "assets: png is cut short" }
+        size = assets_u32_be(raw, pos)
+        ensure size <= n - pos - 12 else { fail "assets: png is cut short" }
+        end = pos + 8 + size
+        ensure host.sys_crc32_bytes_range(raw, pos + 4, end) == assets_u32_be(raw, end) else { fail "assets: png is damaged" }
+        if au_tag_at(raw, pos + 4, "PLTE") { palette = raw[(pos + 8)..end] }
+        if au_tag_at(raw, pos + 4, "tRNS") { clear = raw[(pos + 8)..end] }
+        if au_tag_at(raw, pos + 4, "IDAT") { for (pos + 8)..end { packed = arr_push(packed, raw[it]) } }
+        done = au_tag_at(raw, pos + 4, "IEND")
+        pos = end + 4
+    }
+    // Two bytes of zlib header before the stream and four of checksum after it.
+    ensure len(packed) >= 6 && (packed[0] & 15) == 8 && (packed[0] * 256 + packed[1]) % 31 == 0 && (packed[1] & 32) == 0 else { fail "assets: png without pixels" }
+    rows = xl_inflate(packed, 2, len(packed) - 6) or err { fail "assets: png: {err}" }
+    channels = png_channels(kind)
+    stride = (w * channels * depth + 7) / 8
+    ensure len(rows) == h * (stride + 1) else { fail "assets: png has the wrong number of pixels" }
+    step = channels * depth / 8
+    if step < 1 { step = 1 }
+    ensure png_unfilter(@rows, h, stride, step) else { fail "assets: png has an unknown filter" }
+    ensure kind != 3 || (len(palette) > 0 && len(palette) % 3 == 0) else { fail "assets: png without its palette" }
+    top = (1 << depth) - 1
+    // Without a palette, tRNS names the one colour that is clear.
+    keyed = kind != 3 && len(clear) == channels * 2
+    rgba = arr_new(w * h * 4, 255)
+    for 0..h {
+        y = it
+        at = y * (stride + 1) + 1
+        for 0..w {
+            x = it
+            o = (y * w + x) * 4
+            if kind == 3 {
+                c = png_sample(rows, at, x, depth)
+                ensure c * 3 < len(palette) else { fail "assets: png names a colour outside its palette" }
+                rgba[o], rgba[o + 1], rgba[o + 2] = palette[c * 3], palette[c * 3 + 1], palette[c * 3 + 2]
+                if c < len(clear) { rgba[o + 3] = clear[c] }
+            } else {
+                hidden = keyed
+                for 0..channels {
+                    v = png_sample(rows, at, x * channels + it, depth)
+                    if keyed && v != clear[it * 2] * 256 + clear[it * 2 + 1] { hidden = false }
+                    level = (v * 255 + top / 2) / top
+                    if channels > 2 { rgba[o + it] = level } else {
+                        if it == 1 { rgba[o + 3] = level } else { rgba[o], rgba[o + 1], rgba[o + 2] = level, level, level }
+                    }
+                }
+                if hidden { rgba[o + 3] = 0 }
+            }
+        }
+    }
+    AssetImage.{width: w, height: h, rgba}
+}
+
+/// Samples per pixel of colour type `kind`: grey, colour, palette index, grey and alpha, colour and alpha.
+png_channels(kind: i64) : i64 {
+    when kind {
+        2 => 3
+        4 => 2
+        6 => 4
+        else => 1
+    }
+}
+
+/// Whether the format has colour type `kind` with `depth` bits per sample.
+png_format_ok(kind: i64, depth: i64) : bool {
+    small = depth == 1 || depth == 2 || depth == 4
+    when kind {
+        0 => small || depth == 8 || depth == 16
+        3 => small || depth == 8
+        else => (kind == 2 || kind == 4 || kind == 6) && (depth == 8 || depth == 16)
+    }
+}
+
+/// Sample `i` of the row that starts at `at`.
+png_sample(rows: _, at: i64, i: i64, depth: i64) : i64 {
+    if depth == 8 { return rows[at + i] }
+    if depth == 16 { return rows[at + i * 2] * 256 + rows[at + i * 2 + 1] }
+    bit = i * depth
+    (rows[at + bit / 8] >> (8 - depth - bit % 8)) & ((1 << depth) - 1)
+}
+
+/// Undo the filter of each row, in place. Each row is a filter byte and `stride` bytes; `step` is
+/// the distance to the same byte of the pixel before. False when a filter is unknown.
+png_unfilter(@rows: _, h: i64, stride: i64, step: i64) : bool {
+    for 0..h {
+        y = it
+        at = y * (stride + 1) + 1
+        filter = rows[at - 1]
+        if filter > 4 { return false }
+        if filter > 0 {
+            for 0..stride {
+                left = if it >= step { rows[at + it - step] } else { 0 }
+                up = if y > 0 { rows[at + it - stride - 1] } else { 0 }
+                corner = if y > 0 && it >= step { rows[at + it - stride - 1 - step] } else { 0 }
+                rows[at + it] = (rows[at + it] + png_predict(filter, left, up, corner)) & 255
+            }
+        }
+    }
+    true
+}
+
+/// What `filter` expects of a byte, from the ones beside, above and diagonally before it.
+png_predict(filter: i64, left: i64, up: i64, corner: i64) : i64 {
+    when filter {
+        1 => left
+        2 => up
+        3 => (left + up) / 2
+        else => {
+            // The neighbour nearest to `left + up - corner`; ties go left, up, corner.
+            pa = png_gap(up, corner)
+            pb = png_gap(left, corner)
+            pc = png_gap(left + up, corner * 2)
+            if pa <= pb && pa <= pc { return left }
+            if pb <= pc { return up }
+            corner
+        }
+    }
+}
+
+png_gap(a: i64, b: i64) : i64 => a > b ? a - b : b - a
+
+/// Test that a PNG file decodes to its pixels, and damaged ones are refused.
+test "png pixels" {
+    // Three pixels in two rows, colour, with the filters "left" and "up"; made by another encoder.
+    raw = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 3, 0, 0, 0, 2, 8, 2, 0, 0, 0, 18, 22, 241, 77, 0, 0, 0, 19, 73, 68, 65, 84, 120, 218, 99, 252, 207, 192, 192, 8, 198, 76, 12, 80, 192, 8, 0, 45, 44, 3, 4, 207, 146, 233, 176, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130]
+    img = assets_decode_png(raw) or err { panic "{err}" }
+    assert_eq(img.width, 3)
+    assert_eq(img.pixels(), 6)
+    assert_eq(img.rgba, [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 0, 255])
+    // Five pixels of two bits each, from a palette whose second colour is clear.
+    few = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 5, 0, 0, 0, 1, 2, 3, 0, 0, 0, 107, 144, 140, 96, 0, 0, 0, 12, 80, 76, 84, 69, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 220, 76, 56, 156, 0, 0, 0, 2, 116, 82, 78, 83, 255, 0, 229, 183, 48, 74, 0, 0, 0, 11, 73, 68, 65, 84, 120, 218, 99, 144, 102, 0, 0, 0, 57, 0, 28, 253, 72, 96, 107, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130]
+    small = assets_decode_png(few) or err { panic "{err}" }
+    assert_eq(small.rgba, [0, 1, 2, 255, 3, 4, 5, 0, 6, 7, 8, 255, 9, 10, 11, 255, 0, 1, 2, 255])
+    #assert_err(assets_decode_png(raw[0..(len(raw) - 1)]))
+    #assert_err(assets_decode_png(arr_set(raw, 45, (raw[45] + 1) & 255)))
+    #assert_err(assets_decode_png([]))
+}
+
+/// Test that the cache keeps what loads, reports what does not, and reads changed files again.
+test "asset cache" {
+    dir = host.sys_temp_dir()
+    path = "{dir}/super-assets-{host.sys_unix_ns()}.wav"
+    cache = AssetCache.new()
+    #assert_err(@cache.load_wav(path))
+    #assert_err(@cache.load_png("{path}.png"))
+    assert_eq(cache.misses, 2)
+    assert_eq(len(cache.sounds) + len(cache.images), 0)
+    host.sys_write_bytes(path, au_wav_encode([1, -2], 2, 8000)) or err { panic "{err}" }
+    snd = @cache.load_wav(path) or err { panic "{err}" }
+    assert_eq(snd.pcm, [1, -2])
+    assert_eq(snd.frames(), 1)
+    @cache.load_wav(path) or err { panic "{err}" }
+    assert_eq(cache.hits, 1)
+    // Nothing changed, so nothing is read again.
+    assert_eq(@cache.poll_reloads(), 0)
+    host.sys_write_bytes(path, au_wav_encode([5, 6, 7, 8], 2, 8000)) or err { panic "{err}" }
+    assert_eq(@cache.poll_reloads(), 1)
+    assert_eq(cache.sounds[0].pcm, [5, 6, 7, 8])
+    // A damaged or missing file leaves the old sound.
+    host.sys_write_bytes(path, [1, 2, 3]) or err { panic "{err}" }
+    assert_eq(@cache.poll_reloads(), 0)
+    host.sys_remove(path) or err { panic "{err}" }
+    assert_eq(@cache.poll_reloads(), 0)
+    assert_eq(cache.sounds[0].frames(), 2)
+    assert_eq(cache.reloads, 1)
+}

@@ -1,0 +1,1048 @@
+//! Macros: `#name { (pattern) => { template } }`. A call is replaced by the template of the first
+//! rule whose pattern takes everything between the brackets of the call.
+
+use std.core.str.{byte_at, byte_find, byte_find_from, byte_len, byte_slice, starts_with, to_lower, to_upper}
+use std.sys.fs.{fs_read_str}
+use std.sys.path.{path_join}
+use installed
+use checker
+use lexer
+use parser
+use program
+use replaced
+use rewrite
+use text
+use token
+use tree
+use types
+use walk
+
+/// So many macros may stand in one another.
+MOST_LEVELS = 64
+
+/// What `$name:kind` may be.
+KINDS = ["ident", "path", "str", "lit", "operand", "term", "expr", "block", "closure", "tt", "type"]
+
+/// Macros of the compiler itself, which work with tokens.
+INTRINSICS = {
+    concat: true, ensure_distinct: true, error: true, location: true, lower: true, stringify: true, upper: true
+}
+
+/// One piece of a pattern. `sign` is `*`, `+` or `?`.
+Piece = {
+    Word(token: Token)
+    Fragment(name: str, kind: str)
+    /// `$( … ),*`: pieces are `Piece`.
+    Repeated(pieces: _, separator: Token?, sign: Kind)
+}
+
+/// One piece of a template. `first`: does it begin a line?
+Part = {
+    Word(token: Token)
+    Variable(name: str, first: bool)
+    /// Parts are `Part`.
+    Repeated(parts: _, separator: Token?, sign: Kind, first: bool)
+}
+
+Rule = {
+    /// Array of `Piece`.
+    pattern: _
+    /// Array of `Part`.
+    template: _
+    /// The pattern as it is written.
+    shown: str
+}
+
+/// What a fragment stands for: the tokens of the call.
+Bound = {
+    One(kind: str, tokens: _)
+    /// One `Bound` for each time that a group was repeated.
+    Many(all: _)
+}
+
+/// Where a call stands, and which macro it calls.
+Site = {
+    name: str
+    lo: i64
+    hi: i64
+}
+
+/// The end of what follows `$( … )`.
+Suffix = {
+    separator: Token?
+    sign: Kind
+    next: i64
+}
+
+/// `program` with all macro calls replaced, those in the tests of the units `tested` included.
++expanded(program: Program, tested: _) : Program {
+    expander = Expander{program}
+    @expander.read_core()
+    @expander.whole(tested)
+    expander.program.marks = expander.marks
+    expander.program
+}
+
+Expander: Rewrite = {
+    program: Program
+    unit: i64 = 0
+    /// What is being expanded, as in `Program.staged`.
+    node: str = ""
+    /// The macros that every file has, by name: arrays of `Rule`.
+    core: _ = {}
+    /// The rules of the macros that were called, by number.
+    ready: _ = {}
+    /// How many macros are being replaced, one inside the other.
+    level: i64 = 0
+    /// Every token that a macro writes gets a number of its own.
+    marks: i64 = 0
+    /// For the names `$name` that belong to one use of a macro.
+    uses: i64 = 0
+    /// What such names are called in this use.
+    made: _ = {}
+    /// The fragments that are written already.
+    used: _ = {}
+
+    wrong(@self, lo: i64, hi: i64, message: str) { @self.program.report(self.unit, lo, hi, message) }
+
+    /// There is code here that runs while the program is compiled.
+    stages(@self) { self.program.staged[self.node] = true }
+
+    // --- what is replaced ---
+
+    /// Every file has the macros of `core/macros.sr` without importing it.
+    read_core(@self) {
+        source = text_at(path_join(self.program.library, "core/macros.sr")) or return
+        for item in parse(source).module.items {
+            when item {
+                Item.Macro { item: rules } => { self.core[rules.name] = @self.rules(rules, CORE) }
+                else => {}
+            }
+        }
+    }
+
+    whole(@self, tested: _) {
+        for id in 0..len(self.program.functions) {
+            entry = self.program.functions[id]
+            self.node = "f{id}"
+            // The conditions of a contract stand in front of the function.
+            if @self.enters(entry.unit, entry.item.lo, entry.item.hi) || entry.item.has_contract {
+                self.program.functions[id].item = @self.function(entry.item)
+            }
+        }
+        for id in 0..len(self.program.values) {
+            entry = self.program.values[id]
+            self.node = "g{id}"
+            if entry.comptime { @self.stages() }
+            if @self.enters(entry.unit, entry.lo, entry.value.hi) { self.program.values[id].value = @self.expr(entry.value) }
+        }
+        for id in 0..len(self.program.types) {
+            entry = self.program.types[id]
+            self.node = "d{id}"
+            if !@self.enters(entry.unit, entry.lo, entry.hi) { continue }
+            for at in 0..len(entry.fields) {
+                self.program.types[id].fields[at].default = @self.maybe(entry.fields[at].default)
+            }
+            for at in 0..len(entry.members) {
+                self.program.types[id].members[at].value = @self.maybe(entry.members[at].value)
+            }
+        }
+        for id in 0..len(self.program.traits) {
+            entry = self.program.traits[id]
+            self.node = "r{id}"
+            if !@self.enters(entry.unit, entry.item.lo, entry.item.hi) { continue }
+            for at in 0..len(entry.item.methods) {
+                body = entry.item.methods[at].body
+                if body != none { self.program.traits[id].item.methods[at].body = @self.body(body) }
+            }
+        }
+        for id in 0..len(self.program.code) {
+            remains = self.program.code[id]
+            self.node = "code"
+            @self.stages()
+            self.unit = remains.unit
+            self.program.code[id].value = @self.maybe(remains.value)
+        }
+        for unit in tested {
+            for at in 0..len(self.program.units[unit].tree.items) {
+                when self.program.units[unit].tree.items[at] {
+                    Item.Test { item: case } => {
+                        self.node = "t{unit}:{at}"
+                        if @self.enters(unit, case.lo, case.hi) {
+                            next = case
+                            next.body = @self.block(case.body)
+                            self.program.units[unit].tree.items[at] = Item.Test(next)
+                        }
+                    }
+                    else => {}
+                }
+            }
+        }
+    }
+
+    /// Goes to the file `unit`. Can there be a macro or quoted code in the bytes `lo..hi` of it?
+    enters(@self, unit: i64, lo: i64, hi: i64) : bool {
+        self.unit = unit
+        source = self.program.units[unit].source
+        for ["#", "$\{", "'\{"] {
+            at = byte_find_from(source, it, place_in(lo))
+            if at >= 0 && at < place_in(hi) { return true }
+        }
+        false
+    }
+
+    expr(@self, expr: Expr) : Expr {
+        when expr.kind {
+            ExprKind.Macro { name, open, input } => {
+                found = @self.call(expr, name, open, input)
+                if found == none { return expr }
+                self.level += 1
+                next = when len(found) {
+                    0 => Expr{kind: ExprKind.Absent, lo: expr.lo, hi: expr.hi}
+                    1 => only_value(Block{stmts: found, lo: expr.lo, hi: expr.hi})
+                    else => Expr{kind: ExprKind.Block(Block{stmts: found, lo: expr.lo, hi: expr.hi}), lo: expr.lo, hi: expr.hi}
+                }
+                next = @self.expr(next)
+                self.level -= 1
+                next
+            }
+            ExprKind.Quote { value: _ } => {
+                @self.stages()
+                @self.inside(expr)
+            }
+            ExprKind.Splice { value: _ } => {
+                @self.stages()
+                @self.inside(expr)
+            }
+            ExprKind.ComptimeBlock { body: _ } => {
+                @self.stages()
+                @self.inside(expr)
+            }
+            ExprKind.ComptimeIf { cond: _, yes: _, no: _ } => {
+                @self.stages()
+                @self.inside(expr)
+            }
+            ExprKind.ComptimeFor { name: _, items: _, body: _ } => {
+                @self.stages()
+                @self.inside(expr)
+            }
+            ExprKind.ComptimeField { base: _, name: _ } => {
+                @self.stages()
+                @self.inside(expr)
+            }
+            ExprKind.Call { callee, args, fill } => {
+                name = variable(callee)
+                // A macro calls what the language provides, whatever variable has that name here.
+                if home_of(name) < 0 || !is_builtin_name(unmarked(name)) || @self.named(name) != unmarked(name) { return @self.inside(expr) }
+                Expr{kind: ExprKind.Call(callee, @self.exprs(args), fill), lo: expr.lo, hi: expr.hi}
+            }
+            ExprKind.Method { base, name, args } => {
+                if name != "reduce" || len(args) != 2 { return @self.inside(expr) }
+                so_far = SoFar{}
+                step = @so_far.expr(args[1])
+                @self.inside(Expr{kind: ExprKind.Method(base, name, [args[0], step]), lo: expr.lo, hi: expr.hi})
+            }
+            else => @self.inside(expr)
+        }
+    }
+
+    /// A macro that stands alone puts its statements among those around it.
+    stmt(@self, stmt: Stmt) : _ {
+        when stmt.kind {
+            StmtKind.Value { value } => {
+                when value.kind {
+                    ExprKind.Macro { name, open, input } => {
+                        found = @self.call(value, name, open, input)
+                        if found == none { return [stmt] }
+                        self.level += 1
+                        found = @self.stmts(found)
+                        self.level -= 1
+                        return found
+                    }
+                    else => {}
+                }
+            }
+            StmtKind.ComptimeBlock { body: _ } => { @self.stages() }
+            StmtKind.ComptimeIf { cond: _, yes: _, no: _ } => { @self.stages() }
+            StmtKind.ComptimeFor { name: _, items: _, body: _ } => { @self.stages() }
+            StmtKind.Bind { binding } => { if binding.comptime { @self.stages() } }
+            else => {}
+        }
+        [@self.within(stmt)]
+    }
+
+    word(self, name: str) : str => unmarked(name)
+
+    /// A `state` of the file that the macro is from keeps its value there.
+    binder(@self, name: str) : str {
+        home = home_of(name)
+        if home < 0 || home >= len(self.program.units) { return unmarked(name) }
+        when self.program.units[home].scope[unmarked(name)] {
+            Meaning.Value { id } => self.program.values[id].is_state ? @self.named(name) : unmarked(name)
+            else => unmarked(name)
+        }
+    }
+
+    /// What a word of a template is called here: it means what it does in the file of the macro. If
+    /// that does not know it, it is a variable of the place around the call.
+    named(@self, name: str) : str {
+        home = home_of(name)
+        if home < 0 { return name }
+        plain = unmarked(name)
+        if home == self.unit { return plain }
+        // The words of the language mean something else where a file defines them itself.
+        if home == CORE { return self.program.units[self.unit].scope.has(plain) ? name : plain }
+        @self.program.bring(name, self.unit) ? name : plain
+    }
+
+    // --- one call ---
+
+    /// The statements that a call stands for, or none if there is no such macro: then `#name` is a
+    /// constant or a function that runs while the program is compiled.
+    call(@self, expr: Expr, marked: str, open: str, input: _) : _ {
+        name = unmarked(marked)
+        site = Site{name, lo: expr.lo, hi: expr.hi}
+        if INTRINSICS.has(name) {
+            tokens = @self.evaluated(input, site)
+            return @self.read(@self.intrinsic(name, tokens, expr.lo, expr.hi, site), site)
+        }
+        if name == "goal_type" && open == "" {
+            @self.stages()
+            return none
+        }
+        rules = @self.rules_of(marked)
+        if rules == none { return @self.not_macro(expr, name, open, input) }
+        if self.level >= MOST_LEVELS {
+            @self.wrong(expr.lo, expr.hi, "macro `#{name}` expands recursively more than {MOST_LEVELS} levels deep")
+            return []
+        }
+        for rule in rules {
+            matcher = Matcher{tokens: input, source: self.program.units[self.unit].source}
+            bound = @matcher.pieces(rule.pattern, {})
+            if bound == none || matcher.at != len(input) { continue }
+            self.uses += 1
+            self.made = {}
+            self.used = {}
+            written = @self.written(rule.template, bound, site) or err {
+                @self.wrong(expr.lo, expr.hi, "in expansion of `#{name}`: {err}")
+                return []
+            }
+            return @self.read(@self.evaluated(written, site), site)
+        }
+        forms = rules.map(|rule: Rule| => "`#{name}({rule.shown})`").join(", ")
+        @self.wrong(expr.lo, expr.hi, "no rule of macro `#{name}` matches `{rendered(input)}`; expected one of: {forms}")
+        []
+    }
+
+    /// The rules that `#name` stands for here.
+    rules_of(@self, marked: str) : _ {
+        name = unmarked(marked)
+        home = home_of(marked)
+        if home == CORE { return self.core[name] }
+        scope = self.program.units[home < 0 ? self.unit : home].scope
+        when scope["#" + name] {
+            Meaning.Macro { id } => {
+                if !self.ready.has("{id}") {
+                    entry = self.program.macros[id]
+                    self.ready["{id}"] = @self.rules(entry.item, entry.unit)
+                }
+                self.ready["{id}"]
+            }
+            else => scope.has(name) ? none : self.core[name]
+        }
+    }
+
+    not_macro(@self, expr: Expr, name: str, open: str, input: _) : _ {
+        if open == "\{" {
+            @self.wrong(expr.lo, expr.hi, "unknown macro `#{name}`")
+            return []
+        }
+        if open == "" {
+            @self.stages()
+            return none
+        }
+        source = self.program.units[self.unit].source
+        read = arguments_in(source, input, self.marks)
+        if name != "replace" || !is_replacement(read.found) { @self.stages() }
+        self.marks = read.marks
+        for read.problems { @self.wrong(it.lo, it.hi, it.message) }
+        callee = Expr{kind: ExprKind.Macro(name, "", []), lo: expr.lo, hi: expr.lo + 1 + byte_len(name)}
+        value = Expr{kind: ExprKind.Call(callee, read.found, false), lo: expr.lo, hi: expr.hi}
+        [Stmt{kind: StmtKind.Value(value), lo: expr.lo, hi: expr.hi}]
+    }
+
+    /// The statements that `tokens` make.
+    read(@self, tokens: _, site: Site) : _ {
+        if len(tokens) == 0 { return [] }
+        read = statements_in(self.program.units[self.unit].source, @self.numbered(tokens), self.marks)
+        self.marks = read.marks
+        for read.problems { @self.wrong(it.lo, it.hi, "in expansion of `#{site.name}`: {it.message}") }
+        read.found
+    }
+
+    /// The same tokens in a place of their own each: what is known about expressions is kept by
+    /// position. Numbers grow from the left to the right.
+    numbered(@self, tokens: _) : _ {
+        found = []
+        for token in tokens {
+            next = token
+            self.marks += 1
+            next.lo = marked_place(token.lo, self.marks)
+            next.hi = marked_place(token.hi, self.marks)
+            @found.push(next)
+        }
+        found
+    }
+
+    // --- rules ---
+
+    /// The rules of a macro in the file `home`, taken apart.
+    rules(@self, item: MacroRules, home: i64) : _ {
+        found = []
+        for rule in item.rules {
+            pattern = pieces_of(rule.pattern) or err {
+                @self.misformed(item, home, err)
+                continue
+            }
+            template = parts_of(self.from_home(rule.template, home)) or err {
+                @self.misformed(item, home, err)
+                continue
+            }
+            @found.push(Rule{pattern, template, shown: rendered(rule.pattern)})
+        }
+        found
+    }
+
+    misformed(@self, item: MacroRules, home: i64, problem: str) {
+        if home == CORE { return }
+        @self.program.report(home, item.lo, item.hi, "in macro `#{item.name}`: {problem}")
+    }
+
+    /// A template whose words are marked with the file `home` if that knows them.
+    from_home(self, template: _, home: i64) : _ {
+        found = []
+        before = Kind.End
+        for token in template {
+            next = token
+            if token.kind == Kind.Ident && before != Kind.Dollar && before != Kind.Dot {
+                after = index + 1 < len(template) ? template[index + 1].kind : Kind.End
+                calls_language = after == Kind.LParen && is_builtin_name(token.text)
+                if calls_language || self.knows(home, before == Kind.Hash ? "#" + token.text : token.text) { next.text = with_home(token.text, home) }
+            }
+            if token.kind == Kind.Str { next.text = self.text_from(token.text, home) }
+            before = token.kind
+            @found.push(next)
+        }
+        found
+    }
+
+    /// The same for the code within a string.
+    text_from(self, raw: str, home: i64) : str {
+        out = ""
+        kept = 0
+        for range in holes(raw) {
+            inside = hole(raw, range[0], range[1])
+            before = Kind.End
+            for token in scan(inside.code).tokens {
+                if token.kind == Kind.Ident && before != Kind.Dot && self.knows(home, token.text) {
+                    end = inside.origin(token.hi - 1) + 1
+                    out += byte_slice(raw, kept, end) + with_home("", home)
+                    kept = end
+                }
+                before = token.kind
+            }
+        }
+        out + byte_slice(raw, kept, byte_len(raw))
+    }
+
+    knows(self, home: i64, name: str) : bool {
+        plain = starts_with(name, "#") ? byte_slice(name, 1, byte_len(name)) : name
+        if home == CORE { return PRELUDE.has(plain) || starts_with(name, "#") && self.core.has(plain) }
+        unit = self.program.units[home]
+        unit.scope.has(name) || unit.scope.has(plain) || unit.scope.has("type " + plain) || unit.spaces.has(plain)
+    }
+
+    // --- templates ---
+
+    /// The tokens of a template with what the fragments stand for.
+    written(@self, parts: _, bound: _, site: Site) : _ ! {
+        found = []
+        for part in parts {
+            when part {
+                Part.Word { token } => {
+                    next = token
+                    next.lo = site.lo
+                    next.hi = site.hi
+                    next.copied = true
+                    @found.push(next)
+                }
+                Part.Variable { name, first } => {
+                    when bound[name] {
+                        Bound.One { kind, tokens } => {
+                            taken = captured(kind, tokens, first)
+                            key = "{name} {len(tokens) == 0 ? 0 : tokens[0].lo}"
+                            if self.used.has(key) { for @taken { it.copied = true } }
+                            self.used[key] = true
+                            @found.extend(taken)
+                        }
+                        Bound.Many { all: _ } => {
+                            fail "`${name}` is captured by a repetition; use it inside `$( … )*`"
+                        }
+                        else => {
+                            self.made[name] = "__{name}_{self.uses}"
+                            text = self.made[name] or name
+                            @found.push(Token{kind: Kind.Ident, lo: site.lo, hi: site.hi, text, first, copied: true})
+                        }
+                    }
+                }
+                Part.Repeated { parts: inner, separator, sign, first } => {
+                    names = variables_in(inner)
+                    count = repeats(names, bound) or err { fail err }
+                    if count < 0 { fail "`$( … )` in a template must use a repeated fragment" }
+                    if sign == Kind.Plus && count == 0 { fail "`$( … )+` matched nothing" }
+                    for round in 0..count {
+                        if round > 0 && separator != none {
+                            next: Token = separator
+                            next.lo = site.lo
+                            next.hi = site.hi
+                            next.first = false
+                            @found.push(next)
+                        }
+                        within = bound
+                        for name in names {
+                            when bound[name] {
+                                Bound.Many { all } => { within[name] = all[round] }
+                                else => {}
+                            }
+                        }
+                        begin = len(found)
+                        @found.extend(@self.written(inner, within, site) or err { fail err })
+                        if len(found) > begin {
+                            found[begin].first = round > 0 && separator == none ? as_written(inner, within, first) : first
+                        }
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    // --- macros of the compiler ---
+
+    /// `tokens` with the macros of the compiler worked out, the innermost first.
+    evaluated(@self, tokens: _, site: Site) : _ {
+        if !tokens.any(it.kind == Kind.Hash) { return tokens }
+        found = []
+        at = 0
+        while at < len(tokens) {
+            token = tokens[at]
+            name = at + 1 < len(tokens) && tokens[at + 1].kind == Kind.Ident ? unmarked(tokens[at + 1].text) : ""
+            if token.kind != Kind.Hash || !INTRINSICS.has(name) {
+                @found.push(token)
+                at += 1
+                continue
+            }
+            next = at + 2
+            args = []
+            if next < len(tokens) && tokens[next].kind == Kind.LParen {
+                close = closing_at(tokens, next)
+                end = close < 0 ? len(tokens) : close
+                args = tokens[(next + 1)..end]
+                next = close < 0 ? end : close + 1
+            }
+            args = @self.evaluated(args, site)
+            made = @self.intrinsic(name, args, token.lo, tokens[next - 1].hi, site)
+            if len(made) > 0 { made[0].first = token.first }
+            @found.extend(made)
+            at = next
+        }
+        found
+    }
+
+    intrinsic(@self, name: str, args: _, lo: i64, hi: i64, site: Site) : _ {
+        when name {
+            "stringify" => [quoted(self.source_of(args, site), site)]
+            "location" => {
+                start = place_in(site.lo)
+                source = self.program.units[self.unit].source
+                [quoted("{line_at(source, start)}:{column_at(source, start)}", site)]
+            }
+            "concat" => {
+                raw = ""
+                for part in split_at_commas(args) {
+                    if len(part) == 1 {
+                        raw += part[0].kind == Kind.Str ? part[0].text : escaped(token_text(part[0]))
+                    } else if len(part) > 1 {
+                        raw += escaped(self.source_of(part, site))
+                    }
+                }
+                [Token{kind: Kind.Str, lo: site.lo, hi: site.hi, text: raw}]
+            }
+            "error" => {
+                parts = split_at_commas(args)
+                if len(parts) == 0 || len(parts) > 2 {
+                    @self.wrong(lo, hi, "`#error` expects `([anchor,] message)`")
+                    return []
+                }
+                message = parts[len(parts) - 1]
+                if len(message) != 1 || message[0].kind != Kind.Str {
+                    @self.wrong(lo, hi, "`#error` message must be a string literal")
+                    return []
+                }
+                at = len(parts) == 2 ? parts[0] : []
+                from = len(at) > 0 ? at[0].lo : site.lo
+                @self.wrong(from, site.hi, unescaped(unmarked_text(message[0].text)))
+                []
+            }
+            "ensure_distinct" => {
+                @self.distinct(args, lo, hi, site)
+                []
+            }
+            else => {
+                if len(args) != 1 {
+                    @self.wrong(lo, hi, "`#{name}` expects exactly one token")
+                    return []
+                }
+                token: Token = args[0]
+                text = token.kind == Kind.Str ? token.text : unmarked(token_text(token))
+                token.text = name == "upper" ? to_upper(text) : to_lower(text)
+                if token.kind != Kind.Str { token.kind = Kind.Ident }
+                [token]
+            }
+        }
+    }
+
+    /// `#ensure_distinct(message, (key…) …)`: no key may be there twice.
+    distinct(@self, args: _, lo: i64, hi: i64, site: Site) {
+        parts = split_at_commas(args)
+        if len(parts) == 0 {
+            @self.wrong(lo, hi, "`#ensure_distinct` expects `(message, (key…) …)`")
+            return
+        }
+        if len(parts[0]) != 1 || parts[0][0].kind != Kind.Str {
+            @self.wrong(lo, hi, "`#ensure_distinct` message must be a string literal")
+            return
+        }
+        message = unescaped(unmarked_text(parts[0][0].text))
+        seen = {}
+        for part in parts.skip(1) {
+            for group in groups_in(part) {
+                words = []
+                for group { @words.push(it.kind == Kind.Str ? unescaped(it.text) : token_text(it)) }
+                key = words.join(" ")
+                if seen.has(key) {
+                    from = len(group) > 0 ? group[0].lo : site.lo
+                    @self.wrong(from, site.hi, first_replaced(message, "\{}", key))
+                }
+                seen[key] = true
+            }
+        }
+    }
+
+    /// `tokens` as they stand in the file, if the call wrote them, or as one would write them.
+    source_of(self, tokens: _, site: Site) : str {
+        first = tokens.position(own_token(it, site))
+        if first < 0 { return rendered(tokens) }
+        last = first
+        for tokens { if own_token(it, site) { last = index } }
+        lo = place_in(tokens[first].lo)
+        hi = place_in(tokens[last].hi)
+        for tokens {
+            if own_token(it, site) {
+                lo = min_of(lo, place_in(it.lo))
+                hi = max_of(hi, place_in(it.hi))
+            }
+        }
+        out = rendered(tokens[0..first])
+        if first > 0 && spaced(tokens[first - 1].kind, tokens[first].kind) { out += " " }
+        out += trim_ascii(byte_slice(self.program.units[self.unit].source, lo, hi))
+        if last + 1 < len(tokens) {
+            if spaced(tokens[last].kind, tokens[last + 1].kind) { out += " " }
+            out += rendered(tokens[(last + 1)..len(tokens)])
+        }
+        out
+    }
+}
+
+/// Reads the tokens of a call as a pattern says.
+Matcher = {
+    tokens: _
+    source: str
+    at: i64 = 0
+
+    kind(self, at: i64) : Kind => at < len(self.tokens) ? self.tokens[at].kind : Kind.End
+
+    /// `bound` with the fragments of `pieces`, or none if something else stands here.
+    pieces(@self, pieces: _, bound: _) : _ {
+        found = bound
+        for piece in pieces {
+            when piece {
+                Piece.Word { token } => {
+                    if self.at >= len(self.tokens) || !same_token(self.tokens[self.at], token) { return none }
+                    self.at += 1
+                }
+                Piece.Fragment { name, kind } => {
+                    end = self.end_of(kind)
+                    if end < 0 { return none }
+                    found[name] = Bound.One(kind, self.tokens[self.at..end])
+                    self.at = end
+                }
+                Piece.Repeated { pieces: inner, separator, sign } => {
+                    rounds = @self.rounds(inner, separator, sign)
+                    if sign == Kind.Plus && len(rounds) == 0 { return none }
+                    for name in fragments_in(inner) {
+                        all = []
+                        for rounds { @all.push(it[name] or Bound.Many([])) }
+                        found[name] = Bound.Many(all)
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// What the fragments of a group are, each time that it is there.
+    rounds(@self, pieces: _, separator: Token?, sign: Kind) : _ {
+        found = []
+        loop {
+            if sign == Kind.Question && len(found) > 0 { break }
+            start = self.at
+            if len(found) > 0 && separator != none {
+                if self.at >= len(self.tokens) || !same_token(self.tokens[self.at], separator) { break }
+                self.at += 1
+            }
+            bound = @self.pieces(pieces, {})
+            if bound == none || self.at == start {
+                self.at = start
+                break
+            }
+            @found.push(bound)
+        }
+        found
+    }
+
+    /// Where a fragment ends that begins here, or -1.
+    end_of(self, kind: str) : i64 {
+        at = self.at
+        first = self.kind(at)
+        if at >= len(self.tokens) { return -1 }
+        when kind {
+            "ident" => is_word(first) ? at + 1 : -1
+            "path" => self.path_end(at)
+            "str" => first == Kind.Str ? at + 1 : -1
+            "lit" => self.literal_end(at)
+            "operand" => {
+                if first == Kind.None { return -1 }
+                end = self.literal_end(at)
+                end < 0 ? self.path_end(at) : end
+            }
+            "tt" => first.opens() ? self.after_group(at) : first.closes() ? -1 : at + 1
+            "block" => first == Kind.LBrace ? self.after_group(at) : -1
+            "closure" => {
+                if first == Kind.LBrace { return self.after_group(at) }
+                first == Kind.Pipe || first == Kind.PipePipe ? self.parsed_end(at, kind) : -1
+            }
+            else => self.parsed_end(at, kind)
+        }
+    }
+
+    parsed_end(self, at: i64, kind: str) : i64 {
+        read = fragment_end(self.source, self.tokens[at..len(self.tokens)], kind)
+        read <= 0 ? -1 : at + read
+    }
+
+    after_group(self, at: i64) : i64 {
+        close = closing_at(self.tokens, at)
+        close < 0 ? -1 : close + 1
+    }
+
+    path_end(self, at: i64) : i64 {
+        if !is_word(self.kind(at)) { return -1 }
+        end = at + 1
+        while self.kind(end) == Kind.Dot && is_word(self.kind(end + 1)) { end += 2 }
+        end
+    }
+
+    literal_end(self, at: i64) : i64 {
+        first = self.kind(at)
+        if first == Kind.Minus {
+            next = self.kind(at + 1)
+            return next == Kind.Int || next == Kind.Float ? at + 2 : -1
+        }
+        is_literal = first == Kind.Int || first == Kind.Float || first == Kind.Str || first == Kind.True
+            || first == Kind.False || first == Kind.None
+        is_literal ? at + 1 : -1
+    }
+}
+
+/// Words that may be names in a pattern.
+is_word(kind: Kind) : bool => kind == Kind.Ident || kind == Kind.State || kind == Kind.Test || kind == Kind.Use
+    || kind == Kind.Type || kind == Kind.Code || kind == Kind.Trait || kind == Kind.After
+
+same_token(a: Token, b: Token) : bool => a.kind == b.kind && unmarked(a.text) == unmarked(b.text)
+
+/// Did the call `site` write this token, here and not in another call? Those of the template stand for the whole call,
+/// from its `#` on.
+own_token(token: Token, site: Site) : bool {
+    !token.copied && place_in(token.lo) < place_in(token.hi)
+        && place_in(token.lo) > place_in(site.lo) && place_in(token.hi) <= place_in(site.hi)
+}
+
+quoted(text: str, site: Site) : Token => Token{kind: Kind.Str, lo: site.lo, hi: site.hi, text: escaped(text)}
+
+/// The tokens of a fragment. An expression stays whole, whatever is written around it.
+captured(kind: str, tokens: _, first: bool) : _ {
+    found = tokens
+    if len(tokens) == 0 { return found }
+    if (kind == "expr" || kind == "term") && len(tokens) > 1 {
+        lo = tokens[0].lo
+        hi = tokens[len(tokens) - 1].hi
+        found[0].first = false
+        return [Token{kind: Kind.LParen, lo, hi: lo, first}] + found + [Token{kind: Kind.RParen, lo: hi, hi}]
+    }
+    found[0].first = first
+    found
+}
+
+/// `$($t)*`: code goes on as it was written, one line under the other.
+as_written(parts: _, bound: _, otherwise: bool) : bool {
+    if len(parts) != 1 { return otherwise }
+    when parts[0] {
+        Part.Variable { name, first: _ } => {
+            when bound[name] {
+                Bound.One { kind: _, tokens } => len(tokens) > 0 ? tokens[0].first : otherwise
+                else => otherwise
+            }
+        }
+        else => otherwise
+    }
+}
+
+/// How often a group is written that has the fragments `names`, or -1 if none of them is repeated.
+repeats(names: _, bound: _) : i64! {
+    count = -1
+    for name in names {
+        when bound[name] {
+            Bound.Many { all } => {
+                if count >= 0 && count != len(all) { fail "fragments repeated together matched different counts" }
+                count = len(all)
+            }
+            else => {}
+        }
+    }
+    count
+}
+
+// --- the pieces of a rule ---
+
+pieces_of(tokens: _) : _ ! {
+    found = []
+    at = 0
+    while at < len(tokens) {
+        token = tokens[at]
+        if token.kind != Kind.Dollar {
+            @found.push(Piece.Word(token))
+            at += 1
+            continue
+        }
+        next = at + 1 < len(tokens) ? tokens[at + 1].kind : Kind.End
+        if next == Kind.Ident {
+            if at + 2 >= len(tokens) || tokens[at + 2].kind != Kind.Colon {
+                fail "pattern fragment needs a kind: `$name:expr`"
+            }
+            kind = at + 3 < len(tokens) ? token_text(tokens[at + 3]) : ""
+            if !KINDS.contains(kind) {
+                known = KINDS.join(", ")
+                fail "unknown fragment kind; expected one of {known}"
+            }
+            @found.push(Piece.Fragment(tokens[at + 1].text, kind))
+            at += 4
+        } else if next == Kind.LParen {
+            close = closing_at(tokens, at + 1)
+            if close < 0 { fail "unclosed `$(` repetition" }
+            suffix = suffix_at(tokens, close + 1) or fail "repetition needs `*`, `+`, or `?`"
+            inner = pieces_of(tokens[(at + 2)..close]) or err { fail err }
+            @found.push(Piece.Repeated(inner, suffix.separator, suffix.sign))
+            at = suffix.next
+        } else {
+            fail "expected `$name:kind` or `$( … )*` after `$`"
+        }
+    }
+    found
+}
+
+parts_of(tokens: _) : _ ! {
+    found = []
+    at = 0
+    while at < len(tokens) {
+        token = tokens[at]
+        if token.kind != Kind.Dollar {
+            @found.push(Part.Word(token))
+            at += 1
+            continue
+        }
+        next = at + 1 < len(tokens) ? tokens[at + 1].kind : Kind.End
+        if next == Kind.Ident {
+            @found.push(Part.Variable(tokens[at + 1].text, token.first))
+            at += 2
+        } else if next == Kind.LParen {
+            close = closing_at(tokens, at + 1)
+            if close < 0 { fail "unclosed `$(` repetition" }
+            suffix = suffix_at(tokens, close + 1) or fail "repetition needs `*`, `+`, or `?`"
+            inner = parts_of(tokens[(at + 2)..close]) or err { fail err }
+            @found.push(Part.Repeated(inner, suffix.separator, suffix.sign, token.first))
+            at = suffix.next
+        } else {
+            fail "expected `$name` or `$( … )*` after `$`"
+        }
+    }
+    found
+}
+
+suffix_at(tokens: _, at: i64) : Suffix? {
+    if at >= len(tokens) { return none }
+    if is_sign(tokens[at].kind) { return Suffix{separator: none, sign: tokens[at].kind, next: at + 1} }
+    if at + 1 >= len(tokens) || !is_sign(tokens[at + 1].kind) { return none }
+    Suffix{separator: tokens[at], sign: tokens[at + 1].kind, next: at + 2}
+}
+
+is_sign(kind: Kind) : bool => kind == Kind.Star || kind == Kind.Plus || kind == Kind.Question
+
+fragments_in(pieces: _) : _ {
+    found = []
+    for pieces {
+        when it {
+            Piece.Word { token: _ } => {}
+            Piece.Fragment { name, kind: _ } => { @found.push(name) }
+            Piece.Repeated { pieces: inner, separator: _, sign: _ } => { @found.extend(fragments_in(inner)) }
+        }
+    }
+    found
+}
+
+variables_in(parts: _) : _ {
+    found = []
+    for parts {
+        when it {
+            Part.Word { token: _ } => {}
+            Part.Variable { name, first: _ } => { @found.push(name) }
+            Part.Repeated { parts: inner, separator: _, sign: _, first: _ } => { @found.extend(variables_in(inner)) }
+        }
+    }
+    found
+}
+
+// --- tokens ---
+
+/// Where the bracket at `open` is closed, or -1.
+closing_at(tokens: _, open: i64) : i64 {
+    depth = 0
+    for at in open..len(tokens) {
+        if tokens[at].kind.opens() { depth += 1 }
+        if tokens[at].kind.closes() {
+            depth -= 1
+            if depth == 0 { return at }
+        }
+    }
+    -1
+}
+
+/// The tokens between commas that are in no brackets.
+split_at_commas(tokens: _) : _ {
+    if len(tokens) == 0 { return [] }
+    found = []
+    depth = 0
+    start = 0
+    for at in 0..len(tokens) {
+        kind: Kind = tokens[at].kind
+        if kind.opens() { depth += 1 }
+        if kind.closes() { depth -= 1 }
+        if kind == Kind.Comma && depth == 0 {
+            @found.push(tokens[start..at])
+            start = at + 1
+        }
+    }
+    @found.push(tokens[start..len(tokens)])
+    found
+}
+
+/// What stands in each `( … )`.
+groups_in(tokens: _) : _ {
+    found = []
+    at = 0
+    while at < len(tokens) {
+        close = tokens[at].kind == Kind.LParen ? closing_at(tokens, at) : -1
+        if close >= 0 {
+            @found.push(tokens[(at + 1)..close])
+            at = close
+        }
+        at += 1
+    }
+    found
+}
+
+token_text(token: Token) : str {
+    if token.kind == Kind.Str { return "\"" + unmarked_text(token.text) + "\"" }
+    if token.kind == Kind.Ident || token.kind == Kind.Int || token.kind == Kind.Float { return unmarked(token.text) }
+    token.kind.text()
+}
+
+/// Tokens as one writes them.
+rendered(tokens: _) : str {
+    out = ""
+    for tokens {
+        if index > 0 && spaced(tokens[index - 1].kind, it.kind) { out += " " }
+        out += token_text(it)
+    }
+    out
+}
+
+spaced(before: Kind, next: Kind) : bool {
+    when before {
+        Kind.LParen => { return false }
+        Kind.LBracket => { return false }
+        Kind.Dot => { return false }
+        Kind.At => { return false }
+        Kind.Hash => { return false }
+        Kind.Dollar => { return false }
+        Kind.Bang => { return false }
+        Kind.DotDot => { return false }
+        else => {}
+    }
+    when next {
+        Kind.RParen => { return false }
+        Kind.RBracket => { return false }
+        Kind.Comma => { return false }
+        Kind.Dot => { return false }
+        Kind.Colon => { return false }
+        Kind.Semicolon => { return false }
+        Kind.DotDot => { return false }
+        Kind.Question => { return false }
+        else => {}
+    }
+    calls = before == Kind.Ident || before == Kind.RParen || before == Kind.RBracket || before == Kind.Str
+    !(calls && (next == Kind.LParen || next == Kind.LBracket))
+}
+
+first_replaced(text: str, part: str, by: str) : str {
+    at = byte_find(text, part)
+    at < 0 ? text : byte_slice(text, 0, at) + by + byte_slice(text, at + byte_len(part), byte_len(text))
+}
+
+/// In the step of `xs.reduce(0, acc + it)`, `acc` is the result so far, also when the file of the macro
+/// has a function of that name; `acc(it)` calls that one.
+SoFar: Rewrite = {
+    name: str = "acc"
+
+    expr(@self, expr: Expr) : Expr {
+        when expr.kind {
+            ExprKind.Name { name } => unmarked(name) == self.name ? Expr{kind: ExprKind.Name(self.name), lo: expr.lo, hi: expr.hi} : expr
+            ExprKind.Lambda { params: _, result: _, body: _ } => expr
+            ExprKind.Call { callee, args, fill } => {
+                first = variable(callee) == "" ? @self.expr(callee) : callee
+                Expr{kind: ExprKind.Call(first, @self.exprs(args), fill), lo: expr.lo, hi: expr.hi}
+            }
+            else => @self.inside(expr)
+        }
+    }
+}

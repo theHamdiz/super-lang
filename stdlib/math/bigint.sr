@@ -1,0 +1,1560 @@
+//! std.math.bigint — whole numbers of any size
+//!
+//! Import with:
+//!   use std.math.bigint
+//!
+//!   a = BigInt.of(2).pow(200) or BigInt.zero()
+//!   b = BigInt.parse("123456789012345678901234567890") or BigInt.zero()
+//!   print("{a * b + BigInt.of(1)}")
+//!   print("{a.gcd(b)} {a % b} {BigInt.of(97).is_prime()}")
+//!
+//! `BigInt` has the operators of an `i64`, and never overflows. `/` cuts toward zero and `%` has
+//! the sign of the dividend. As for `i64`, a zero divisor stops the program there; `div_rem` and
+//! `div_rem_euclid` give an error instead.
+//!
+//! Products use Karatsuba's method above `KARATSUBA` limbs, and large quotients are taken by
+//! halves, so text of a million digits is read and written in seconds. The running time of every
+//! operation depends on the values: do not use it for secret keys.
+
+use std.core.wide
+
+/// A number is kept in limbs of 30 bits. A product of two limbs plus carries then fits an `i64`,
+/// and so does a sum of two such products.
+LIMB_BITS = 30
+LIMB_MASK = 1073741823
+LIMB_BASE = 1073741824
+
+/// From this many limbs on, Karatsuba's method is faster than long multiplication (measured: with
+/// native code at about 80 limbs, in the virtual machine at about 130).
+KARATSUBA = 100
+/// From this many limbs on, division by halves is faster than long division (measured).
+HALVES = 250
+/// Up to this many limbs, text is written one group of digits at a time.
+TEXT_LIMBS = 30
+
+/// How many bits a power may have.
+POWER_BITS = 1099511627776
+
+/// The primes below 200, for a first test by division.
+SMALL_PRIMES = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97, 101, 103, 107, 109, 113, 127, 131, 137, 139, 149, 151, 157, 163, 167, 173, 179, 181, 191, 193, 197, 199]
+
+/// With these bases the test of Miller and Rabin makes no mistake below 2^64.
+WORD_BASES = [2, 325, 9375, 28178, 450775, 9780504, 1795265022]
+
+// --- magnitudes: lists of limbs, the lowest first, without a zero on top --------------------------
+
+// The kernels below take and give plain lists of integers, and avoid `+` between lists and changes of
+// length through `@`: native code can then keep the limbs in machine arrays.
+
+/// `a` without the zeros on top.
+trimmed(a: [i64]) : [i64] {
+    n = len(a)
+    while n > 0 && a[n - 1] == 0 { n -= 1 }
+    if n < len(a) { a[0..n] } else { a }
+}
+
+/// `a` as `n` limbs, after `below` zeros.
+padded(a: [i64], below: i64, n: i64) : [i64] {
+    out = [0; n]
+    for i in 0..len(a) { out[below + i] = a[i] }
+    out
+}
+
+/// The limbs of `n >= 0`.
+limbs_of(n: i64) : [i64] {
+    out: [i64] = []
+    rest = n
+    while rest != 0 {
+        @out.push(rest & LIMB_MASK)
+        rest = rest >>> LIMB_BITS
+    }
+    out
+}
+
+/// The limbs from place `at` on.
+limbs_from(a: [i64], at: i64) : [i64] {
+    a[(at < len(a) ? at : len(a))..len(a)]
+}
+
+/// The lowest `n` limbs.
+limbs_below(a: [i64], n: i64) : [i64] {
+    trimmed(if n >= len(a) { a } else { a[0..n] })
+}
+
+/// -1, 0 or 1.
+compare_limbs(a: [i64], b: [i64]) : i64 {
+    if len(a) != len(b) { return if len(a) < len(b) { -1 } else { 1 } }
+    at = len(a) - 1
+    while at >= 0 {
+        if a[at] != b[at] { return if a[at] < b[at] { -1 } else { 1 } }
+        at -= 1
+    }
+    0
+}
+
+add_limbs(a: [i64], b: [i64]) : [i64] {
+    if len(a) < len(b) { return add_limbs(b, a) }
+    out = a
+    carry = 0
+    for i in 0..len(b) {
+        t = out[i] + b[i] + carry
+        out[i] = t & LIMB_MASK
+        carry = t >> LIMB_BITS
+    }
+    i = len(b)
+    while carry != 0 && i < len(out) {
+        t = out[i] + carry
+        out[i] = t & LIMB_MASK
+        carry = t >> LIMB_BITS
+        i += 1
+    }
+    if carry != 0 { @out.push(carry) }
+    out
+}
+
+/// `a - b` for `a >= b`.
+sub_limbs(a: [i64], b: [i64]) : [i64] {
+    out = a
+    borrow = 0
+    for i in 0..len(b) {
+        t = out[i] - b[i] - borrow
+        out[i] = t & LIMB_MASK
+        borrow = (t >> LIMB_BITS) & 1
+    }
+    i = len(b)
+    while borrow != 0 && i < len(out) {
+        t = out[i] - borrow
+        out[i] = t & LIMB_MASK
+        borrow = (t >> LIMB_BITS) & 1
+        i += 1
+    }
+    trimmed(out)
+}
+
+/// Adds `x`, moved up by `at` limbs, to `out`, which has room for the sum.
+add_at(@out: [i64], x: [i64], at: i64) {
+    carry = 0
+    for i in 0..len(x) {
+        t = out[at + i] + x[i] + carry
+        out[at + i] = t & LIMB_MASK
+        carry = t >> LIMB_BITS
+    }
+    i = at + len(x)
+    while carry != 0 {
+        t = out[i] + carry
+        out[i] = t & LIMB_MASK
+        carry = t >> LIMB_BITS
+        i += 1
+    }
+}
+
+/// `low + high * 2^(30 * at)` for a `low` of at most `at` limbs.
+join_limbs(high: [i64], low: [i64], at: i64) : [i64] {
+    out = [0; at + len(high)]
+    for i in 0..len(low) { out[i] = low[i] }
+    for i in 0..len(high) { out[at + i] = high[i] }
+    if len(high) == 0 { trimmed(out) } else { out }
+}
+
+/// Long multiplication. The result has `len(a) + len(b)` limbs.
+long_product(a: [i64], b: [i64]) : [i64] {
+    n = len(b)
+    out = [0; len(a) + n]
+    for i in 0..len(a) {
+        x = a[i]
+        carry = 0
+        for j in 0..n {
+            t = out[i + j] + x * b[j] + carry
+            out[i + j] = t & LIMB_MASK
+            carry = t >> LIMB_BITS
+        }
+        out[i + n] = carry
+    }
+    out
+}
+
+/// `a * b` with `len(a) + len(b)` limbs, zeros on top included.
+product(a: [i64], b: [i64]) : [i64] {
+    if len(a) < len(b) { return product(b, a) }
+    if len(b) < KARATSUBA { return long_product(a, b) }
+    out = [0; len(a) + len(b)]
+    if len(a) >= 2 * len(b) {
+        // Pieces of the longer number as long as the shorter one.
+        at = 0
+        while at < len(a) {
+            end = at + len(b) < len(a) ? at + len(b) : len(a)
+            add_at(@out, limbs_below(product(a[at..end], b), len(b) + end - at), at)
+            at = end
+        }
+        return out
+    }
+    // Karatsuba: three products of halves instead of four.
+    half = (len(a) + 1) / 2
+    a0 = limbs_below(a, half)
+    b0 = limbs_below(b, half)
+    a1 = limbs_from(a, half)
+    b1 = limbs_from(b, half)
+    low = multiply(a0, b0)
+    high = multiply(a1, b1)
+    middle = multiply(add_limbs(a0, a1), add_limbs(b0, b1))
+    middle = sub_limbs(sub_limbs(middle, low), high)
+    add_at(@out, low, 0)
+    add_at(@out, high, 2 * half)
+    add_at(@out, middle, half)
+    out
+}
+
+/// `a * b` without zeros on top.
+multiply(a: [i64], b: [i64]) : [i64] {
+    if len(a) == 0 { return a }
+    if len(b) == 0 { return b }
+    trimmed(product(a, b))
+}
+
+/// `a * a`, which needs about half of the steps of a product.
+square_limbs(a: [i64]) : [i64] {
+    n = len(a)
+    if n >= KARATSUBA {
+        half = (n + 1) / 2
+        a0 = limbs_below(a, half)
+        a1 = limbs_from(a, half)
+        low = square_limbs(a0)
+        high = square_limbs(a1)
+        middle = sub_limbs(sub_limbs(square_limbs(add_limbs(a0, a1)), low), high)
+        out = [0; 2 * n]
+        add_at(@out, low, 0)
+        add_at(@out, high, 2 * half)
+        add_at(@out, middle, half)
+        return trimmed(out)
+    }
+    out = [0; 2 * n]
+    for i in 0..n {
+        t = out[2 * i] + a[i] * a[i]
+        out[2 * i] = t & LIMB_MASK
+        carry = t >> LIMB_BITS
+        twice = 2 * a[i]
+        for j in (i + 1)..n {
+            t = out[i + j] + twice * a[j] + carry
+            out[i + j] = t & LIMB_MASK
+            carry = t >> LIMB_BITS
+        }
+        t = out[i + n] + carry
+        out[i + n] = t & LIMB_MASK
+        if t > LIMB_MASK { out[i + n + 1] = out[i + n + 1] + (t >> LIMB_BITS) }
+    }
+    trimmed(out)
+}
+
+/// Divides `a` by `d`, which is below 2^30, and gives the remainder. Zeros may be left on top.
+divide_small(@a: [i64], d: i64) : i64 {
+    rest = 0
+    at = len(a) - 1
+    while at >= 0 {
+        t = (rest << LIMB_BITS) | a[at]
+        q = t / d
+        a[at] = q
+        rest = t - q * d
+        at -= 1
+    }
+    rest
+}
+
+/// What `a / d` leaves, for `d` below 2^30.
+remainder_small(a: [i64], d: i64) : i64 {
+    rest = 0
+    at = len(a) - 1
+    while at >= 0 {
+        rest = ((rest << LIMB_BITS) | a[at]) % d
+        at -= 1
+    }
+    rest
+}
+
+/// How many bits `x`, from 0 to 2^62, needs.
+width(x: i64) : i64 => 64 - u64_leading_zeros(x)
+
+bits_of(a: [i64]) : i64 {
+    n = len(a)
+    if n == 0 { 0 } else { (n - 1) * LIMB_BITS + width(a[n - 1]) }
+}
+
+shift_up(a: [i64], n: i64) : [i64] {
+    if len(a) == 0 { return a }
+    move = n % LIMB_BITS
+    out = padded(a, n / LIMB_BITS, n / LIMB_BITS + len(a))
+    if move == 0 { return out }
+    carry = 0
+    for i in (n / LIMB_BITS)..len(out) {
+        t = (out[i] << move) | carry
+        out[i] = t & LIMB_MASK
+        carry = t >> LIMB_BITS
+    }
+    if carry != 0 { @out.push(carry) }
+    out
+}
+
+shift_down(a: [i64], n: i64) : [i64] {
+    move = n % LIMB_BITS
+    out = limbs_from(a, n / LIMB_BITS)
+    if move == 0 { return out }
+    for i in 0..len(out) {
+        above = if i + 1 < len(out) { out[i + 1] } else { 0 }
+        out[i] = ((out[i] >> move) | (above << (LIMB_BITS - move))) & LIMB_MASK
+    }
+    trimmed(out)
+}
+
+/// Is one of the lowest `n` bits set?
+any_below(a: [i64], n: i64) : bool {
+    whole = n / LIMB_BITS
+    for i in 0..len(a) {
+        if i > whole { return false }
+        if i < whole && a[i] != 0 { return true }
+        if i == whole && (a[i] & ((1 << (n % LIMB_BITS)) - 1)) != 0 { return true }
+    }
+    false
+}
+
+/// A quotient and what is left, as limbs.
+Parts = {
+    quotient: [i64]
+    rest: [i64]
+}
+
+/// Knuth's algorithm D. `v` has at least two limbs, and the highest bit of its top limb is set.
+long_division(a: [i64], v: [i64]) : Parts {
+    n = len(v)
+    if compare_limbs(a, v) < 0 { return .{quotient: a[0..0], rest: a} }
+    u = a
+    @u.push(0)
+    count = len(u) - n
+    quotient = [0; count]
+    top = v[n - 1]
+    second = v[n - 2]
+    j = count - 1
+    while j >= 0 {
+        // An estimate from the leading limbs, at most two too large, and mostly exact after the
+        // test with the second limb.
+        head = (u[j + n] << LIMB_BITS) | u[j + n - 1]
+        q = head / top
+        r = head - q * top
+        while q >= LIMB_BASE || q * second > ((r << LIMB_BITS) | u[j + n - 2]) {
+            q -= 1
+            r += top
+            if r >= LIMB_BASE { break }
+        }
+        borrow = 0
+        for i in 0..n {
+            t = u[i + j] - q * v[i] - borrow
+            u[i + j] = t & LIMB_MASK
+            borrow = -(t >> LIMB_BITS)
+        }
+        t = u[j + n] - borrow
+        u[j + n] = t & LIMB_MASK
+        if t < 0 {
+            q -= 1
+            carry = 0
+            for i in 0..n {
+                s = u[i + j] + v[i] + carry
+                u[i + j] = s & LIMB_MASK
+                carry = s >> LIMB_BITS
+            }
+            u[j + n] = (u[j + n] + carry) & LIMB_MASK
+        }
+        quotient[j] = q
+        j -= 1
+    }
+    .{quotient: trimmed(quotient), rest: trimmed(u)}
+}
+
+/// `a / b` for a `b` whose highest bit is set and an `a` below `b * 2^(30 * len(b))`, by two
+/// divisions of half the length (Burnikel and Ziegler).
+divide_halves(a: [i64], b: [i64]) : Parts {
+    n = len(b)
+    if n % 2 == 1 || n < HALVES { return long_division(a, b) }
+    half = n / 2
+    high = divide_three_halves(limbs_from(a, half), b)
+    low = divide_three_halves(join_limbs(high.rest, limbs_below(a, half), half), b)
+    .{quotient: join_limbs(high.quotient, low.quotient, half), rest: low.rest}
+}
+
+/// The same for an `a` below `b * 2^(15 * len(b))`.
+divide_three_halves(a: [i64], b: [i64]) : Parts {
+    half = len(b) / 2
+    b1 = limbs_from(b, half)
+    b0 = limbs_below(b, half)
+    head = limbs_from(a, half)
+    quotient = [LIMB_MASK; half]
+    rest = head
+    if compare_limbs(limbs_from(a, 2 * half), b1) < 0 {
+        part = divide_halves(head, b1)
+        quotient = part.quotient
+        rest = part.rest
+    } else {
+        rest = add_limbs(sub_limbs(head, padded(b1, half, 2 * half)), b1)
+    }
+    rest = join_limbs(rest, limbs_below(a, half), half)
+    // The quotient ignores the lower half of `b`, so it is at most two too large.
+    taken = multiply(quotient, b0)
+    while compare_limbs(rest, taken) < 0 {
+        quotient = sub_limbs(quotient, [1])
+        rest = add_limbs(rest, b)
+    }
+    .{quotient, rest: sub_limbs(rest, taken)}
+}
+
+/// `a / b` for any `b` but zero.
+divide(a: [i64], b: [i64]) : Parts {
+    if compare_limbs(a, b) < 0 { return .{quotient: a[0..0], rest: a} }
+    if len(b) == 1 {
+        quotient = a
+        left = divide_small(@quotient, b[0])
+        return .{quotient: trimmed(quotient), rest: limbs_of(left)}
+    }
+    move = LIMB_BITS - width(b[len(b) - 1])
+    if len(b) < HALVES || len(a) - len(b) < HALVES {
+        part = long_division(shift_up(a, move), shift_up(b, move))
+        return .{quotient: part.quotient, rest: shift_down(part.rest, move)}
+    }
+    // Zeros below make the length of the divisor one that can be halved often enough.
+    step = 1
+    while (len(b) + step - 1) / step >= HALVES { step *= 2 }
+    n = (len(b) + step - 1) / step * step
+    move += (n - len(b)) * LIMB_BITS
+    u = shift_up(a, move)
+    v = shift_up(b, move)
+    quotient = a[0..0]
+    rest = quotient
+    block = (len(u) - 1) / n
+    while block >= 0 {
+        end = (block + 1) * n < len(u) ? (block + 1) * n : len(u)
+        part = divide_halves(join_limbs(rest, limbs_below(u[(block * n)..end], n), n), v)
+        quotient = join_limbs(quotient, part.quotient, n)
+        rest = part.rest
+        block -= 1
+    }
+    .{quotient, rest: shift_down(rest, move)}
+}
+
+/// `a` without the lowest `shift` bits, of which at most 63 are left.
+leading_word(a: [i64], shift: i64) : i64 {
+    at = shift / LIMB_BITS
+    move = shift % LIMB_BITS
+    word = 0
+    if at < len(a) { word = a[at] >> move }
+    if at + 1 < len(a) { word = word | (a[at + 1] << (LIMB_BITS - move)) }
+    if at + 2 < len(a) { word = word | (a[at + 2] << (2 * LIMB_BITS - move)) }
+    word
+}
+
+/// `x * a + y * b` for factors below 2^30 of which one is negative, when the result is not.
+combine(a: [i64], b: [i64], x: i64, y: i64) : [i64] {
+    out = a
+    carry = 0
+    for i in 0..len(a) {
+        other = if i < len(b) { b[i] } else { 0 }
+        t = x * out[i] + y * other + carry
+        out[i] = t & LIMB_MASK
+        carry = t >> LIMB_BITS
+    }
+    trimmed(out)
+}
+
+/// The greatest common divisor by Lehmer's method: most steps of Euclid's algorithm look only at
+/// the leading 60 bits, and are then applied to the whole numbers at once.
+gcd_limbs(p: [i64], q: [i64]) : [i64] {
+    a = p
+    b = q
+    if compare_limbs(a, b) < 0 { a, b = b, a }
+    while len(b) > 2 {
+        shift = bits_of(a) - 60
+        x = leading_word(a, shift)
+        y = leading_word(b, shift)
+        a1, b1, a2, b2 = 1, 0, 0, 1
+        while y + a2 != 0 && y + b2 != 0 {
+            step = (x + a1) / (y + a2)
+            // The next step is certain only if both bounds agree on it.
+            if step != (x + b1) / (y + b2) { break }
+            a3 = a1 - step * a2
+            b3 = b1 - step * b2
+            if a3 > LIMB_MASK || a3 < -LIMB_MASK || b3 > LIMB_MASK || b3 < -LIMB_MASK { break }
+            a1, a2 = a2, a3
+            b1, b2 = b2, b3
+            x, y = y, x - step * y
+        }
+        if b1 == 0 {
+            a, b = b, divide(a, b).rest
+        } else {
+            a, b = combine(a, b, a1, b1), combine(a, b, a2, b2)
+        }
+    }
+    if len(b) == 0 { return a }
+    y = leading_word(b, 0)
+    x = leading_word(divide(a, b).rest, 0)
+    while x != 0 { x, y = y % x, x }
+    limbs_of(y)
+}
+
+// --- arithmetic for one odd modulus (Montgomery) ---------------------------------------------------
+
+/// Residues are kept as `x * 2^(30 * n)`, which makes a reduction cost no more than a product.
+Montgomery = {
+    modulus: [i64]
+    /// `-1 / modulus` modulo 2^30.
+    inverse: i64
+
+    of(modulus: [i64]) : Montgomery {
+        low = modulus[0]
+        // Each round doubles the number of correct bits, from 3.
+        x = low
+        for 0..4 { x = x * (2 - low * x) & LIMB_MASK }
+        Montgomery{modulus, inverse: -x & LIMB_MASK}
+    }
+
+    /// `t / 2^(30 * n)` for a `t` of `2 * n` limbs: multiples of the modulus make the lower ones zero.
+    reduce_wide(self, wide: [i64]) : [i64] {
+        m = self.modulus
+        n = len(m)
+        t = wide
+        over = 0
+        for i in 0..n {
+            y = t[i] * self.inverse & LIMB_MASK
+            carry = 0
+            for j in 0..n {
+                s = t[i + j] + y * m[j] + carry
+                t[i + j] = s & LIMB_MASK
+                carry = s >> LIMB_BITS
+            }
+            s = t[i + n] + carry + over
+            t[i + n] = s & LIMB_MASK
+            over = s >> LIMB_BITS
+        }
+        out = t[n..(2 * n)]
+        above = over != 0
+        if !above {
+            at = n - 1
+            while at > 0 && out[at] == m[at] { at -= 1 }
+            above = out[at] >= m[at]
+        }
+        if above {
+            borrow = 0
+            for i in 0..n {
+                s = out[i] - m[i] - borrow
+                out[i] = s & LIMB_MASK
+                borrow = (s >> LIMB_BITS) & 1
+            }
+        }
+        out
+    }
+
+    /// The residue of a product; both factors are residues.
+    times(self, a: [i64], b: [i64]) : [i64] => self.reduce_wide(product(a, b))
+
+    square(self, a: [i64]) : [i64] => self.reduce_wide(padded(square_limbs(a), 0, 2 * len(a)))
+
+    /// The residue of `a`, which is below the modulus.
+    enter(self, a: [i64]) : [i64] {
+        n = len(self.modulus)
+        padded(divide(padded(a, n, n + len(a)), self.modulus).rest, 0, n)
+    }
+
+    leave(self, a: [i64]) : [i64] => trimmed(self.reduce_wide(padded(a, 0, 2 * len(a))))
+
+    /// A residue raised to `exponent`, `size` bits of it at a time.
+    power(self, a: [i64], exponent: [i64]) : [i64] {
+        bits = bits_of(exponent)
+        size = if bits < 40 { 1 } else if bits < 400 { 4 } else { 5 }
+        n = len(self.modulus)
+        // The powers from 0 to 2^size - 1, one behind the other.
+        out = self.enter([1])
+        table = padded(out, 0, n << size)
+        last = out
+        for i in 1..(1 << size) {
+            last = self.times(last, a)
+            for j in 0..n { table[i * n + j] = last[j] }
+        }
+        at = (bits + size - 1) / size - 1
+        while at >= 0 {
+            for 0..size { out = self.square(out) }
+            low = at * size
+            place = low / LIMB_BITS
+            pair = exponent[place]
+            if place + 1 < len(exponent) { pair = pair | (exponent[place + 1] << LIMB_BITS) }
+            group = (pair >> (low % LIMB_BITS)) & ((1 << size) - 1)
+            if group != 0 { out = self.times(out, table[(group * n)..(group * n + n)]) }
+            at -= 1
+        }
+        out
+    }
+}
+
+// --- text --------------------------------------------------------------------------------------------
+
+/// How many digits of a base fit a limb, and the base raised to that number.
+Radix = {
+    base: i64
+    digits: i64 = 0
+    power: i64 = 1
+
+    of(base: i64) : Radix {
+        r = Radix{base}
+        while r.power <= LIMB_BASE / base {
+            r.power = r.power * base
+            r.digits += 1
+        }
+        // A power of exactly 2^30 is no limb.
+        if r.power == LIMB_BASE {
+            r.power = r.power / base
+            r.digits -= 1
+        }
+        r
+    }
+
+    /// Writes the digits of `a` as `count` groups, the last of which ends before `end`.
+    groups(self, @out: [i64], end: i64, a: [i64], count: i64) {
+        rest = a
+        at = end
+        for 0..count {
+            group = divide_small(@rest, self.power)
+            for 0..self.digits {
+                at -= 1
+                d = group % self.base
+                group = group / self.base
+                out[at] = d < 10 ? 48 + d : 87 + d
+            }
+        }
+    }
+
+    /// Writes the digits of `a` as `2^level` groups. `powers` holds `power^(2^i)` from `starts[i]` on.
+    halves(self, @out: [i64], end: i64, a: [i64], level: i64, powers: [i64], starts: [i64]) {
+        if level == 0 || starts[level] - starts[level - 1] <= TEXT_LIMBS {
+            self.groups(@out, end, a, 1 << level)
+            return
+        }
+        part = divide(a, powers[starts[level - 1]..starts[level]])
+        self.halves(@out, end, part.rest, level - 1, powers, starts)
+        self.halves(@out, end - (self.digits << (level - 1)), part.quotient, level - 1, powers, starts)
+    }
+
+    text(self, a: [i64], negative: bool) : str {
+        level = 0
+        powers = [self.power]
+        starts = [0, 1]
+        last = powers
+        while compare_limbs(a, last) >= 0 {
+            last = square_limbs(last)
+            for last { @powers.push(it) }
+            @starts.push(len(powers))
+            level += 1
+        }
+        out = [48; (self.digits << level) + 1]
+        self.halves(@out, len(out), a, level, powers, starts)
+        start = 0
+        while start < len(out) - 1 && out[start] == 48 { start += 1 }
+        if negative {
+            start -= 1
+            out[start] = 45
+        }
+        host.sys_bytes_to_str(out[start..len(out)])
+    }
+
+    /// The number with the digits `bytes` from `start` on; fails for a byte that is no digit.
+    read(self, bytes: [i64], start: i64) : [i64]! {
+        // Every number so far takes `room` limbs of `joined`.
+        joined: [i64] = []
+        end = len(bytes)
+        while end > start {
+            from = end - self.digits > start ? end - self.digits : start
+            value = 0
+            for i in from..end {
+                d = digit_value(bytes[i])
+                ensure d < self.base else {
+                    fail "bigint: invalid digit"
+                }
+                value = value * self.base + d
+            }
+            @joined.push(value)
+            end = from
+        }
+        // Neighbours are joined, so that the large products are few and of equal length.
+        room = 1
+        power = [self.power]
+        while room < len(joined) {
+            pairs = (len(joined) + 2 * room - 1) / (2 * room)
+            next = [0; pairs * 2 * room]
+            for pair in 0..pairs {
+                at = pair * 2 * room
+                for i in 0..room { next[at + i] = joined[at + i] }
+                if at + room < len(joined) {
+                    high = multiply(trimmed(joined[(at + room)..(at + 2 * room)]), power)
+                    add_at(@next, high, at)
+                }
+            }
+            joined = next
+            room *= 2
+            if room < len(joined) { power = square_limbs(power) }
+        }
+        trimmed(joined)
+    }
+}
+
+/// The value of an ASCII digit or letter, and 99 for any other byte.
+digit_value(byte: i64) : i64 {
+    if byte >= 48 && byte <= 57 { return byte - 48 }
+    if byte >= 97 && byte <= 122 { return byte - 87 }
+    if byte >= 65 && byte <= 90 { return byte - 55 }
+    99
+}
+
+// --- the type ------------------------------------------------------------------------------------------
+
+/// The result of a division: `dividend == quotient * divisor + remainder`.
++BigDivision = {
+    quotient: BigInt
+    remainder: BigInt
+}
+
+/// The result of `extended_gcd`: `gcd == a * x + b * y`.
++BigGcd = {
+    gcd: BigInt
+    x: BigInt
+    y: BigInt
+}
+
+/// A whole number of any size.
++BigInt: Display, ToString, Eq, Ord, Hash, Add, Sub, Mul, Div, Rem, Neg = {
+    -negative: bool = false
+    // The magnitude. Zero has no limbs and is not negative, so equal numbers have equal fields.
+    -limbs: [i64] = []
+
+    -signed(negative: bool, limbs: [i64]) : BigInt => BigInt{negative: negative && len(limbs) > 0, limbs}
+
+    /// The same number as `n`.
+    of(n: i64) : BigInt {
+        // The magnitude of the smallest `i64` is 2^63, which `limbs_of` reads without a sign.
+        BigInt{negative: n < 0, limbs: limbs_of(n < 0 ? -n : n)}
+    }
+
+    zero() : BigInt => BigInt{}
+    one() : BigInt => BigInt{limbs: [1]}
+
+    /// Reads decimal digits after an optional sign. Fails if there is no digit, and for every other
+    /// character, spaces and `_` included.
+    parse(text: str) : BigInt! => BigInt.parse_base(text, 10)
+
+    /// Reads digits of `base`, from 2 to 36, after an optional sign. Letters of either case stand
+    /// for the digits from 10 on. Fails like `parse`, and for another base.
+    parse_base(text: str, base: i64) : BigInt! {
+        ensure base >= 2 && base <= 36 else {
+            fail "bigint: the base must be from 2 to 36"
+        }
+        bytes = host.sys_str_to_bytes(text)
+        signed = len(bytes) > 0 && (bytes[0] == 45 || bytes[0] == 43)
+        start = signed ? 1 : 0
+        ensure len(bytes) > start else {
+            fail "bigint: no digits"
+        }
+        limbs = Radix.of(base).read(bytes, start) or err { fail err }
+        BigInt.signed(signed && bytes[0] == 45, limbs)
+    }
+
+    /// The whole part of `x`. Fails for NaN and the infinities.
+    from_f64(x: f64) : BigInt! {
+        ensure x - x == 0.0 else {
+            fail "bigint: the number is not finite"
+        }
+        rest = host.sys_abs(x)
+        shift = 0
+        while rest >= 4611686018427387904.0 {
+            rest = rest / 2.0
+            shift += 1
+        }
+        BigInt.signed(x < 0.0, shift_up(limbs_of(host.sys_to_int(rest)), shift))
+    }
+
+    /// The number whose bytes, the highest first, are `bytes`. No bytes stand for zero. Fails if
+    /// one of them is not from 0 to 255.
+    from_unsigned(bytes: [i64]) : BigInt! {
+        limbs: [i64] = []
+        word = 0
+        filled = 0
+        at = len(bytes) - 1
+        while at >= 0 {
+            ensure bytes[at] >= 0 && bytes[at] <= 255 else {
+                fail "bigint: a byte must be from 0 to 255"
+            }
+            word = word | (bytes[at] << filled)
+            filled += 8
+            if filled >= LIMB_BITS {
+                @limbs.push(word & LIMB_MASK)
+                word = word >> LIMB_BITS
+                filled -= LIMB_BITS
+            }
+            at -= 1
+        }
+        @limbs.push(word)
+        BigInt{limbs: trimmed(limbs)}
+    }
+
+    /// The magnitude as `size` bytes, the highest first. Fails for a negative number, and if it
+    /// needs more bytes.
+    to_unsigned(self, size: i64) : [i64]! {
+        ensure !self.negative else {
+            fail "bigint: the number is negative"
+        }
+        ensure size >= 0 && bits_of(self.limbs) <= size * 8 else {
+            fail "bigint: the number needs more bytes"
+        }
+        out = [0; size]
+        for i in 0..size {
+            low = i * 8
+            at = low / LIMB_BITS
+            if at >= len(self.limbs) { break }
+            out[size - 1 - i] = (self.limb_pair(at) >> (low % LIMB_BITS)) & 255
+        }
+        out
+    }
+
+    -limb_pair(self, at: i64) : i64 {
+        above = if at + 1 < len(self.limbs) { self.limbs[at + 1] } else { 0 }
+        self.limbs[at] | (above << LIMB_BITS)
+    }
+
+    /// Reads a number in two's complement, the highest byte first. No bytes stand for zero. Fails if
+    /// one of them is not from 0 to 255.
+    from_bytes(bytes: [i64]) : BigInt! {
+        value = BigInt.from_unsigned(bytes) or err { fail err }
+        if len(bytes) == 0 || bytes[0] < 128 { return value }
+        value - BigInt.one().shl(8 * len(bytes))
+    }
+
+    /// The number in two's complement, the highest byte first, in as few bytes as possible. Zero is
+    /// one byte.
+    to_bytes(self) : [i64] {
+        // The sign needs a bit of its own. -2^k needs no more bits than 2^k - 1.
+        bits = if self.negative { bits_of(sub_limbs(self.limbs, [1])) } else { bits_of(self.limbs) }
+        size = bits / 8 + 1
+        value = if self.negative { self + BigInt.one().shl(8 * size) } else { self }
+        value.to_unsigned(size) or []
+    }
+
+    /// The number as an `i64`; fails if it does not fit.
+    to_i64(self) : i64! {
+        bits = bits_of(self.limbs)
+        ensure bits <= 63 || (self.negative && bits == 64 && !any_below(self.limbs, 63)) else {
+            fail "bigint: the number does not fit an i64"
+        }
+        value = 0
+        for i in 0..len(self.limbs) { value = value | (self.limbs[i] << (i * LIMB_BITS)) }
+        if self.negative { -value } else { value }
+    }
+
+    /// The nearest float, or an infinity above the largest one. Of two floats that are equally near,
+    /// it is the one with an even last bit, as in every conversion.
+    to_f64(self) : f64 {
+        bits = bits_of(self.limbs)
+        if bits > 1024 { return if self.negative { -1.0 / 0.0 } else { 1.0 / 0.0 } }
+        shift = bits > 60 ? bits - 60 : 0
+        // The last of the 60 leading bits also says whether anything follows, so that the
+        // conversion, which keeps 53, rounds as if it saw all of them.
+        word = leading_word(self.limbs, shift)
+        if any_below(self.limbs, shift) { word = word | 1 }
+        value = host.sys_to_float(word)
+        for 0..shift { value *= 2.0 }
+        if self.negative { -value } else { value }
+    }
+
+    /// The decimal digits, with `-` in front of a negative number.
+    to_str(self) : str {
+        if len(self.limbs) <= 2 {
+            word = leading_word(self.limbs, 0)
+            return if self.negative { "{-word}" } else { "{word}" }
+        }
+        Radix.of(10).text(self.limbs, self.negative)
+    }
+
+    display(self) : str => self.to_str()
+
+    /// The digits in `base`, from 2 to 36, with letters of lower case. Fails for another base.
+    to_base(self, base: i64) : str! {
+        ensure base >= 2 && base <= 36 else {
+            fail "bigint: the base must be from 2 to 36"
+        }
+        Radix.of(base).text(self.limbs, self.negative)
+    }
+
+    is_zero(self) : bool => len(self.limbs) == 0
+    is_negative(self) : bool => self.negative
+    is_even(self) : bool => len(self.limbs) == 0 || (self.limbs[0] & 1) == 0
+
+    /// -1, 0 or 1.
+    signum(self) : i64 {
+        if self.negative { return -1 }
+        if len(self.limbs) == 0 { 0 } else { 1 }
+    }
+
+    abs(self) : BigInt => BigInt{limbs: self.limbs}
+    neg(self) : BigInt => BigInt.signed(!self.negative, self.limbs)
+
+    add(self, other: BigInt) : BigInt {
+        if self.negative == other.negative {
+            return BigInt{negative: self.negative, limbs: add_limbs(self.limbs, other.limbs)}
+        }
+        if compare_limbs(self.limbs, other.limbs) >= 0 {
+            BigInt.signed(self.negative, sub_limbs(self.limbs, other.limbs))
+        } else {
+            BigInt.signed(other.negative, sub_limbs(other.limbs, self.limbs))
+        }
+    }
+
+    sub(self, other: BigInt) : BigInt => self + (-other)
+
+    mul(self, other: BigInt) : BigInt {
+        BigInt.signed(self.negative != other.negative, multiply(self.limbs, other.limbs))
+    }
+
+    /// `self * self`, faster than the product.
+    square(self) : BigInt => BigInt{limbs: square_limbs(self.limbs)}
+
+    /// Cuts toward zero. A zero divisor stops the program; see `div_rem`.
+    div(self, other: BigInt) : BigInt {
+        stop_for_zero(other)
+        BigInt.signed(self.negative != other.negative, divide(self.limbs, other.limbs).quotient)
+    }
+
+    /// What `self / other` leaves, with the sign of `self`. A zero divisor stops the program.
+    rem(self, other: BigInt) : BigInt {
+        stop_for_zero(other)
+        BigInt.signed(self.negative, divide(self.limbs, other.limbs).rest)
+    }
+
+    /// Quotient, cut toward zero, and remainder, with the sign of `self`. Fails for a zero divisor.
+    div_rem(self, other: BigInt) : BigDivision! {
+        ensure len(other.limbs) > 0 else {
+            fail "bigint: division by zero"
+        }
+        part = divide(self.limbs, other.limbs)
+        BigDivision{
+            quotient: BigInt.signed(self.negative != other.negative, part.quotient),
+            remainder: BigInt.signed(self.negative, part.rest),
+        }
+    }
+
+    /// The division whose remainder is never negative: `0 <= remainder < |other|`. Fails for a zero
+    /// divisor.
+    div_rem_euclid(self, other: BigInt) : BigDivision! {
+        part = self.div_rem(other) or err { fail err }
+        if !part.remainder.negative { return part }
+        BigDivision{
+            quotient: if other.negative { part.quotient + BigInt.one() } else { part.quotient - BigInt.one() },
+            remainder: part.remainder + other.abs(),
+        }
+    }
+
+    eq(self, other: BigInt) : bool => self.negative == other.negative && compare_limbs(self.limbs, other.limbs) == 0
+
+    cmp(self, other: BigInt) : i64 {
+        if self.negative != other.negative { return if self.negative { -1 } else { 1 } }
+        order = compare_limbs(self.limbs, other.limbs)
+        if self.negative { -order } else { order }
+    }
+
+    hash(self) : i64 {
+        h = self.negative ? 1 : 0
+        for self.limbs { h = h * 1000003 + it }
+        h
+    }
+
+    /// How many bits the magnitude has: 0 for zero, 8 for 255 and -255.
+    bit_len(self) : i64 => bits_of(self.limbs)
+
+    /// How many zero bits stand below the lowest one; 0 for zero.
+    trailing_zeros(self) : i64 {
+        if len(self.limbs) == 0 { return 0 }
+        at = 0
+        while self.limbs[at] == 0 { at += 1 }
+        low = self.limbs[at]
+        at * LIMB_BITS + width(low & -low) - 1
+    }
+
+    /// `self * 2^n`. A negative `n` shifts down.
+    shl(self, n: i64) : BigInt {
+        if n < 0 { return self.shr(opposite(n)) }
+        BigInt{negative: self.negative, limbs: shift_up(self.limbs, n)}
+    }
+
+    /// `self / 2^n`, rounded down, as `>>` does for an `i64`. A negative `n` shifts up.
+    shr(self, n: i64) : BigInt {
+        if n < 0 { return self.shl(opposite(n)) }
+        limbs = shift_down(self.limbs, n)
+        if self.negative && any_below(self.limbs, n) { limbs = add_limbs(limbs, [1]) }
+        BigInt.signed(self.negative, limbs)
+    }
+
+    /// Bit number `i`, counted from 0. A negative number has ones without end above, as in two's
+    /// complement.
+    bit(self, i: i64) : bool {
+        if i < 0 { return false }
+        at = i / LIMB_BITS
+        set = at < len(self.limbs) && ((self.limbs[at] >> (i % LIMB_BITS)) & 1) == 1
+        // -x is ~(x - 1): the bits above the lowest one are flipped.
+        if self.negative && any_below(self.limbs, i) { !set } else { set }
+    }
+
+    /// The limbs in two's complement, `n` of them.
+    -complement(self, n: i64) : [i64] {
+        if !self.negative { return self.limbs + [0; n - len(self.limbs)] }
+        below = sub_limbs(self.limbs, [1])
+        (below + [0; n - len(below)]).map(it ^ LIMB_MASK)
+    }
+
+    -from_complement(limbs: [i64], negative: bool) : BigInt {
+        out = if negative { limbs.map(it ^ LIMB_MASK) } else { limbs }
+        BigInt{negative, limbs: if negative { add_limbs(trimmed(out), [1]) } else { trimmed(out) }}
+    }
+
+    -room(self, other: BigInt) : i64 => len(self.limbs) > len(other.limbs) ? len(self.limbs) : len(other.limbs)
+
+    /// The bits that both have. Negative numbers count as two's complement with ones without end,
+    /// so the result is the one that `&` gives for an `i64`.
+    bit_and(self, other: BigInt) : BigInt {
+        n = self.room(other)
+        b = other.complement(n)
+        BigInt.from_complement(self.complement(n).map(it & b[index]), self.negative && other.negative)
+    }
+
+    /// The bits that at least one has, like `|` for an `i64`.
+    bit_or(self, other: BigInt) : BigInt {
+        n = self.room(other)
+        b = other.complement(n)
+        BigInt.from_complement(self.complement(n).map(it | b[index]), self.negative || other.negative)
+    }
+
+    /// The bits that exactly one has, like `^` for an `i64`.
+    bit_xor(self, other: BigInt) : BigInt {
+        n = self.room(other)
+        b = other.complement(n)
+        BigInt.from_complement(self.complement(n).map(it ^ b[index]), self.negative != other.negative)
+    }
+
+    /// Every bit flipped: `-self - 1`.
+    bit_not(self) : BigInt => -self - BigInt.one()
+
+    /// `self` raised to `exponent`; `0` raised to 0 is 1. The result has about `exponent` times as many
+    /// digits. Fails for a negative exponent, and for a result of more than 2^40 bits, which no memory
+    /// holds.
+    pow(self, exponent: i64) : BigInt! {
+        ensure exponent >= 0 else {
+            fail "bigint: the exponent is negative"
+        }
+        if exponent == 0 { return BigInt.one() }
+        if self.is_zero() { return self }
+        ensure exponent <= POWER_BITS / (bits_of(self.limbs) > 1 ? bits_of(self.limbs) - 1 : 1) || bits_of(self.limbs) == 1 else {
+            fail "bigint: the power is too large"
+        }
+        // The power of two in the base is only a shift.
+        zeros = self.trailing_zeros()
+        base = shift_down(self.limbs, zeros)
+        out = [1]
+        if len(base) > 1 || base[0] != 1 {
+            at = width(exponent) - 1
+            while at >= 0 {
+                out = square_limbs(out)
+                if ((exponent >> at) & 1) == 1 { out = multiply(out, base) }
+                at -= 1
+            }
+        }
+        BigInt{negative: self.negative && exponent % 2 == 1, limbs: shift_up(out, zeros * exponent)}
+    }
+
+    /// `self^exponent` modulo `modulus`, from 0 to `modulus - 1`. A negative exponent takes the
+    /// inverse. Fails if `modulus` is not positive, and if there is no inverse.
+    mod_pow(self, exponent: BigInt, modulus: BigInt) : BigInt! {
+        ensure modulus.signum() > 0 else {
+            fail "bigint: the modulus must be positive"
+        }
+        if exponent.negative {
+            inverse = self.mod_inverse(modulus) or err { fail err }
+            return inverse.mod_pow(-exponent, modulus)
+        }
+        part = self.div_rem_euclid(modulus) or err { fail err }
+        base = part.remainder.limbs
+        if len(modulus.limbs) == 1 && modulus.limbs[0] == 1 { return BigInt.zero() }
+        if !modulus.is_even() {
+            m = Montgomery.of(modulus.limbs)
+            return BigInt{limbs: m.leave(m.power(m.enter(base), exponent.limbs))}
+        }
+        out = [1]
+        at = bits_of(exponent.limbs) - 1
+        while at >= 0 {
+            out = divide(square_limbs(out), modulus.limbs).rest
+            if exponent.bit(at) { out = divide(multiply(out, base), modulus.limbs).rest }
+            at -= 1
+        }
+        BigInt{limbs: out}
+    }
+
+    /// The number `x` from 0 to `modulus - 1` for which `self * x` leaves 1. Fails if `modulus` is
+    /// not positive, or shares a divisor with `self`.
+    mod_inverse(self, modulus: BigInt) : BigInt! {
+        ensure modulus.signum() > 0 else {
+            fail "bigint: the modulus must be positive"
+        }
+        found = self.extended_gcd(modulus)
+        ensure found.gcd == BigInt.one() else {
+            fail "bigint: there is no inverse"
+        }
+        part = found.x.div_rem_euclid(modulus) or err { fail err }
+        part.remainder
+    }
+
+    /// The largest number that divides both. It is never negative; `gcd` of two zeros is zero.
+    gcd(self, other: BigInt) : BigInt => BigInt{limbs: gcd_limbs(self.limbs, other.limbs)}
+
+    /// The smallest number that both divide. It is never negative, and zero if one of them is.
+    lcm(self, other: BigInt) : BigInt {
+        if self.is_zero() || other.is_zero() { return BigInt.zero() }
+        (self / self.gcd(other) * other).abs()
+    }
+
+    /// The greatest common divisor with `x` and `y` so that `self * x + other * y` is it.
+    extended_gcd(self, other: BigInt) : BigGcd {
+        a = self.abs()
+        b = other.abs()
+        x0 = BigInt.one()
+        x1 = BigInt.zero()
+        while !b.is_zero() {
+            part = divide(a.limbs, b.limbs)
+            a = b
+            b = BigInt{limbs: part.rest}
+            x0, x1 = x1, x0 - BigInt{limbs: part.quotient} * x1
+        }
+        if self.negative { x0 = -x0 }
+        // The other factor follows from the first one.
+        y = if other.is_zero() { BigInt.zero() } else { (a - self * x0) / other }
+        BigGcd{gcd: a, x: x0, y}
+    }
+
+    /// The largest number whose square is at most `self`. Fails for a negative number.
+    sqrt(self) : BigInt! {
+        ensure !self.negative else {
+            fail "bigint: the square root of a negative number"
+        }
+        if self.is_zero() { return self }
+        // Newton's method from above goes down until it has the root.
+        x = shift_up([1], (bits_of(self.limbs) + 1) / 2)
+        loop {
+            y = shift_down(add_limbs(x, divide(self.limbs, x).quotient), 1)
+            if compare_limbs(y, x) >= 0 { break }
+            x = y
+        }
+        BigInt{limbs: x}
+    }
+
+    /// Is the number the square of a whole number?
+    is_square(self) : bool {
+        root = self.sqrt() or return false
+        root.square() == self
+    }
+
+    /// Is the number a prime? The answer is certain below 3317044064679887385961981, which includes
+    /// all numbers of 64 bits. Above, a prime is always recognised, and no composite number is known
+    /// that passes this combination of tests: Miller and Rabin with the bases 2, 3, 5 and 7, and the
+    /// strong test of Lucas.
+    is_prime(self) : bool {
+        if self.negative || bits_of(self.limbs) < 2 { return false }
+        for p in SMALL_PRIMES {
+            if remainder_small(self.limbs, p) == 0 { return len(self.limbs) == 1 && self.limbs[0] == p }
+        }
+        if bits_of(self.limbs) <= 62 { return word_is_prime(leading_word(self.limbs, 0)) }
+        m = Montgomery.of(self.limbs)
+        below = self - BigInt.one()
+        zeros = below.trailing_zeros()
+        odd = below.shr(zeros)
+        one = m.enter([1])
+        minus = m.enter(below.limbs)
+        certain = BigInt{limbs: [605070845, 112662216, 2877077]}
+        // The first 13 primes decide below that limit. Above, the test of Lucas adds more than
+        // further bases would.
+        small = self < certain
+        for i in 0..(small ? 13 : 4) {
+            x = m.power(m.enter([SMALL_PRIMES[i]]), odd.limbs)
+            passed = compare_limbs(x, one) == 0 || compare_limbs(x, minus) == 0
+            for 1..zeros {
+                if passed { break }
+                x = m.square(x)
+                passed = compare_limbs(x, minus) == 0
+            }
+            if !passed { return false }
+        }
+        small || self.passes_lucas()
+    }
+
+    /// The strong test of Lucas with the parameters of Selfridge, for an odd number without small
+    /// divisors.
+    -passes_lucas(self) : bool {
+        // A square has no `d` with the symbol -1, so the search would not end.
+        if self.is_square() { return false }
+        d = 5
+        while true {
+            symbol = jacobi(d, self)
+            if symbol == -1 { break }
+            if symbol == 0 && !(BigInt.of(d).abs() == self) { return false }
+            d = if d > 0 { -d - 2 } else { -d + 2 }
+        }
+        q = (1 - d) / 4
+        above = self + BigInt.one()
+        zeros = above.trailing_zeros()
+        odd = above.shr(zeros)
+        // U, V and Q^k for the leading bits k of `odd`, from k = 1 with P = 1.
+        u = BigInt.one()
+        v = BigInt.one()
+        power = self.residue(BigInt.of(q))
+        big_d = BigInt.of(d)
+        big_q = BigInt.of(q)
+        at = odd.bit_len() - 2
+        while at >= 0 {
+            u = self.residue(u * v)
+            v = self.residue(v.square() - power.shl(1))
+            power = self.residue(power.square())
+            if odd.bit(at) {
+                next = self.residue(self.half(u + v))
+                v = self.residue(self.half(big_d * u + v))
+                u = next
+                power = self.residue(power * big_q)
+            }
+            at -= 1
+        }
+        if u.is_zero() || v.is_zero() { return true }
+        for 1..zeros {
+            v = self.residue(v.square() - power.shl(1))
+            if v.is_zero() { return true }
+            power = self.residue(power.square())
+        }
+        false
+    }
+
+    /// `x` modulo `self`, which is positive.
+    -residue(self, x: BigInt) : BigInt {
+        rest = divide(x.limbs, self.limbs).rest
+        if x.negative && len(rest) > 0 { BigInt{limbs: sub_limbs(self.limbs, rest)} } else { BigInt{limbs: rest} }
+    }
+
+    /// `x / 2` modulo `self`, which is odd.
+    -half(self, x: BigInt) : BigInt => if x.is_even() { x.shr(1) } else { (x + self).shr(1) }
+}
+
+/// `-n` for a negative `n`, and the largest number for the smallest one, whose opposite is no `i64`.
+opposite(n: i64) : i64 => n == -n ? 9223372036854775807 : -n
+
+/// Stops the program for a zero divisor just as an `i64` does.
+stop_for_zero(divisor: BigInt) {
+    _ = 1 / len(divisor.limbs)
+}
+
+/// The symbol of Jacobi for a small `d` and an odd, positive `n`.
+jacobi(d: i64, n: BigInt) : i64 {
+    sign = 1
+    low = n.limbs[0]
+    a = d
+    if a < 0 {
+        a = -a
+        if low % 4 == 3 { sign = -sign }
+    }
+    while a % 2 == 0 {
+        a = a / 2
+        if low % 8 == 3 || low % 8 == 5 { sign = -sign }
+    }
+    if a == 1 { return sign }
+    if a % 4 == 3 && low % 4 == 3 { sign = -sign }
+    // From here on both numbers are small.
+    b = a
+    a = remainder_small(n.limbs, b)
+    while a != 0 {
+        while a % 2 == 0 {
+            a = a / 2
+            if b % 8 == 3 || b % 8 == 5 { sign = -sign }
+        }
+        if a % 4 == 3 && b % 4 == 3 { sign = -sign }
+        a, b = b % a, a
+    }
+    if b == 1 { sign } else { 0 }
+}
+
+/// The test of Miller and Rabin for an odd `n` below 2^62 without small divisors.
+word_is_prime(n: i64) : bool {
+    if n < 39601 { return true }
+    odd = n - 1
+    zeros = 0
+    while odd % 2 == 0 {
+        odd = odd / 2
+        zeros += 1
+    }
+    for WORD_BASES {
+        base = it % n
+        if base == 0 { continue }
+        x = 1
+        at = width(odd) - 1
+        while at >= 0 {
+            x = mul_mod(x, x, n)
+            if ((odd >> at) & 1) == 1 { x = mul_mod(x, base, n) }
+            at -= 1
+        }
+        passed = x == 1 || x == n - 1
+        for 1..zeros {
+            if passed { break }
+            x = mul_mod(x, x, n)
+            passed = x == n - 1
+        }
+        if !passed { return false }
+    }
+    true
+}
+
+// --- tests ---------------------------------------------------------------------------------------------
+
+/// The number that `text` says; the tests write only well-formed ones.
+read_big(text: str) : BigInt => BigInt.parse(text) or panic "a malformed number in a test"
+
+test "numbers of the size of a word" {
+    lowest = -9223372036854775807 - 1
+    for [0, 1, -1, 1073741823, 1073741824, -1152921504606846976, 9223372036854775807, lowest] {
+        assert_eq("{BigInt.of(it)}", "{it}")
+        assert_eq(BigInt.of(it).to_i64() or 42, it)
+    }
+    assert_eq("{BigInt.of(lowest) - BigInt.one()}", "-9223372036854775809")
+    #assert_err((BigInt.of(lowest) - BigInt.one()).to_i64(), "bigint: the number does not fit an i64")
+    #assert_err((-BigInt.of(lowest)).to_i64())
+    assert_eq(BigInt{}, BigInt.zero())
+    assert_eq(-BigInt.zero(), BigInt.zero())
+    assert_eq((BigInt.of(5) - BigInt.of(5)).signum(), 0)
+}
+
+test "arithmetic" {
+    a = read_big("123456789012345678901234567890")
+    b = read_big("-987654321098765432109876543210")
+    assert_eq("{a + b}", "-864197532086419753208641975320")
+    assert_eq("{a - b}", "1111111110111111111011111111100")
+    assert_eq("{a * b}", "-121932631137021795226185032733622923332237463801111263526900")
+    assert_eq("{b / a} {b % a}", "-8 -9000000000900000000090")
+    assert_eq(b / a * a + b % a, b)
+    assert_eq(a.square(), a * a)
+    #assert(b < a && a > BigInt.zero() && a == a.abs() && a != b)
+    assert_eq([a, b, BigInt.zero()].sorted(), [b, BigInt.zero(), a])
+    assert_eq([a, a, a].reduce(BigInt.zero(), acc + it), a * BigInt.of(3))
+    assert_eq(a.hash(), (a + b - b).hash())
+}
+
+test "the two divisions" {
+    for [[7, 2, 3, 1, 3, 1], [-7, 2, -3, -1, -4, 1], [7, -2, -3, 1, -3, 1], [-7, -2, 3, -1, 4, 1], [-6, 2, -3, 0, -3, 0]] {
+        a = BigInt.of(it[0])
+        b = BigInt.of(it[1])
+        cut = a.div_rem(b) or panic "no quotient"
+        floor = a.div_rem_euclid(b) or panic "no quotient"
+        assert_eq("{cut.quotient} {cut.remainder}", "{it[2]} {it[3]}")
+        assert_eq("{floor.quotient} {floor.remainder}", "{it[4]} {it[5]}")
+    }
+    #assert_err(BigInt.one().div_rem(BigInt.zero()), "bigint: division by zero")
+    #assert_err(BigInt.one().div_rem_euclid(BigInt.zero()))
+}
+
+test "the rare corrections of long division" {
+    half = 1 << 29
+    // The first estimate of a digit is one too large, then two, and in the last case it has to be
+    // corrected after the subtraction.
+    cases = [
+        [[0, LIMB_MASK, LIMB_MASK], [LIMB_MASK, LIMB_MASK]],
+        [[0, LIMB_MASK - 1, half], [LIMB_MASK, half]],
+        [[0, 0, half, half - 1], [1, 0, half]],
+    ]
+    for cases {
+        a = BigInt{limbs: it[0]}
+        b = BigInt{limbs: it[1]}
+        part = a.div_rem(b) or panic "no quotient"
+        assert_eq(part.quotient * b + part.remainder, a)
+        #assert(part.remainder < b && !part.remainder.is_negative())
+    }
+}
+
+test "large products and quotients" {
+    a = BigInt.of(3).pow(20000) or BigInt.zero()
+    b = BigInt.of(7).pow(9000) or BigInt.zero()
+    c = a * b + BigInt.of(12345)
+    assert_eq(c / b, a)
+    assert_eq(c % b, BigInt.of(12345))
+    assert_eq((a + b).square(), a.square() + (a * b).shl(1) + b.square())
+    assert_eq(c / a, b)
+    // Pieces of a long factor against a short one.
+    assert_eq(a * BigInt.of(-1), -a)
+    assert_eq((a * a * a) % (a * a - BigInt.one()), a)
+}
+
+test "text in every base" {
+    a = read_big("-340282366920938463463374607431768211455")
+    assert_eq(a.to_base(16) or "", "-ffffffffffffffffffffffffffffffff")
+    assert_eq(a.to_base(2) or "", "-" + (0..128).map("1").join(""))
+    for 2..37 {
+        text = a.to_base(it) or ""
+        assert_eq(BigInt.parse_base(text, it) or BigInt.zero(), a)
+    }
+    assert_eq(BigInt.parse_base("+Zz", 36) or BigInt.zero(), BigInt.of(1295))
+    assert_eq(read_big("000000000000000000000000000000000000000000000012"), BigInt.of(12))
+    assert_eq(read_big("-0"), BigInt.zero())
+    #assert_err(a.to_base(1))
+    #assert_err(a.to_base(37))
+    #assert_err(BigInt.parse_base("1", 1), "bigint: the base must be from 2 to 36")
+    #assert_err(BigInt.parse(""), "bigint: no digits")
+    for ["-", "+", "--1", "1-", " 1", "1 ", "1_000", "0x10", "12a", "１", "1.0"] { #assert_err(BigInt.parse(it)) }
+    #assert_err(BigInt.parse_base("102", 2), "bigint: invalid digit")
+}
+
+test "text of a long number" {
+    ten = BigInt.of(10).pow(5000) or BigInt.zero()
+    text = "{ten}"
+    assert_eq(len(text), 5001)
+    assert_eq(read_big(text), ten)
+    nines = "{ten - BigInt.one()}"
+    assert_eq(len(nines), 5000)
+    assert_eq(host.sys_str_find(nines, "0", 0), -1)
+    assert_eq(read_big(nines) + BigInt.one(), ten)
+}
+
+test "bytes" {
+    for [[0, "00"], [127, "7f"], [128, "0080"], [255, "00ff"], [256, "0100"], [-1, "ff"], [-128, "80"], [-129, "ff7f"], [-32768, "8000"]] {
+        n = BigInt.of(it[0])
+        bytes = n.to_bytes()
+        assert_eq(host.sys_hex_encode(bytes), it[1])
+        assert_eq(BigInt.from_bytes(bytes) or BigInt.of(42), n)
+    }
+    a = BigInt.from_unsigned([255, 0, 0, 0, 0, 0, 0, 0, 1]) or BigInt.zero()
+    assert_eq("{a}", "4703919738795935662081")
+    assert_eq(a.to_unsigned(9) or [], [255, 0, 0, 0, 0, 0, 0, 0, 1])
+    assert_eq((a.to_unsigned(12) or [])[0..4], [0, 0, 0, 255])
+    #assert_err(a.to_unsigned(8), "bigint: the number needs more bytes")
+    #assert_err((-a).to_unsigned(20), "bigint: the number is negative")
+    #assert_err(BigInt.from_unsigned([1, 256]), "bigint: a byte must be from 0 to 255")
+    #assert_err(BigInt.from_bytes([-1]))
+    assert_eq(BigInt.from_unsigned([]) or BigInt.one(), BigInt.zero())
+    assert_eq(BigInt.zero().to_unsigned(0) or [1], [])
+}
+
+test "shifts and bits agree with those of a word" {
+    for x in [0, 1, -1, 12345678901234, -12345678901234, -1073741824, 1 << 60] {
+        a = BigInt.of(x)
+        for n in [0, 1, 29, 30, 31, 59, 60, 61] {
+            assert_eq(a.shr(n), BigInt.of(x >> n))
+            assert_eq(a.shl(n).shr(n), a)
+            assert_eq(a.bit(n), ((x >> n) & 1) == 1)
+        }
+        for y in [0, -1, 987654321987, -987654321987, 1073741823] {
+            b = BigInt.of(y)
+            assert_eq(a.bit_and(b), BigInt.of(x & y))
+            assert_eq(a.bit_or(b), BigInt.of(x | y))
+            assert_eq(a.bit_xor(b), BigInt.of(x ^ y))
+        }
+        assert_eq(a.bit_not(), BigInt.of(~x))
+    }
+    assert_eq(BigInt.of(-5).shr(200), BigInt.of(-1))
+    assert_eq(BigInt.of(3).shl(-1), BigInt.one())
+    assert_eq(BigInt.of(-255).bit_len(), 8)
+    assert_eq(BigInt.one().shl(95).trailing_zeros(), 95)
+    #assert(!BigInt.of(-1).bit(-1))
+    // The smallest `i64` has no opposite.
+    lowest = -9223372036854775807 - 1
+    assert_eq(BigInt.of(5).shl(lowest), BigInt.zero())
+    assert_eq(BigInt.of(-5).shl(lowest), BigInt.of(-1))
+    assert_eq(BigInt.zero().shr(lowest), BigInt.zero())
+}
+
+test "powers" {
+    assert_eq("{BigInt.of(2).pow(100) or BigInt.zero()}", "1267650600228229401496703205376")
+    assert_eq(BigInt.of(-3).pow(3) or BigInt.zero(), BigInt.of(-27))
+    assert_eq(BigInt.of(-12).pow(4) or BigInt.zero(), BigInt.of(20736))
+    assert_eq(BigInt.zero().pow(0) or BigInt.zero(), BigInt.one())
+    assert_eq(BigInt.zero().pow(5) or BigInt.one(), BigInt.zero())
+    assert_eq(BigInt.of(-1).pow(1000000001) or BigInt.zero(), BigInt.of(-1))
+    #assert_err(BigInt.of(2).pow(-1), "bigint: the exponent is negative")
+    // Four zero bits times this exponent would be 2^64.
+    #assert_err(BigInt.of(16).pow(1 << 62), "bigint: the power is too large")
+    #assert_err(BigInt.of(10).pow(1 << 40), "bigint: the power is too large")
+    assert_eq(BigInt.one().pow(9223372036854775807) or BigInt.zero(), BigInt.one())
+    m = read_big("170141183460469231731687303715884105727")
+    a = read_big("987654321987654321987654321")
+    // Fermat's little theorem for a prime.
+    assert_eq(a.mod_pow(m - BigInt.one(), m) or BigInt.zero(), BigInt.one())
+    assert_eq(a.mod_pow(BigInt.of(-1), m) or BigInt.zero(), a.mod_inverse(m) or BigInt.one())
+    assert_eq(BigInt.of(-7).mod_pow(BigInt.of(3), BigInt.of(10)) or BigInt.zero(), BigInt.of(7))
+    assert_eq(a.mod_pow(BigInt.of(5), BigInt.one()) or BigInt.one(), BigInt.zero())
+    assert_eq(a.mod_pow(BigInt.zero(), BigInt.of(8)) or BigInt.zero(), BigInt.one())
+    #assert_err(a.mod_pow(BigInt.one(), BigInt.zero()), "bigint: the modulus must be positive")
+    #assert_err(BigInt.of(6).mod_pow(BigInt.of(-1), BigInt.of(9)), "bigint: there is no inverse")
+}
+
+test "common divisors and inverses" {
+    a = BigInt.of(2).pow(300) or BigInt.zero()
+    b = (BigInt.of(6).pow(120) or BigInt.zero()) * BigInt.of(35)
+    assert_eq(a.gcd(b), BigInt.of(2).pow(120) or BigInt.zero())
+    assert_eq(a.lcm(b) * a.gcd(b), a * b)
+    assert_eq(BigInt.of(-12).gcd(BigInt.of(18)), BigInt.of(6))
+    assert_eq(BigInt.zero().gcd(BigInt.of(-5)), BigInt.of(5))
+    assert_eq(BigInt.zero().gcd(BigInt.zero()), BigInt.zero())
+    assert_eq(BigInt.zero().lcm(BigInt.of(4)), BigInt.zero())
+    // Neighbours in the sequence of Fibonacci need the most steps.
+    x, y = BigInt.one(), BigInt.one()
+    for 0..600 { x, y = y, x + y }
+    seven = BigInt.of(7)
+    assert_eq((x * seven).gcd(y * seven), seven)
+    found = x.extended_gcd(-y)
+    assert_eq(x * found.x - y * found.y, BigInt.one())
+    assert_eq(BigInt.of(3).mod_inverse(BigInt.of(11)) or BigInt.zero(), BigInt.of(4))
+    assert_eq(BigInt.of(5).mod_inverse(BigInt.one()) or BigInt.one(), BigInt.zero())
+    #assert_err(BigInt.of(4).mod_inverse(BigInt.of(10)))
+    #assert_err(BigInt.of(4).mod_inverse(BigInt.of(-3)))
+}
+
+test "square roots" {
+    for 0..200 {
+        root = BigInt.of(it).sqrt() or BigInt.of(-1)
+        #assert(root.square() <= BigInt.of(it) && (root + BigInt.one()).square() > BigInt.of(it))
+    }
+    big = read_big("123456789123456789123456789")
+    assert_eq(big.square().sqrt() or BigInt.zero(), big)
+    assert_eq((big.square() - BigInt.one()).sqrt() or BigInt.zero(), big - BigInt.one())
+    #assert(big.square().is_square() && !(big.square() + BigInt.one()).is_square() && !BigInt.of(-4).is_square())
+    #assert_err(BigInt.of(-1).sqrt(), "bigint: the square root of a negative number")
+}
+
+test "floats" {
+    assert_eq(read_big("9007199254740993").to_f64(), 9007199254740992.0)
+    assert_eq(read_big("9007199254740995").to_f64(), 9007199254740996.0)
+    // Just above the middle between two floats, by a bit far below.
+    middle = BigInt.one().shl(200) + BigInt.one().shl(147)
+    assert_eq(middle.to_f64(), BigInt.one().shl(200).to_f64())
+    #assert((middle + BigInt.one()).to_f64() > middle.to_f64())
+    top = BigInt.one().shl(1024) - BigInt.one().shl(970)
+    #assert((top - BigInt.one()).to_f64() < 1.0 / 0.0)
+    assert_eq(top.to_f64(), 1.0 / 0.0)
+    assert_eq((-BigInt.one().shl(5000)).to_f64(), -1.0 / 0.0)
+    assert_eq("{BigInt.from_f64(1.0e23) or BigInt.zero()}", "99999999999999991611392")
+    assert_eq(BigInt.from_f64(-3.99) or BigInt.zero(), BigInt.of(-3))
+    assert_eq(BigInt.from_f64(-0.5) or BigInt.one(), BigInt.zero())
+    #assert_err(BigInt.from_f64(0.0 / 0.0), "bigint: the number is not finite")
+    #assert_err(BigInt.from_f64(1.0 / 0.0))
+}
+
+test "primes" {
+    assert_eq((0..60).keep(BigInt.of(it).is_prime()), [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59])
+    #assert(!BigInt.of(-7).is_prime())
+    // 2^31 - 1, the largest prime below 2^62, below 2^63 and below 2^64, and 2^89 - 1.
+    for ["2147483647", "4611686018427387847", "9223372036854775783", "18446744073709551557", "618970019642690137449562111"] {
+        #assert(read_big(it).is_prime())
+    }
+    // Strong pseudoprimes for the first 4, 9, 12 and 13 prime bases, a square and a product.
+    for ["3215031751", "3825123056546413051", "318665857834031151167461", "3317044064679887385961981", "4611686014132420609", "340282366920938463463374607431768211457"] {
+        #assert(!read_big(it).is_prime())
+    }
+    // Large enough for the test of Lucas.
+    #assert((BigInt.one().shl(521) - BigInt.one()).is_prime())
+    #assert(!(BigInt.one().shl(523) - BigInt.one()).is_prime())
+    #assert(!(BigInt.one().shl(127) - BigInt.one()).square().is_prime())
+}

@@ -1,0 +1,380 @@
+//! One walk over every part of the syntax tree, for passes that replace parts of it.
+
+use tree
+
+/// A pass has the methods it needs, and calls `inside` or `within` to go on into the parts of what it
+/// was given.
++Rewrite = trait {
+    expr(@self, expr: Expr) : Expr => @self.inside(expr)
+    /// What stands for a statement: any number of them.
+    stmt(@self, stmt: Stmt) : _ => [@self.within(stmt)]
+    block(@self, block: Block) : Block {
+        found = block
+        found.stmts = @self.stmts(block.stmts)
+        @self.settled(found)
+    }
+    type(@self, type: TypeExpr) : TypeExpr => @self.inside_type(type)
+    /// A position in the file.
+    at(@self, place: i64) : i64 => place
+    /// The name of a variable that begins here.
+    binder(@self, name: str) : str => name
+    /// The name of a variable, function, type or module, wherever it was defined.
+    named(@self, name: str) : str => name
+    /// The name of a part of something: of a field, method, case or key.
+    word(self, name: str) : str => name
+
+    /// The node `node` where it belongs now.
+    settled(@self, node: _) : _ {
+        found = node
+        found.lo = @self.at(node.lo)
+        found.hi = @self.at(node.hi)
+        found
+    }
+
+    stmts(@self, stmts: _) : _ {
+        found = []
+        for stmts { @found.extend(@self.stmt(it)) }
+        found
+    }
+
+    exprs(@self, exprs: _) : _ {
+        found = []
+        for exprs { @found.push(@self.expr(it)) }
+        found
+    }
+
+    maybe(@self, expr: Expr?) : Expr? {
+        if expr == none { return none }
+        @self.expr(expr)
+    }
+
+    maybe_block(@self, block: Block?) : Block? {
+        if block == none { return none }
+        @self.block(block)
+    }
+
+    maybe_type(@self, type: TypeExpr?) : TypeExpr? {
+        if type == none { return none }
+        @self.type(type)
+    }
+
+    types(@self, types: _) : _ {
+        found = []
+        for types { @found.push(@self.type(it)) }
+        found
+    }
+
+    /// Fields with values, or entries of a map.
+    fields(@self, fields: _) : _ {
+        found = []
+        for field in fields {
+            next = @self.settled(field)
+            if field.name != none { next.name = self.word(field.name) }
+            next.value = @self.expr(field.value)
+            @found.push(next)
+        }
+        found
+    }
+
+    entries(@self, entries: _) : _ {
+        found = []
+        for entry in entries {
+            next = @self.settled(entry)
+            if entry.name != none { next.name = self.word(entry.name) }
+            next.key = @self.maybe(entry.key)
+            next.value = @self.expr(entry.value)
+            @found.push(next)
+        }
+        found
+    }
+
+    params(@self, params: _) : _ {
+        found = []
+        for param in params {
+            next = @self.settled(param)
+            next.type = @self.type(param.type)
+            next.name = @self.binder(param.name)
+            @found.push(next)
+        }
+        found
+    }
+
+    body(@self, body: Body) : Body {
+        when body {
+            Body.Value { value } => Body.Value(@self.expr(value))
+            Body.Steps { block } => Body.Steps(@self.block(block))
+        }
+    }
+
+    /// Pairs of a field and the variable that takes it.
+    pairs(@self, names: _) : _ {
+        found = []
+        for names { @found.push([self.word(it[0]), @self.binder(it[1])]) }
+        found
+    }
+
+    pattern(@self, pattern: Pattern) : Pattern {
+        when pattern {
+            Pattern.Else => pattern
+            Pattern.Test { value } => Pattern.Test(@self.expr(value))
+            Pattern.After { delay } => Pattern.After(@self.expr(delay))
+            Pattern.Open { sum, types, case, names, lo, hi } => {
+                name = @self.named(sum)
+                given = @self.types(types)
+                Pattern.Open(name, given, self.word(case), @self.pairs(names), @self.at(lo), @self.at(hi))
+            }
+            Pattern.Tuple { patterns, lo, hi } => {
+                found = []
+                for patterns { @found.push(@self.pattern(it)) }
+                Pattern.Tuple(found, @self.at(lo), @self.at(hi))
+            }
+        }
+    }
+
+    function(@self, function: Function) : Function {
+        found = @self.settled(function)
+        found.params = @self.params(function.params)
+        found.result = @self.maybe_type(function.result)
+        found.body = @self.body(function.body)
+        found
+    }
+
+    walk(@self, walk: For) : For {
+        found = walk
+        found.items = @self.expr(walk.items)
+        names = []
+        for name in walk.names {
+            next = name
+            next.name = @self.binder(name.name)
+            if name.of != none { next.of = @self.named(name.of) }
+            @names.push(next)
+        }
+        found.names = names
+        found.body = @self.block(walk.body)
+        found
+    }
+
+    inside_type(@self, type: TypeExpr) : TypeExpr {
+        found = @self.settled(type)
+        found.kind = when type.kind {
+            TypeKind.Named { name } => TypeKind.Named(@self.named(name))
+            TypeKind.Path { names } => TypeKind.Path([@self.named(names[0])] + names.skip(1))
+            TypeKind.Optional { inner } => TypeKind.Optional(@self.type(inner))
+            TypeKind.Fallible { inner } => TypeKind.Fallible(@self.type(inner))
+            TypeKind.Chan { inner } => TypeKind.Chan(@self.type(inner))
+            TypeKind.Quoted { inner } => TypeKind.Quoted(@self.type(inner))
+            TypeKind.Type => type.kind
+            TypeKind.Apply { name, args } => {
+                known = @self.named(name)
+                TypeKind.Apply(known, @self.types(args))
+            }
+            TypeKind.Member { of, name } => TypeKind.Member(@self.type(of), name)
+            TypeKind.List { item } => TypeKind.List(@self.type(item))
+            TypeKind.Map { key, value } => {
+                keys = @self.type(key)
+                TypeKind.Map(keys, @self.type(value))
+            }
+        }
+        found
+    }
+
+    within(@self, stmt: Stmt) : Stmt {
+        found = @self.settled(stmt)
+        found.kind = when stmt.kind {
+            StmtKind.Value { value } => StmtKind.Value(@self.expr(value))
+            StmtKind.Bind { binding } => {
+                next = @self.settled(binding)
+                next.type = @self.maybe_type(binding.type)
+                next.value = @self.expr(binding.value)
+                next.name = @self.binder(binding.name)
+                StmtKind.Bind(next)
+            }
+            StmtKind.Unpack { names, value } => {
+                next = @self.expr(value)
+                StmtKind.Unpack(@self.pairs(names), next)
+            }
+            StmtKind.Return { value } => StmtKind.Return(@self.maybe(value))
+            StmtKind.Ensure { cond, otherwise } => {
+                next = @self.expr(cond)
+                StmtKind.Ensure(next, @self.block(otherwise))
+            }
+            StmtKind.For { walk } => StmtKind.For(@self.walk(walk))
+            StmtKind.While { cond, body } => {
+                next = @self.expr(cond)
+                StmtKind.While(next, @self.block(body))
+            }
+            StmtKind.Loop { body } => StmtKind.Loop(@self.block(body))
+            StmtKind.Break => stmt.kind
+            StmtKind.Continue => stmt.kind
+            StmtKind.AssignAll { places, values } => {
+                next = @self.exprs(values)
+                StmtKind.AssignAll(@self.exprs(places), next)
+            }
+            StmtKind.Guarded { stmt: inner, cond } => {
+                next = @self.expr(cond)
+                StmtKind.Guarded(@self.single(inner), next)
+            }
+            StmtKind.When { subjects, arms } => {
+                next = @self.exprs(subjects)
+                StmtKind.When(next, @self.arms(arms))
+            }
+            StmtKind.Scope { body } => StmtKind.Scope(@self.block(body))
+            StmtKind.Fail { message } => StmtKind.Fail(@self.expr(message))
+            StmtKind.Panic { message } => StmtKind.Panic(@self.maybe(message))
+            StmtKind.Claim { name, value } => StmtKind.Claim(name, @self.expr(value))
+            StmtKind.ComptimeBlock { body } => StmtKind.ComptimeBlock(@self.block(body))
+            StmtKind.ComptimeIf { cond, yes, no } => {
+                next = @self.expr(cond)
+                chosen = @self.block(yes)
+                StmtKind.ComptimeIf(next, chosen, @self.maybe_block(no))
+            }
+            StmtKind.ComptimeFor { name, items, body } => {
+                next = @self.expr(items)
+                called = @self.binder(name)
+                StmtKind.ComptimeFor(called, next, @self.block(body))
+            }
+        }
+        found
+    }
+
+    /// What stands for `stmt` where only one statement can.
+    single(@self, stmt: Stmt) : Stmt {
+        found = @self.stmt(stmt)
+        if len(found) == 1 { return found[0] }
+        block = Block{stmts: found, lo: stmt.lo, hi: stmt.hi}
+        value = Expr{kind: ExprKind.Block(block), lo: stmt.lo, hi: stmt.hi}
+        Stmt{kind: StmtKind.Value(value), lo: stmt.lo, hi: stmt.hi}
+    }
+
+    arms(@self, arms: _) : _ {
+        found = []
+        for arm in arms {
+            next = @self.settled(arm)
+            next.pattern = @self.pattern(arm.pattern)
+            next.body = @self.expr(arm.body)
+            @found.push(next)
+        }
+        found
+    }
+
+    inside(@self, expr: Expr) : Expr {
+        found = @self.settled(expr)
+        found.kind = @self.parts(expr.kind)
+        found
+    }
+
+    /// The same with other parts.
+    parts(@self, kind: ExprKind) : ExprKind {
+        when kind {
+            ExprKind.Name { name } => ExprKind.Name(@self.named(name))
+            ExprKind.Joined { parts } => ExprKind.Joined(@self.exprs(parts))
+            ExprKind.Binary { op, left, right } => {
+                first = @self.expr(left)
+                ExprKind.Binary(op, first, @self.expr(right))
+            }
+            ExprKind.Unary { op, value } => ExprKind.Unary(op, @self.expr(value))
+            ExprKind.Call { callee, args, fill } => {
+                first = @self.expr(callee)
+                ExprKind.Call(first, @self.exprs(args), fill)
+            }
+            ExprKind.Method { base, name, args } => {
+                first = @self.expr(base)
+                ExprKind.Method(first, self.word(name), @self.exprs(args))
+            }
+            ExprKind.Field { base, name } => {
+                first = @self.expr(base)
+                ExprKind.Field(first, self.word(name))
+            }
+            ExprKind.Index { base, at } => {
+                first = @self.expr(base)
+                ExprKind.Index(first, @self.expr(at))
+            }
+            ExprKind.Slice { base, from, to } => {
+                first = @self.expr(base)
+                begin = @self.expr(from)
+                ExprKind.Slice(first, begin, @self.expr(to))
+            }
+            ExprKind.Assign { op, place, value } => {
+                first = @self.expr(place)
+                ExprKind.Assign(op, first, @self.expr(value))
+            }
+            ExprKind.Array { items } => ExprKind.Array(@self.exprs(items))
+            ExprKind.Repeat { value, count } => {
+                first = @self.expr(value)
+                ExprKind.Repeat(first, @self.expr(count))
+            }
+            ExprKind.Choice { cond, yes, no } => {
+                first = @self.expr(cond)
+                chosen = @self.expr(yes)
+                ExprKind.Choice(first, chosen, @self.expr(no))
+            }
+            ExprKind.Map { entries } => ExprKind.Map(@self.entries(entries))
+            ExprKind.Record { fields } => ExprKind.Record(@self.fields(fields))
+            ExprKind.Struct { module, name, fields } => {
+                space: str? = none
+                known = name
+                if module != none { space = @self.named(module) } else if name != none { known = @self.named(name) }
+                ExprKind.Struct(space, known, @self.fields(fields))
+            }
+            ExprKind.Inferred { fields } => ExprKind.Inferred(@self.fields(fields))
+            ExprKind.Range { from, to } => {
+                first = @self.expr(from)
+                ExprKind.Range(first, @self.expr(to))
+            }
+            ExprKind.If { cond, yes, no } => {
+                first = @self.expr(cond)
+                chosen = @self.block(yes)
+                ExprKind.If(first, chosen, @self.maybe_block(no))
+            }
+            ExprKind.Block { block } => ExprKind.Block(@self.block(block))
+            ExprKind.Or { value, other } => {
+                first = @self.expr(value)
+                ExprKind.Or(first, @self.expr(other))
+            }
+            ExprKind.OrErr { value, body } => {
+                first = @self.expr(value)
+                ExprKind.OrErr(first, @self.block(body))
+            }
+            ExprKind.Await { value } => ExprKind.Await(@self.expr(value))
+            ExprKind.Spawn { value } => ExprKind.Spawn(@self.expr(value))
+            ExprKind.Chan { item, capacity } => {
+                of = @self.type(item)
+                ExprKind.Chan(of, @self.expr(capacity))
+            }
+            ExprKind.Shared { value } => ExprKind.Shared(@self.expr(value))
+            ExprKind.Duration { value, unit } => ExprKind.Duration(@self.expr(value), unit)
+            ExprKind.Case { sum, name, args } => {
+                of = @self.named(sum)
+                ExprKind.Case(of, self.word(name), @self.exprs(args))
+            }
+            ExprKind.Applied { types, value } => {
+                given = @self.types(types)
+                ExprKind.Applied(given, @self.expr(value))
+            }
+            ExprKind.Lambda { params, result, body } => {
+                taken = @self.params(params)
+                gives = @self.maybe_type(result)
+                ExprKind.Lambda(taken, gives, @self.body(body))
+            }
+            ExprKind.Panic { message } => ExprKind.Panic(@self.maybe(message))
+            ExprKind.Quote { value } => ExprKind.Quote(@self.expr(value))
+            ExprKind.Splice { value } => ExprKind.Splice(@self.expr(value))
+            ExprKind.ComptimeBlock { body } => ExprKind.ComptimeBlock(@self.block(body))
+            ExprKind.ComptimeIf { cond, yes, no } => {
+                first = @self.expr(cond)
+                chosen = @self.block(yes)
+                ExprKind.ComptimeIf(first, chosen, @self.maybe_block(no))
+            }
+            ExprKind.ComptimeFor { name, items, body } => {
+                first = @self.expr(items)
+                called = @self.binder(name)
+                ExprKind.ComptimeFor(called, first, @self.block(body))
+            }
+            ExprKind.ComptimeField { base, name } => {
+                first = @self.expr(base)
+                ExprKind.ComptimeField(first, @self.expr(name))
+            }
+            else => kind
+        }
+    }
+}

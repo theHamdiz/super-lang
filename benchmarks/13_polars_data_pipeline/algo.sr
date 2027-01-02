@@ -1,0 +1,91 @@
+// 13_polars_data_pipeline — 64k orders: filter → join → group_by → rolling-mean (fused pass).
+use std.math.core
+use std.core.bytes
+
+ROWS = 64000
+CUSTOMERS = 2000
+KNOWN = 1800
+REGIONS = 16
+WINDOW = 8
+AMT_FLOOR = 20.0
+QTY_FLOOR = 1
+ROLL_SCALE = 1024.0
+LANES = 32 // rows generated side by side
+NONE = 255 // the region of an unknown customer
+
+#inline
+lcg(s: i64) : i64 => (s * 1103515245 + 12345) & 2147483647
+
+// The random bits of s, which are above the lowest eight, modulo n. The quotient is a product, as vectors have no
+// division; it is exact below 2^23.
+#inline
+pick(s: i64, n: i64) : i64 => (s >> 8) - ((s >> 8) * ((1 << 40) / n + 1) >> 40) * n
+
+// Fills the rows and returns the state after them. Every lane jumps LANES rows, of three numbers each, at once.
+// A row in one number: quantity, then from bit 4 the amount in quarters, from bit 16 the customer.
+generate(@rows: [i64], s: i64) : i64 {
+    state, mul, add = [0; LANES], 1, 0
+    for l in 0..LANES {
+        state[l] = s
+        for 0..3 { s, mul, add = lcg(s), mul * 1103515245 & 2147483647, lcg(add) }
+    }
+    for block in 0..ROWS / LANES {
+        at = block * LANES
+        for l in 0..LANES {
+            c = lcg(state[l])
+            q = lcg(c)
+            p = lcg(q)
+            qty = 1 + pick(q, 9)
+            rows[at + l] = qty | (qty * pick(p, 400) << 4) | (pick(c, CUSTOMERS) << 16)
+            state[l] = (state[l] * mul + add) & 2147483647
+        }
+    }
+    state[0]
+}
+
++main() {
+    rows = [0; ROWS]
+    s = generate(@rows, 130013)
+    region_of = bytes_fixed(CUSTOMERS)
+    for c in 0..CUSTOMERS {
+        s = lcg(s)
+        region_of[c] = if c < KNOWN { pick(s, REGIONS) } else { NONE }
+    }
+
+    // Per-region aggregates + ring buffer (flat: region * WINDOW + slot).
+    tot, nn, mx, sum_amt = [0; REGIONS], [0; REGIONS], [0; REGIONS], [0.0; REGIONS]
+    ring = [0.0; REGIONS * WINDOW]
+    big, joined, roll_sum, roll_cnt = 0, 0, 0, 0
+    for row in rows {
+        amtq = row >> 4 & 4095
+        amt = amtq * 0.25
+        if amt >= AMT_FLOOR && (row & 15) > QTY_FLOOR {
+            big += 1
+            r = region_of[row >> 16]
+            if r != NONE {
+                joined += 1
+                tot[r] += amtq
+                sum_amt[r] += amt
+                mx[r] = if amtq > mx[r] { amtq } else { mx[r] }
+                base, n = r * WINDOW, nn[r] + 1
+                ring[base + (n - 1 & WINDOW - 1)] = amt
+                nn[r] = n
+                if n >= WINDOW {
+                    sum = 0.0
+                    for k in 0..WINDOW { sum += ring[base + (n + k & WINDOW - 1)] }
+                    roll_sum += to_int(floor(sum / 8.0 * ROLL_SCALE))
+                    roll_cnt += 1
+                }
+            }
+        }
+    }
+    cs = big + joined * 3
+    for r in 0..REGIONS {
+        if nn[r] > 0 {
+            avg = sum_amt[r] / nn[r]
+            cs += (r + 1) * (tot[r] + 7 * nn[r] + to_int(floor(avg * ROLL_SCALE)) + 13 * mx[r])
+        }
+    }
+    cs += roll_sum + 5 * roll_cnt
+    print("CHECKSUM={cs}")
+}

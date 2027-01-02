@@ -1,0 +1,335 @@
+//! std.sec.vault_client — secrets from a HashiCorp Vault or OpenBao server
+//!
+//! Import with:
+//!   use std.sec.vault_client
+//!
+//!   v = VaultClient.new("https://vault.example:8200", "")
+//!   _ = @v.login_approle(role_id, secret_id) or err { return }     // or give `new` a token
+//!   key = @v.get_secret("secret", "api", "openai_key", 0) or err { return }
+//!   _ = @v.put("secret", "api", {openai_key: "sk-new"}) or err { return }
+//!
+//! Covers version 2 of the key-value engine (read, write, list, delete, undelete, destroy), encryption
+//! by the transit engine, the login methods userpass and AppRole, the token of the session, and the
+//! state of the server. `web` is the HTTP client: set `web.ca_pem` with `@v.web.trust_ca(path)` for a
+//! server with its own certificate authority.
+//!
+//! Errors say what the server said. The token is never part of one, and printing the client does not
+//! show it. For a vault inside of a program, without a server, see `std.sec.vault`.
+
+use std.core.str
+use std.fmt.json
+use std.net.http
+use std.sec.encoding
+use std.sec.secret
+use std.sec.vault
+
+/// A connection to one server.
++VaultClient: Display, Debug = {
+    /// Where the server is, without a path.
+    addr: str
+    /// The HTTP client, for its time limits and certificate authorities.
+    web: Client = Client.new()
+    /// The namespace, for servers that have several.
+    namespace: str = ""
+    /// How long the token of the last login is valid, in seconds; 0 when it does not end or is not known.
+    lease_s: i64 = 0
+    -token: Secret = Secret.of("")
+
+    /// The server at `addr`, with a token or "" to log in later.
+    new(addr: str, token: str) : VaultClient {
+        end = byte_len(addr)
+        while end > 0 && byte_at(addr, end - 1) == 47 { end -= 1 }
+        web = Client.new()
+        // A redirect must not carry the token to another host.
+        web.redirect_policy = "same_host"
+        web.use_jar = false
+        VaultClient{addr: byte_slice(addr, 0, end), web, token: Secret.of(token)}
+    }
+
+    display(self) : str => "VaultClient({self.addr})"
+    debug(self) : str => "VaultClient({self.addr})"
+
+    // --- login ---
+
+    /// Log in with a name and a password (`auth/userpass`).
+    login_userpass(@self, user: str, password: str) : bool! {
+        body = "\{\"password\":{json_quote(password)}\}"
+        @self.login("auth/userpass/login/{url_encode(user)}", body) or err { fail err }
+    }
+
+    /// Log in as a program (`auth/approle`).
+    login_approle(@self, role_id: str, secret_id: str) : bool! {
+        body = "\{\"role_id\":{json_quote(role_id)},\"secret_id\":{json_quote(secret_id)}\}"
+        @self.login("auth/approle/login", body) or err { fail err }
+    }
+
+    -login(@self, path: str, body: str) : bool! {
+        answer = @self.call("POST", path, body) or err { fail err }
+        auth = json_get_raw_or(answer, "auth", "{}")
+        token = json_get_str(auth, "client_token") or fail "vault: the server gave no token"
+        self.token = Secret.of(token)
+        self.lease_s = json_get_int(auth, "lease_duration") or 0
+        true
+    }
+
+    /// Make the token of this session last longer. Gives the seconds it has now.
+    renew(@self) : i64! {
+        answer = @self.call("POST", "auth/token/renew-self", "{}") or err { fail err }
+        self.lease_s = json_get_int(json_get_raw_or(answer, "auth", "{}"), "lease_duration") or 0
+        self.lease_s
+    }
+
+    /// End the session: the token is worth nothing afterwards.
+    logout(@self) : bool! {
+        _ = @self.call("POST", "auth/token/revoke-self", "{}") or err { fail err }
+        self.token = Secret.of("")
+        true
+    }
+
+    // --- keys and values ---
+
+    /// Every key and value under a path. `version` 0 is the current one.
+    read(@self, mount: str, path: str, version: i64) : {str: str}! {
+        at = vc_path(mount, "data", path) or err { fail err }
+        if version > 0 { at = "{at}?version={version}" }
+        answer = @self.call("GET", at, "") or err { fail err }
+        data = json_get_raw_or(json_get_raw_or(answer, "data", "{}"), "data", "null")
+        ensure json_type(data) == "object" else { fail "vault: {mount}/{path} has no such version" }
+        out: {str: str} = {}
+        for json_object_keys(data) {
+            raw = json_get_raw_or(data, it, "null")
+            out[it] = json_get_str(data, it) or raw
+        }
+        out
+    }
+
+    /// One value under a path.
+    get(@self, mount: str, path: str, key: str, version: i64) : str! {
+        all = @self.read(mount, path, version) or err { fail err }
+        all[key] or fail "vault: {mount}/{path} has no key {key}"
+    }
+
+    /// One value that must not be printed.
+    get_secret(@self, mount: str, path: str, key: str, version: i64) : Secret! {
+        Secret.of(@self.get(mount, path, key, version) or err { fail err })
+    }
+
+    /// Write a new version with exactly these keys and values. Gives its number.
+    put(@self, mount: str, path: str, values: {str: str}) : i64! => @self.write(mount, path, values, -1) or err { fail err }
+
+    /// `put` that fails unless the current version is `current` (0: nothing is there yet), so that
+    /// two writers do not undo each other's work.
+    put_if(@self, mount: str, path: str, values: {str: str}, current: i64) : i64! {
+        ensure current >= 0 else { fail "vault: {current} is no version" }
+        @self.write(mount, path, values, current) or err { fail err }
+    }
+
+    -write(@self, mount: str, path: str, values: {str: str}, cas: i64) : i64! {
+        at = vc_path(mount, "data", path) or err { fail err }
+        fields = values.keys().map(|k| => json_quote(k) + ":" + json_quote(values[k] or ""))
+        all = fields.join(",")
+        rule = cas < 0 ? "" : ",\"options\":\{\"cas\":{cas}\}"
+        answer = @self.call("POST", at, "\{\"data\":\{{all}\}{rule}\}") or err { fail err }
+        json_get_int(json_get_raw_or(answer, "data", "{}"), "version") or fail "vault: the server named no version"
+    }
+
+    /// The names below a path; those that end in `/` have more below them. Empty when there are none.
+    list(@self, mount: str, path: str) : [str]! {
+        at = vc_clean(mount) or err { fail err }
+        at += "/metadata"
+        if path != "" { at = vc_path(mount, "metadata", path) or err { fail err } }
+        res = @self.send("GET", at + "?list=true", "") or err { fail err }
+        out: [str] = []
+        if res.status == 404 { return out }
+        answer = vc_answer(res) or err { fail err }
+        for json_array_items(json_get_raw_or(json_get_raw_or(answer, "data", "{}"), "keys", "[]")) { @out.push(json_unescape(byte_slice(it, 1, byte_len(it) - 1))) }
+        out
+    }
+
+    /// Hide the current version. `undelete` brings it back.
+    delete(@self, mount: str, path: str) : bool! {
+        at = vc_path(mount, "data", path) or err { fail err }
+        _ = @self.call("DELETE", at, "") or err { fail err }
+        true
+    }
+
+    /// Bring deleted versions back.
+    undelete(@self, mount: str, path: str, versions: [i64]) : bool! => @self.on_versions("undelete", mount, path, versions) or err { fail err }
+
+    /// Remove versions for ever.
+    destroy(@self, mount: str, path: str, versions: [i64]) : bool! => @self.on_versions("destroy", mount, path, versions) or err { fail err }
+
+    -on_versions(@self, what: str, mount: str, path: str, versions: [i64]) : bool! {
+        at = vc_path(mount, what, path) or err { fail err }
+        _ = @self.call("POST", at, "\{\"versions\":{json_encode(versions)}\}") or err { fail err }
+        true
+    }
+
+    // --- transit ---
+
+    /// Encrypt with a key that never leaves the server. The result starts with `vault:v1:`.
+    encrypt(@self, key: str, plaintext: str) : str! {
+        body = "\{\"plaintext\":\"{base64_encode(plaintext)}\"\}"
+        answer = @self.call("POST", "transit/encrypt/{url_encode(key)}", body) or err { fail err }
+        json_get_str(json_get_raw_or(answer, "data", "{}"), "ciphertext") or fail "vault: the server gave no ciphertext"
+    }
+
+    /// Undo `encrypt`.
+    decrypt(@self, key: str, ciphertext: str) : str! {
+        body = "\{\"ciphertext\":{json_quote(ciphertext)}\}"
+        answer = @self.call("POST", "transit/decrypt/{url_encode(key)}", body) or err { fail err }
+        text = json_get_str(json_get_raw_or(answer, "data", "{}"), "plaintext") or fail "vault: the server gave no plaintext"
+        base64_decode(text) or err { fail "vault: the plaintext is not text: {err}" }
+    }
+
+    // --- the server ---
+
+    /// Is the server open and does it answer requests? False for one that is sealed or waits.
+    ready(@self) : bool! {
+        res = @self.send("GET", "sys/health", "") or err { fail err }
+        res.status == 200
+    }
+
+    /// Any other request: a path below `/v1/`, and JSON or "". Gives the JSON of the answer.
+    call(@self, method: str, path: str, body: str) : str! {
+        res = @self.send(method, path, body) or err { fail err }
+        vc_answer(res) or err { fail err }
+    }
+
+    -send(@self, method: str, path: str, body: str) : Response! {
+        headers = ["X-Vault-Request", "true"]
+        if self.token.reveal() != "" { headers += ["X-Vault-Token", self.token.reveal()] }
+        if self.namespace != "" { headers += ["X-Vault-Namespace", self.namespace] }
+        if body != "" { headers += ["Content-Type", "application/json"] }
+        @self.web.fetch(method, "{self.addr}/v1/{path}", headers, body) or err { fail "vault: {err}" }
+    }
+}
+
+/// The path of something in a key-value engine. Fails for one that would lead elsewhere.
+vc_path(mount: str, what: str, path: str) : str! {
+    from = vc_clean(mount) or err { fail err }
+    to = vc_clean(path) or err { fail err }
+    "{from}/{what}/{to}"
+}
+
+vc_clean(path: str) : str! {
+    parts: [str] = []
+    for split(path, "/") {
+        ensure it != "" && it != "." && it != ".." else { fail "vault: bad path" }
+        @parts.push(url_encode(it))
+    }
+    parts.join("/")
+}
+
+/// The JSON of a good answer, or what the server said against it.
+vc_answer(res: Response) : str! {
+    if res.status >= 200 && res.status < 300 { return res.body == "" ? "{}" : res.body }
+    said = json_array_items(json_get_raw_or(res.body, "errors", "[]")).map(|e| => json_type(e) == "string" ? json_unescape(e[1..(char_count(e) - 1)]) : e)
+    why = said.join("; ")
+    if why == "" { why = status_text(res.status) }
+    fail "vault: {why} ({res.status})"
+}
+
+// --- tests -----------------------------------------------------------------------------------
+
+/// What a server answers, from the vault inside of this program.
+vt_answer(@v: Vault, req: Request) : Response {
+    token = req_header(req, "X-Vault-Token") or ""
+    refused = |why: str| {
+        code = contains(why, "denied") ? 403 : contains(why, "not found") ? 404 : 400
+        said = json_quote(why)
+        response(code, "\{\"errors\":[{said}]\}", HTTP_JSON)
+    }
+    path = path_only(req.path)
+    body = req.body
+    rest = |from: str| => path[char_count(from)..char_count(path)]
+    if path == "/v1/sys/health" { return response(v.sealed ? 503 : 200, v.health(), HTTP_JSON) }
+    if path == "/v1/auth/userpass/login/amina" {
+        made = @v.userpass_login("amina", json_get_str(body, "password") or "") or err { return refused("{err}") }
+        return ok("\{\"auth\":\{\"client_token\":{json_quote(made)},\"lease_duration\":3600\}\}")
+    }
+    if path == "/v1/transit/encrypt/k" {
+        plain = base64_decode(json_get_str(body, "plaintext") or "") or ""
+        text = v.transit_encrypt(token, "k", plain) or err { return refused("{err}") }
+        return ok("\{\"data\":\{\"ciphertext\":{json_quote(text)}\}\}")
+    }
+    if path == "/v1/transit/decrypt/k" {
+        text = v.transit_decrypt(token, "k", json_get_str(body, "ciphertext") or "") or err { return refused("{err}") }
+        return ok("\{\"data\":\{\"plaintext\":{json_quote(base64_encode(text))}\}\}")
+    }
+    if starts_with(path, "/v1/secret/metadata") {
+        names = v.list(token, "secret") or err { return refused("{err}") }
+        if len(names) == 0 { return response(404, "\{\"errors\":[]\}", HTTP_JSON) }
+        return ok("\{\"data\":\{\"keys\":{json_encode(names)}\}\}")
+    }
+    if starts_with(path, "/v1/secret/undelete/") {
+        _ = @v.undelete(token, "secret", rest("/v1/secret/undelete/")) or err { return refused("{err}") }
+        return no_content()
+    }
+    ensure starts_with(path, "/v1/secret/data/") else { return refused("no handler for route") }
+    name = url_decode(rest("/v1/secret/data/")) or ""
+    when req.method {
+        "GET" => {
+            version = query_int(req.path, "version", 0)
+            value = v.get(token, "secret", name, "k", version) or err { return refused("{err}") }
+            ok("\{\"data\":\{\"data\":\{\"k\":{json_quote(value)}\}\}\}")
+        }
+        "DELETE" => {
+            _ = @v.delete(token, "secret", name) or err { return refused("{err}") }
+            no_content()
+        }
+        else => {
+            data = json_get_raw_or(body, "data", "{}")
+            n = @v.put(token, "secret", name, "k", json_get_str(data, "k") or "") or err { return refused("{err}") }
+            ok("\{\"data\":\{\"version\":{n}\}\}")
+        }
+    }
+}
+
+vt_serve(srv: Server, requests: i64) {
+    v = Vault.new("root")
+    _ = @v.userpass_create("root", "amina", "pw", ["read", "write", "list", "delete"]) or err { panic err }
+    _ = @v.transit_create("root", "k") or err { panic err }
+    for 0..requests {
+        conn = @srv.accept() or err { panic err }
+        req = @conn.read_request() or err { panic err }
+        _ = @conn.write_response(req, with_header(vt_answer(@v, req), "Connection", "close")) or -1
+        _ = @conn.finish()
+    }
+    _ = @srv.shutdown()
+}
+
+test "a session with a server" {
+    srv = Server.listen("127.0.0.1:0") or err { panic err }
+    server = spawn { vt_serve(srv, 16) }
+    v = VaultClient.new("http://127.0.0.1:{srv.port()}//", "")
+    #assert(@v.ready() or false)
+    #assert_err(@v.get("secret", "app", "k", 0), "vault: vault: permission denied (403)")
+    #assert(host.__is_err(@v.login_userpass("amina", "wrong")))
+    #assert(@v.login_userpass("amina", "pw") or false)
+    assert_eq(v.lease_s, 3600)
+    assert_eq(@v.list("secret", "") or ["?"], [])
+    assert_eq(@v.put("secret", "app/one", {k: "a \"b\""}) or -1, 1)
+    assert_eq(@v.put("secret", "app/one", {k: "second"}) or -1, 2)
+    assert_eq(@v.get("secret", "app/one", "k", 0) or "", "second")
+    assert_eq(@v.get("secret", "app/one", "k", 1) or "", "a \"b\"")
+    #assert_err(@v.get("secret", "app/one", "other", 0), "vault: secret/app/one has no key other")
+    hidden = @v.get_secret("secret", "app/one", "k", 0) or err { panic err }
+    assert_eq("{hidden} {v}", "Secret(***) VaultClient(http://127.0.0.1:{srv.port()})")
+    #assert(@v.delete("secret", "app/one") or false)
+    #assert(host.__is_err(@v.get("secret", "app/one", "k", 0)))
+    #assert(@v.undelete("secret", "app/one", [2]) or false)
+    text = @v.encrypt("k", "top") or err { panic err }
+    #assert(starts_with(text, "vault:v1:"))
+    assert_eq(@v.decrypt("k", text) or "", "top")
+    await server
+    // Nothing is sent for these.
+    for ["", "..", "a/../b", "a//b", "/a"] { #assert_err(@v.get("secret", it, "k", 0), "vault: bad path") }
+    #assert(host.__is_err(@v.ready()))
+}
+
+test "a path is encoded, and never leads elsewhere" {
+    assert_eq(vc_path("secret", "data", "a b/c?d#e") or "", "secret/data/a%20b/c%3Fd%23e")
+    assert_eq(vc_path("team/kv", "metadata", "é") or "", "team/kv/metadata/%C3%A9")
+    for ["../sys/seal", "a/..", ".", "", "/", "a/"] { #assert(host.__is_err(vc_path("secret", "data", it)) && host.__is_err(vc_path(it, "data", "a"))) }
+}

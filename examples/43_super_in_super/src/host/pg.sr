@@ -1,0 +1,940 @@
+//! A client for PostgreSQL: version 3 of its protocol.
+//!
+//! Values travel as text both ways, so every type of the server works: those that Super has too (`bool`, numbers, bytes)
+//! are converted, and all others (numeric, dates, uuid, json, lists …) arrive as the exact text of PostgreSQL.
+
+use data.{sys_db_url}
+use der.{joined, NAME, Reader as Der, SEQUENCE}
+use md5.{md5}
+use pool.{borrowed, Client as Connected, closed, held_by, kept, pooled, put_back, Settings as Connecting, taken}
+use sha2.{base64, derived, hmac, sha256, sha384, sha512}
+use tls.{sys_tls_certificate}
+use wire.{Body, dialed, first_words, last_refusal, Link, lost, lowered, MAYBE_TLS, mistaken, NO_TLS, number_of}
+use wire.{ONLY_TLS, Refusal, refused, SHORT, stays_here, tls_mode, trusted_in, words_of}
+use words.{from_letters, high_first, is_same, LETTERS}
+
+DRIVER = "pg"
+
+/// The largest message that a server may send.
+MOST_BYTES = 1 << 30
+
+/// Parts of a large text that is copied into a table.
+PART = 65536
+
+// --- what the url says ---
+
+Settings: Connecting = {
+    server: str
+    port: i64
+    user: str
+    password: str
+    database: str
+    tls: i64 = MAYBE_TLS
+    trusted: str = ""
+    /// The login has to be bound to the session of TLS.
+    binds: bool = false
+    application: str = "super"
+    options: str = ""
+    connect_timeout: i64 = 10
+    pool_timeout: i64 = 30
+    statement_cache: i64 = 256
+
+    of(url: str) : Settings! {
+        u = sys_db_url(url, "postgres,postgresql") or err { fail mistaken(DRIVER, err) }
+        s = Settings{server: u.host, port: u.port == 0 ? 5432 : u.port, user: u.user, password: u.password, database: u.db}
+        for name in u.params.keys() { @s.set(name, u.params[name]) or err { fail mistaken(DRIVER, err) } }
+        if s.user == "" { s.user = host.sys_env_get("USER") or "postgres" }
+        if s.database == "" { s.database = s.user }
+        s
+    }
+
+    set(@self, name: str, text: str) : bool! {
+        when name {
+            "sslmode" => self.tls = tls_mode(text) or err { fail err }
+            "sslrootcert" => self.trusted = text
+            "application_name" => self.application = text
+            "options" => self.options = text
+            "connect_timeout" => {
+                seconds = number_of(name, text) or err { fail err }
+                self.connect_timeout = seconds > 0 ? seconds : 1
+            }
+            "pool_timeout" => self.pool_timeout = number_of(name, text) or err { fail err }
+            "statement_cache" => self.statement_cache = number_of(name, text) or err { fail err }
+            "user" => self.user = text
+            "password" => self.password = text
+            "dbname" => self.database = text
+            // Any other value needs no switch: the login is bound whenever the server offers that.
+            "channel_binding" => self.binds = text == "require"
+            else => fail "unknown url parameter `{name}`"
+        }
+        true
+    }
+
+    patience(self) : i64 => self.pool_timeout
+
+    connected(self) : Connected! {
+        link = linked(self) or err { fail err }
+        client = Client{link, cache_limit: self.statement_cache, patience: self.connect_timeout * 1000}
+        @client.log_in(self) or err {
+            @client.close()
+            fail err
+        }
+        @client.link.wait_at_most(0)
+        client
+    }
+}
+
+/// A connection, with TLS as far as the settings want it.
+linked(s: Settings) : Link! {
+    link = dialed(DRIVER, s.server, s.port, s.connect_timeout) or err { fail err }
+    if s.tls == NO_TLS { return link }
+    has_tls = @asks_for_tls(@link, s) or err {
+        @link.close()
+        ensure s.tls == MAYBE_TLS else {
+            fail lost(DRIVER, "{err} (sslmode=require verifies the certificate; pass sslrootcert=<file> for a private CA)")
+        }
+        // Nothing was promised, so it may go on without. The password never travels in the clear: see `log_in`.
+        return dialed(DRIVER, s.server, s.port, s.connect_timeout)
+    }
+    if !has_tls && s.tls == ONLY_TLS {
+        @link.close()
+        fail lost(DRIVER, "the server does not offer TLS and sslmode=require needs it")
+    }
+    link
+}
+
+asks_for_tls(@link: Link, s: Settings) : bool! {
+    @link.send(joined([high_first([8, 80877103], 4)])) or err { fail err }
+    @link.need(1) or err { fail err }
+    if host.sys_bytes_to_str(@link.take(1)) != "S" { return false }
+    trusted = trusted_in(s.trusted) or err { fail err }
+    @link.secure(trusted)
+}
+
+// --- messages ---
+
+Message = {
+    tag: str
+    body: Body
+}
+
+/// A message to the server.
+message(tag: str, parts: _) : _ {
+    body = joined(parts)
+    joined([tag, high_first([len(body) + 4], 4), body])
+}
+
+END = [0]
+NOTHING = [0, 0]
+
+/// What the server says about an error.
+refusal(body: Body) : Refusal? {
+    b = body
+    why = Refusal{}
+    while true {
+        kind = host.sys_chr(@b.number(1))
+        if b.is_short { return none }
+        if kind == "\u{0}" { return why }
+        text = @b.text()
+        when kind {
+            "C" => why.code = text
+            "M" => why.message = text
+            "D" => why.detail = text
+            "H" => why.hint = text
+            "n" => why.constraint = text
+            "t" => why.table = text
+            "c" => why.column = text
+            else => {}
+        }
+    }
+    none
+}
+
+// --- the login ---
+
+/// The certificate under the hash of its own signature, SHA-256 at least (RFC 5929). None if that has no such hash.
+binding_of(certificate: _) : _? {
+    all = Der.of(certificate)
+    parts = @all.take(SEQUENCE) or return none
+    @parts.take(SEQUENCE) or return none
+    algorithm = @parts.take(SEQUENCE) or return none
+    named = @algorithm.take(NAME) or return none
+    name = host.sys_hex_encode(named.bytes())
+    more = host.sys_hex_encode(algorithm.bytes())
+    is_rsa = host.sys_byte_slice(name, 0, 16) == "2a864886f70d0101"
+    is_curve = host.sys_byte_slice(name, 0, 12) == "2a8648ce3d04"
+    if !is_rsa && !is_curve { return none }
+    // RSASSA-PSS names its hash beside itself.
+    kind = host.sys_byte_slice(name, is_rsa ? 16 : 12, len(name))
+    has_512 = kind == "0d" || kind == "0304" || kind == "0a" && host.sys_byte_find(more, "608648016503040203", 0) >= 0
+    has_384 = kind == "0c" || kind == "0303" || kind == "0a" && host.sys_byte_find(more, "608648016503040202", 0) >= 0
+    has_384 ? sha384(certificate) : has_512 ? sha512(certificate) : sha256(certificate)
+}
+
+/// The client's half of SCRAM-SHA-256 (RFC 5802 and 7677).
++Scram = {
+    /// How the login is bound to TLS, and to what.
+    header: str
+    binding: _
+    nonce: str
+    /// What the server has to answer, once the password went into it.
+    expected: _? = none
+
+    of(nonce: str, binding: _?) : Scram {
+        Scram{header: binding == none ? "n,," : "p=tls-server-end-point,,", binding: binding or host.sys_bytes_new(0), nonce}
+    }
+
+    /// The user's name is known from the start of the session.
+    opening(self) : str => "n=,r={self.nonce}"
+    first(self) : str => self.header + self.opening()
+
+    answer(@self, password: str, challenge: str) : str! {
+        nonce = field(challenge, "r=") or { fail "SCRAM challenge has no r=" }
+        size = host.sys_byte_len(self.nonce)
+        is_longer = host.sys_byte_len(nonce) > size && host.sys_byte_slice(nonce, 0, size) == self.nonce
+        ensure is_longer else { fail "SCRAM: the server did not extend our nonce" }
+        coded = field(challenge, "s=") or { fail "SCRAM challenge has no s=" }
+        salt = from_base64(coded) or { fail "SCRAM: bad salt" }
+        count = field(challenge, "i=") or { fail "SCRAM challenge has no i=" }
+        rounds = number_of("i", count) or { fail "SCRAM: bad iteration count" }
+        ensure rounds >= 1 && rounds <= 10000000 else { fail "SCRAM: unreasonable iteration count" }
+        salted = derived(host.sys_io_array_to_bytes(password), salt, rounds, 32)
+        key = hmac(salted, host.sys_io_array_to_bytes("Client Key"))
+        bound = base64(joined([self.header, self.binding]))
+        bare = "c={bound},r={nonce}"
+        all = host.sys_io_array_to_bytes("{self.opening()},{challenge},{bare}")
+        signature = hmac(sha256(key), all)
+        for 0..32 { key[it] = key[it] ^ signature[it] }
+        self.expected = hmac(hmac(salted, host.sys_io_array_to_bytes("Server Key")), all)
+        "{bare},p={base64(key)}"
+    }
+
+    /// The server has to show that it knows the password too.
+    verify(self, last: str) : bool! {
+        expected = self.expected or { fail "SCRAM: the server skipped the password" }
+        coded = field(last, "v=") or { fail "SCRAM: no server signature" }
+        sent = from_base64(coded) or { fail "SCRAM: no server signature" }
+        ensure is_same(sent, expected) else { fail "SCRAM: the server's signature is wrong" }
+        true
+    }
+}
+
+/// The value behind `name` in a list with commas.
+field(text: str, name: str) : str? {
+    all = "," + text
+    at = host.sys_byte_find(all, "," + name, 0)
+    if at < 0 { return none }
+    from = at + 1 + len(name)
+    end = host.sys_byte_find(all, ",", from)
+    host.sys_byte_slice(all, from, end < 0 ? host.sys_byte_len(all) : end)
+}
+
+from_base64(text: str) : _? {
+    size = host.sys_byte_len(text)
+    while size > 0 && host.sys_byte_at(text, size - 1) == 61 { size -= 1 }
+    from_letters(host.sys_byte_slice(text, 0, size), LETTERS)
+}
+
+// --- values ---
+
+/// Is it a list, however its elements are stored?
+is_row(value: _) : bool => host.__kind(value) == "array"
+
+/// How the server reads a value, or none for NULL.
+encoded(value: _) : str?! {
+    when host.__kind(value) {
+        "none" => return none
+        "bool" => return value ? "t" : "f"
+        "i64" => return "{value}"
+        "f64" => return value != value ? "NaN" : value - value != 0.0 ? (value > 0.0 ? "Infinity" : "-Infinity") : "{value}"
+        "str" => {
+            ensure host.sys_byte_find(value, "\u{0}", 0) < 0 else {
+                fail "text cannot contain a zero byte; send bytes to a bytea column"
+            }
+            return value
+        }
+        "bytes" => return "\\x" + host.sys_hex_encode(value)
+        "array" => {
+            text = literal(value) or err { fail err }
+            return text
+        }
+        "map" => return host.sys_json_encode(value)
+        "struct" => return host.sys_json_encode(value)
+        "error" => fail "a parameter is an error value: {value}"
+        else => fail "cannot send {value}"
+    }
+    none
+}
+
+/// A list as PostgreSQL writes it.
+literal(list: _) : str! {
+    parts = []
+    for one in list {
+        if is_row(one) {
+            text = literal(one) or err { fail err }
+            @parts.push(text)
+            continue
+        }
+        text = encoded(one) or err { fail err }
+        @parts.push(text == none ? "NULL" : "\"" + replaced(replaced(text, "\\", "\\\\"), "\"", "\\\"") + "\"")
+    }
+    "\{" + parts.join(",") + "\}"
+}
+
+/// The text with `by` for every `mark`.
+replaced(text: str, mark: str, by: str) : str {
+    at = host.sys_byte_find(text, mark, 0)
+    if at < 0 { return text }
+    parts = []
+    from = 0
+    while at >= 0 {
+        @parts.push(host.sys_byte_slice(text, from, at))
+        from = at + 1
+        at = host.sys_byte_find(text, mark, from)
+    }
+    @parts.push(host.sys_byte_slice(text, from, host.sys_byte_len(text)))
+    parts.join(by)
+}
+
+/// Rows as COPY reads them.
+copy_text(rows: _) : str! {
+    lines = []
+    for row in is_row(rows) ? rows : [rows] {
+        ensure is_row(row) else { fail "copy_rows takes an array of arrays" }
+        cells = []
+        for row {
+            text = encoded(it) or err { fail err }
+            @cells.push(text == none ? "\\N" : replaced(replaced(replaced(replaced(text, "\\", "\\\\"), "\t", "\\t"), "\n", "\\n"), "\r", "\\r"))
+        }
+        @lines.push(cells.join("\t"))
+    }
+    @lines.push("")
+    lines.join("\n")
+}
+
+/// What stands between two places of `data`, by the number of its type.
+decoded(type: i64, data: _, from: i64, to: i64) : _ {
+    text = host.sys_bytes_to_str(host.sys_bytes_slice(data, from, to))
+    when type {
+        16 => return text == "t"
+        17 => {
+            if host.sys_byte_slice(text, 0, 2) == "\\x" {
+                raw = host.sys_hex_decode(host.sys_byte_slice(text, 2, to - from)) or return text
+                return raw
+            }
+        }
+        20 => return whole(text)
+        21 => return whole(text)
+        23 => return whole(text)
+        26 => return whole(text)
+        700 => return real(text)
+        701 => return real(text)
+        else => {}
+    }
+    text
+}
+
+/// The number that the text stands for, or the text.
+whole(text: str) : _ {
+    size = host.sys_byte_len(text)
+    from = host.sys_byte_at(text, 0) == 45 ? 1 : 0
+    if size == from || size - from > 19 { return text }
+    // Below zero there is one number more.
+    n = 0
+    for from..size {
+        digit = host.sys_byte_at(text, it) - 48
+        if digit < 0 || digit > 9 || n < (MIN + digit) / 10 { return text }
+        n = n * 10 - digit
+    }
+    if from == 0 && n == MIN { return text }
+    from == 1 ? n : 0 - n
+}
+
+MIN = 1 << 63
+
+real(text: str) : _ {
+    when text {
+        "NaN" => 0.0 / 0.0
+        "Infinity" => 1.0 / 0.0
+        "-Infinity" => -1.0 / 0.0
+        else => {
+            n = host.sys_parse_float(text)
+            n == none ? text : 1.0 * n
+        }
+    }
+}
+
+// --- statements ---
+
+/// Statements that change something for longer than they run, which their answer does not show: `set_config`, locks of
+/// the session and temporary tables.
+changes_session(sql: str) : bool {
+    text = lowered(sql)
+    for ["set_config", "advisory_lock", "pg_temp"] { if host.sys_byte_find(text, it, 0) >= 0 { return true } }
+    if host.sys_byte_find(text, "temp", 0) < 0 { return false }
+    words = first_words(text)
+    is_new = len(words) > 0 && words[0] == "create"
+    all = words_of(text, 0)
+    for word in all {
+        is_temporary = word == "temp" || word == "temporary"
+        if is_temporary && (is_new || index > 0 && all[index - 1] == "into") { return true }
+    }
+    false
+}
+
+/// All of `DISCARD ALL` but the prepared statements, which only this client uses.
+FORGET = "CLOSE ALL; SET SESSION AUTHORIZATION DEFAULT; RESET ALL; UNLISTEN *; SELECT pg_advisory_unlock_all(); DISCARD TEMP; DISCARD SEQUENCES"
+
+/// How many rows a statement changed, by the words of its answer such as `INSERT 0 3`.
+changed_rows(answer: str) : i64 {
+    for ["INSERT ", "UPDATE ", "DELETE ", "MERGE ", "COPY "] {
+        if host.sys_byte_slice(answer, 0, len(it)) == it {
+            words = words_of(answer, 0)
+            return number_of("", words[len(words) - 1]) or 0
+        }
+    }
+    0
+}
+
+/// What a statement gave.
+Found = {
+    names: [str] = []
+    types: [i64] = []
+    rows: _ = []
+    changed: i64 = 0
+    copied: _ = []
+}
+
+Statement = {
+    name: str
+    used: i64
+}
+
+Notice = {
+    channel: str
+    payload: str
+    pid: i64
+}
+
+/// Has this answer changed the session, and may it have prepared statements?
+CHANGES = {SET: false, LISTEN: false, PREPARE: true, LOAD: false, DO: true, CALL: true, "DECLARE CURSOR": false}
+
+Client: Connected = {
+    link: Link
+    /// `I` between transactions, `T` in one, and `E` in one that has failed.
+    status: str = "I"
+    settings: _ = {}
+    pid: i64 = 0
+    notices: [Notice] = []
+    /// The names that the server has for statements.
+    statements: _ = {}
+    cache_limit: i64
+    clock: i64 = 0
+    /// The server has read the last statement.
+    is_read: bool = false
+    /// Names that nobody needs any more; the server hears of them with the next statement.
+    stale: [str] = []
+    /// The session has settings, channels or locks that its next user must not get.
+    is_dirty: bool = false
+    /// The user may have prepared statements, too.
+    has_prepared: bool = false
+    /// How long a pool waits for the answer when it looks after the connection.
+    patience: i64
+
+    is_broken(self) : bool => self.link.is_broken
+
+    /// The next message, also of those that may come at any time.
+    message(@self) : Message! {
+        @self.link.need(5) or err { fail err }
+        head = Body{data: host.sys_bytes_slice(self.link.data, self.link.at, self.link.at + 5)}
+        tag = host.sys_chr(@head.number(1))
+        size = @head.number(4)
+        ensure size >= 4 && size <= MOST_BYTES else { fail @self.link.garbled("message length {size & 0xFFFF_FFFF}") }
+        @self.link.need(size + 1) or err { fail err }
+        @self.link.take(5)
+        m = Message{tag, body: Body{data: @self.link.take(size - 4)}}
+        if tag == "Z" { self.status = host.sys_byte_slice(m.body.rest(), 0, 1) }
+        m
+    }
+
+    /// Keeps what belongs to no statement.
+    keeps(@self, m: Message) : bool {
+        body = m.body
+        when m.tag {
+            "N" => return true
+            "S" => {
+                name = @body.text()
+                self.settings[name] = @body.text()
+                return true
+            }
+            "A" => {
+                pid = @body.number(4)
+                channel = @body.text()
+                @self.notices.push(Notice{channel, payload: @body.text(), pid})
+                return true
+            }
+            else => return false
+        }
+        false
+    }
+
+    answer(@self) : Message! {
+        while true {
+            m = @self.message() or err { fail err }
+            if !@self.keeps(m) { return m }
+        }
+        fail ""
+    }
+
+    /// The text for an error that the server sent.
+    refused(@self, body: Body) : str {
+        why = refusal(body)
+        why == none ? @self.link.garbled(SHORT) : refused(DRIVER, why)
+    }
+
+    log_in(@self, s: Settings) : bool! {
+        parts = [high_first([196608], 4)]
+        given = {user: s.user, database: s.database, application_name: s.application, client_encoding: "UTF8", options: s.options}
+        for name in ["user", "database", "application_name", "client_encoding", "options"] {
+            if given[name] != "" { parts = parts + [name, END, given[name], END] }
+        }
+        @self.link.send(message("", parts + [END])) or err { fail err }
+        @self.prove(s) or err { fail err }
+        while true {
+            m = @self.answer() or err { fail err }
+            when m.tag {
+                "K" => {
+                    body = m.body
+                    self.pid = @body.number(4)
+                }
+                "Z" => return true
+                "E" => fail @self.refused(m.body)
+                else => fail @self.link.garbled("unexpected `{m.tag}` at startup")
+            }
+        }
+        true
+    }
+
+    /// Answers what the server asks before it lets one in.
+    prove(@self, s: Settings) : bool! {
+        scram: Scram? = none
+        is_proven = false
+        while true {
+            m = @self.answer() or err { fail err }
+            if m.tag == "E" { fail @self.refused(m.body) }
+            ensure m.tag == "R" else { fail @self.link.garbled("unexpected `{m.tag}` during login") }
+            body = m.body
+            step = @body.number(4)
+            ensure !body.is_short else { fail @self.link.garbled(SHORT) }
+            ensure !s.binds || step != 3 && step != 5 else {
+                fail @self.link.garbled("the server asked for the password without channel binding")
+            }
+            answer = host.sys_bytes_new(0)
+            when step {
+                0 => {
+                    ensure !s.binds || scram != none else { fail @self.link.garbled("login accepted without channel binding") }
+                    ensure scram == none || is_proven else { fail @self.link.garbled("login accepted without the server proving itself") }
+                    return true
+                }
+                3 => {
+                    ensure self.link.is_secret || stays_here(self.link) else {
+                        fail @self.link.lost("refusing to send the password unencrypted; use sslmode=require")
+                    }
+                    answer = joined([s.password, END])
+                }
+                5 => {
+                    inner = host.sys_hex_encode(md5(host.sys_io_array_to_bytes(s.password + s.user)))
+                    salt = @body.take(4)
+                    ensure !body.is_short else { fail @self.link.garbled(SHORT) }
+                    answer = joined(["md5", host.sys_hex_encode(md5(joined([inner, salt]))), END])
+                }
+                10 => {
+                    offered = []
+                    while true {
+                        name = @body.text()
+                        if name == "" { break }
+                        @offered.push(name)
+                    }
+                    binding = none
+                    if self.link.is_secret && offered.any(it == "SCRAM-SHA-256-PLUS") {
+                        binding = binding_of(sys_tls_certificate(self.link.socket))
+                    }
+                    ensure !s.binds || binding != none else {
+                        fail @self.link.lost("channel_binding=require, but this connection cannot be bound to TLS")
+                    }
+                    way = binding == none ? "SCRAM-SHA-256" : "SCRAM-SHA-256-PLUS"
+                    ensure offered.any(it == way) else { fail @self.link.lost("no supported login method in {offered}") }
+                    opened = Scram.of(base64(host.sys_rand_bytes(18)), binding)
+                    scram = opened
+                    is_proven = false
+                    first = opened.first()
+                    answer = joined([way, END, high_first([len(first)], 4), first])
+                }
+                11 => {
+                    opened = scram or { fail @self.link.garbled("SCRAM out of order") }
+                    reply = @opened.answer(s.password, body.rest()) or err { fail @self.link.lost(err) }
+                    scram = opened
+                    answer = host.sys_io_array_to_bytes(reply)
+                }
+                12 => {
+                    opened = scram or { fail @self.link.garbled("SCRAM out of order") }
+                    opened.verify(body.rest()) or err { fail @self.link.lost(err) }
+                    is_proven = true
+                    continue
+                }
+                else => fail @self.link.lost("login method {step} is not supported")
+            }
+            @self.link.send(message("p", [answer])) or err { fail err }
+        }
+        true
+    }
+
+    /// Reads all that a statement gives. An error of the server counts when it is ready again, so the session goes on.
+    /// `source` is what COPY reads, or none.
+    results(@self, is_extended: bool, source: _) : Found! {
+        found = Found{}
+        why: Refusal? = none
+        is_given = false
+        // Whatever fails here, the rest would be taken for the answer to the next statement.
+        while true {
+            m = @self.answer() or err {
+                self.link.is_broken = true
+                // The server says why before it hangs up; that is better than "connection closed".
+                if why != none { fail @self.link.lost("{why.code}: {why.message}") }
+                fail err
+            }
+            body = m.body
+            when m.tag {
+                "D" => {
+                    row = []
+                    for i in 0..@body.number(2) {
+                        size = @body.number(4)
+                        if size < 0 {
+                            @row.push(none)
+                        } else {
+                            from = body.at
+                            if size > len(body.data) - from { body.is_short = true }
+                            if body.is_short { break }
+                            body.at = from + size
+                            @row.push(decoded(i < len(found.types) ? found.types[i] : 0, body.data, from, body.at))
+                        }
+                    }
+                    if len(row) != len(found.names) && !body.is_short {
+                        fail @self.link.garbled("a row with {len(row)} values for {len(found.names)} columns")
+                    }
+                    @found.rows.push(row)
+                }
+                "T" => {
+                    found.names = []
+                    found.types = []
+                    found.rows = []
+                    for 0..@body.number(2) {
+                        if body.is_short { break }
+                        @found.names.push(@body.text())
+                        @body.take(6)
+                        @found.types.push(@body.number(4))
+                        @body.take(8)
+                    }
+                }
+                "C" => {
+                    answer = @body.text()
+                    if CHANGES.has(answer) {
+                        self.is_dirty = true
+                        if CHANGES[answer] { self.has_prepared = true }
+                    }
+                    found.changed += changed_rows(answer)
+                }
+                "G" => {
+                    if source != none && !is_given {
+                        is_given = true
+                        @self.give(source) or err { fail err }
+                    } else {
+                        refusal = message("f", ["use copy_in for COPY … FROM STDIN", END])
+                        // Copying took the `Sync` that came with the statement.
+                        @self.link.send(joined([refusal, is_extended ? message("S", []) : ""])) or err { fail err }
+                    }
+                }
+                "d" => @found.copied.push(body.data)
+                "E" => if why == none {
+                    why = refusal(body)
+                    if why == none { body.is_short = true }
+                }
+                "Z" => {
+                    if why != none { fail refused(DRIVER, why) }
+                    return found
+                }
+                "1" => self.is_read = true
+                "2" => {}
+                "3" => {}
+                "n" => {}
+                "I" => {}
+                "t" => {}
+                "s" => {}
+                "H" => {}
+                "c" => {}
+                else => fail @self.link.garbled("unexpected `{m.tag}`")
+            }
+            if body.is_short { fail @self.link.garbled(SHORT) }
+        }
+        found
+    }
+
+    /// Sends what COPY reads.
+    give(@self, source: _) : bool! {
+        data = host.sys_io_array_to_bytes(source)
+        at = 0
+        while at < len(data) {
+            @self.link.send(message("d", [host.sys_bytes_slice(data, at, at + PART)])) or err { fail err }
+            at += PART
+        }
+        @self.link.send(message("c", []))
+    }
+
+    /// Statements with `;` between them and without parameters. Gives what the last one gave.
+    simple(@self, sql: str, source: _) : Found! {
+        ensure host.sys_byte_find(sql, "\u{0}", 0) < 0 else { fail mistaken(DRIVER, "SQL cannot contain a zero byte") }
+        if changes_session(sql) { self.is_dirty = true }
+        @self.link.send(message("Q", [sql, END])) or err { fail err }
+        @self.results(false, source)
+    }
+
+    query(@self, sql: str, params: _) : Found! {
+        texts: [str?] = []
+        for params == none ? [] : is_row(params) ? params : [params] {
+            text = encoded(it) or err { fail mistaken(DRIVER, err) }
+            @texts.push(text)
+        }
+        ensure host.sys_byte_find(sql, "\u{0}", 0) < 0 else { fail mistaken(DRIVER, "SQL cannot contain a zero byte") }
+        ensure len(texts) <= 65535 else { fail mistaken(DRIVER, "a statement takes at most 65535 parameters") }
+        if changes_session(sql) { self.is_dirty = true }
+        @self.extended(sql, texts) or err {
+            // The table has changed under the plan, or something between gave us another server. Nothing has run yet
+            // outside of a transaction, so it can be prepared again.
+            code = last_refusal(DRIVER).code
+            is_stale = code == "26000" || code == "0A000" && host.sys_byte_find(err, "cached plan", 0) >= 0
+            ensure is_stale && self.status == "I" && !self.link.is_broken else { fail err }
+            old = self.statements[sql]
+            if old != none { @self.stale.push(old.name) }
+            @self.statements.remove(sql)
+            @self.extended(sql, texts)
+        }
+    }
+
+    /// Prepares the statement at its first use, and runs it, with one wait for the server.
+    extended(@self, sql: str, texts: [str?]) : Found! {
+        self.clock += 1
+        known = self.statements[sql]
+        name = known != none ? known.name : self.cache_limit == 0 ? "" : "s{self.clock}"
+        parts = []
+        if known != none {
+            self.statements[sql] = Statement{name, used: self.clock}
+        } else {
+            if len(self.statements) >= self.cache_limit { @self.forget_oldest() }
+            for self.stale { @parts.push(message("C", ["S", it, END])) }
+            self.stale = []
+            @parts.push(message("P", [name, END, sql, END, NOTHING]))
+        }
+        values = [END, name, END, NOTHING, high_first([len(texts)], 2)]
+        for texts {
+            if it == none {
+                @values.push(high_first([-1], 4))
+            } else {
+                @values.push(high_first([host.sys_byte_len(it)], 4))
+                @values.push(it)
+            }
+        }
+        @values.push(NOTHING)
+        parts = parts + [message("B", values), message("D", ["P", END]), message("E", [END, high_first([0], 4)]), message("S", [])]
+        self.is_read = false
+        @self.link.send(joined(parts)) or err { fail err }
+        found = @self.results(true, none) or err {
+            @self.keep(known == none, sql, name)
+            fail err
+        }
+        @self.keep(known == none, sql, name)
+        found
+    }
+
+    /// The server keeps what it has read, also when running it failed.
+    keep(@self, is_new: bool, sql: str, name: str) {
+        if is_new && self.is_read && name != "" { self.statements[sql] = Statement{name, used: self.clock} }
+        none
+    }
+
+    forget_oldest(@self) {
+        oldest = ""
+        used = self.clock + 1
+        for sql in self.statements.keys() {
+            if self.statements[sql].used < used {
+                used = self.statements[sql].used
+                oldest = sql
+            }
+        }
+        if used <= self.clock {
+            @self.stale.push(self.statements[oldest].name)
+            @self.statements.remove(oldest)
+        }
+        none
+    }
+
+    /// The next message for a channel, or none after so many milliseconds.
+    notice(@self, wait: i64) : Notice?! {
+        end = host.sys_mono_ns() + (wait < 0 ? 0 : wait) * 1000000
+        while len(self.notices) == 0 {
+            left = (end - host.sys_mono_ns() + 999999) / 1000000
+            if left <= 0 { return none }
+            @self.link.wait_at_most(left)
+            m = @self.message() or err {
+                @self.link.wait_at_most(0)
+                if self.link.is_broken { fail err }
+                continue
+            }
+            @self.link.wait_at_most(0)
+            @self.keeps(m)
+        }
+        first = self.notices[0]
+        self.notices = self.notices[1..len(self.notices)]
+        first
+    }
+
+    /// A quick look at a connection that nobody has used for so many seconds.
+    is_alive(@self, seconds: i64) : bool {
+        // Something on the way may have dropped a connection after a long time, without a word.
+        if seconds < 30 && !self.link.has_news() { return true }
+        @self.link.wait_at_most(self.patience)
+        @self.simple("", none) or { return false }
+        @self.link.wait_at_most(0)
+        true
+    }
+
+    /// Takes back what the last user has left behind. `was_held` is for one who had the session for any number of
+    /// statements.
+    reset(@self, was_held: bool) : bool! {
+        if self.status == "I" && !self.is_dirty && !was_held { return true }
+        @self.link.wait_at_most(self.patience)
+        if self.status != "I" { @self.simple("ROLLBACK", none) or err { fail err } }
+        if self.is_dirty || was_held {
+            // Servers that speak this protocol without knowing all of that get the short form.
+            is_done = !self.has_prepared && (@self.simple(FORGET, none) or none) != none
+            if !is_done {
+                @self.simple("DISCARD ALL", none) or err { fail err }
+                self.statements = {}
+                self.stale = []
+            }
+            self.notices = []
+            self.is_dirty = false
+            self.has_prepared = false
+        }
+        @self.link.wait_at_most(0)
+        true
+    }
+
+    close(@self) {
+        if !self.link.is_broken { @self.link.send(message("X", [])) or false }
+        @self.link.close()
+        none
+    }
+}
+
+// --- functions of the host ---
+
++sys_pg_connect(url: str) : _! {
+    settings = Settings.of(url) or err { fail err }
+    client = settings.connected() or err { fail err }
+    kept(DRIVER, client, 0)
+}
+
++sys_pg_pool(url: str, size: i64) : _! {
+    settings = Settings.of(url) or err { fail err }
+    pooled(DRIVER, settings, size)
+}
+
+/// A connection of the pool for one user, for transactions and channels.
++sys_pg_acquire(pool: i64, patience: i64) : _! => borrowed(DRIVER, pool, patience)
+
++sys_pg_close(id: i64) : bool => closed(DRIVER, id)
+
+/// Runs one statement on the connection behind `id`.
+run(id: i64, sql: str, params: _, is_simple: bool) : Found! {
+    held = held_by(DRIVER, id) or err { fail err }
+    client: Client = taken(held, -1) or err { fail err }
+    found = (is_simple ? @client.simple(sql, params) : @client.query(sql, params)) or err {
+        put_back(held, client, false)
+        fail err
+    }
+    put_back(held, client, false)
+    found
+}
+
++sys_pg_query(id: i64, sql: str, params: _) : _! {
+    found = run(id, sql, params, false) or err { fail err }
+    rows = []
+    for row in found.rows {
+        named = {}
+        for row { named[found.names[index]] = it }
+        @rows.push(named)
+    }
+    rows
+}
+
++sys_pg_table(id: i64, sql: str, params: _) : _! {
+    found = run(id, sql, params, false) or err { fail err }
+    {cols: found.names, rows: found.rows, affected: found.changed, last_id: 0}
+}
+
++sys_pg_run(id: i64, sql: str, params: _) : _! {
+    found = run(id, sql, params, false) or err { fail err }
+    found.changed
+}
+
++sys_pg_exec(id: i64, sql: str) : _! {
+    found = run(id, sql, none, true) or err { fail err }
+    found.changed
+}
+
++sys_pg_copy_in(id: i64, sql: str, data: _) : _! {
+    found = run(id, sql, host.sys_io_array_to_bytes(data), true) or err { fail err }
+    found.changed
+}
+
+/// `rows` is a list of lists.
++sys_pg_copy_rows(id: i64, sql: str, rows: _) : _! {
+    text = copy_text(rows) or err { fail mistaken(DRIVER, err) }
+    found = run(id, sql, host.sys_io_array_to_bytes(text), true) or err { fail err }
+    found.changed
+}
+
++sys_pg_copy_out(id: i64, sql: str) : _! {
+    found = run(id, sql, none, true) or err { fail err }
+    joined(found.copied)
+}
+
+/// All messages that are there, once one is; none of them after so many milliseconds.
++sys_pg_wait_notify(id: i64, wait: i64) : _! {
+    held = held_by(DRIVER, id) or err { fail err }
+    client: Client = taken(held, -1) or err { fail err }
+    all = []
+    left = wait
+    while true {
+        one = @client.notice(left) or err {
+            put_back(held, client, false)
+            fail err
+        }
+        if one == none { break }
+        @all.push({channel: one.channel, payload: one.payload, pid: one.pid})
+        left = 0
+    }
+    put_back(held, client, false)
+    all
+}
+
++sys_pg_status(id: i64) : _! {
+    held = held_by(DRIVER, id) or err { fail err }
+    client: Client = taken(held, -1) or err { fail err }
+    tx = client.status == "T" ? "active" : client.status == "E" ? "failed" : "idle"
+    found = {tx, tls: client.link.is_secret, pid: client.pid, version: client.settings["server_version"] or ""}
+    put_back(held, client, false)
+    found
+}
+
++sys_pg_last_error() : _ => last_refusal(DRIVER)

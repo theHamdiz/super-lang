@@ -1,0 +1,494 @@
+//! Tests with parameters: `test "…" (xs: [i64], user: User) { … }`. Such a test becomes a call of `__check` in
+//! `diag/cases.sr`, which runs the block with many values, and this writes the functions that make them:
+//!
+//!     __made_0(from: T_8) : T_9 {
+//!         by = from
+//!         a0 = __any_0(@by)
+//!         a1 = __any_T_3(@by)
+//!         T_9{values: T_10{xs: a0, user: a1}, by}
+//!     }
+//!
+//! `T_3` is the type with the number 3; 8 and 9 are `Choices` and `Made` of that module, and 10 has the parameters
+//! as its fields.
+
+use std.core.str.{ends_with, to_i64}
+use decoders.{Moved, RANGES}
+use lexer
+use parser
+use program
+use rewrite
+use routes.{Making}
+use token
+use tree
+
+/// How often a type with a condition is tried before the test gives up.
+ATTEMPTS = 600
+
+/// A type as the makers see it.
+Shape = {
+    Plain(name: str)
+    List(item: Shape)
+    Map(value: Shape)
+    Optional(inner: Shape)
+    /// A type of the program, and what stands for its parameters.
+    Own(id: i64, args: _)
+    Conditional(id: i64)
+    /// Nobody can make a value of it.
+    Closed(text: str)
+}
+
+/// The program with calls of `__check` in place of its tests with parameters. `of_tests` are the units whose tests
+/// are only checked.
++with_cases(program: Program, of_tests: _) : Program {
+    if !program.has_cases() { return program }
+    library = -1
+    for program.units { if ends_with(it.path, CASES) && program.is_library(index) { library = index } }
+    work = Trying{program, library}
+    for id in 0..len(program.functions) {
+        item = program.functions[id].item
+        if item.cases <= 0 { continue }
+        when item.body {
+            Body.Steps { block } => {
+                block = @work.of_test(program.functions[id].unit, item.docs, block, item.cases)
+                work.program.functions[id].item.body = Body.Steps(block)
+                work.program.functions[id].item.docs = ""
+            }
+            else => {}
+        }
+    }
+    for unit in of_tests {
+        for at in 0..len(program.units[unit].tree.items) {
+            when program.units[unit].tree.items[at] {
+                Item.Test { item: case } => {
+                    if case.cases == 0 { continue }
+                    next = case
+                    next.cases = 0
+                    next.body = @work.of_test(unit, case.name, case.body, case.cases)
+                    work.program.units[unit].tree.items[at] = Item.Test(next)
+                }
+                else => {}
+            }
+        }
+    }
+    work.program
+}
+
+Trying = {
+    program: Program
+    /// The file `diag/cases.sr`, or -1.
+    library: i64
+    count: i64 = 0
+    /// How many types lie within each other at least, by the number of the type.
+    heights: _ = {}
+
+    of_test(@self, unit: i64, name: str, block: Block, params: i64) : Block {
+        nothing = Block{stmts: [], lo: block.lo, hi: block.hi}
+        if self.library < 0 {
+            @self.program.report(unit, block.lo, block.hi, "a test with parameters needs the standard library")
+            return nothing
+        }
+        if len(self.heights) == 0 { self.heights = heights_of(self.program) }
+        maker = "__made_{self.count}"
+        writer = Writer{program: self.program, unit, library: self.library, heights: self.heights, first: self.count}
+        self.count += 1
+        cases = self.program.units[self.library].scope
+        choices, made = type_in(cases, "Choices"), type_in(cases, "Made")
+        writer.choices = choices
+        body = ""
+        fields = []
+        types = []
+        moved = Moved{offset: self.program.marks + 1, highest: self.program.marks}
+        for stmt in block.stmts.take(params) {
+            param = binding_of(stmt) or continue
+            value = @writer.any(@writer.shape(unit, param.type or no_type(), {}), param)
+            body += "  a{len(fields)} = {value}\n"
+            @fields.push("{param.name}: a{len(fields)}")
+            type = @moved.type(param.type or no_type())
+            @types.push(FieldType{private: false, name: param.name, type, default: none, lo: param.lo, hi: param.hi})
+        }
+        writer.program.marks = moved.highest
+        @writer.whole(block)
+        self.program = writer.program
+        if writer.is_wrong { return nothing }
+        values = len(self.program.types)
+        @self.program.types.push(TypeEntry{
+            unit, name: "Values", is_sum: false, fields: types, cases: [], traits: [], trait_types: [], generics: [], members: []
+            key: "T_{values}", lo: block.lo, hi: block.lo
+        })
+        given = fields.join(", ")
+        out = writer.out + "{maker}(from: T_{choices}) : T_{made} \{\n  by = from\n{body}  T_{made}\{values: T_{values}\{{given}}, by}\n}\n"
+        scope = self.program.units[unit].scope
+        scope["T_{made}"] = Meaning.Type(made)
+        scope["T_{choices}"] = Meaning.Type(choices)
+        scope["T_{values}"] = Meaning.Type(values)
+        self.program.units[unit].scope = scope
+        @self.add(unit, out)
+        @self.called(unit, name, maker, "T_{values}", block, params)
+    }
+
+    /// Adds the functions in `text` to the file `unit`.
+    add(@self, unit: i64, text: str) {
+        self.program.marks += 1
+        mark = self.program.marks
+        tokens = scan(text).tokens
+        for 0..len(tokens) {
+            tokens[it].lo = marked_place(tokens[it].lo, mark)
+            tokens[it].hi = marked_place(tokens[it].hi, mark)
+        }
+        read = functions_from(text, tokens, mark)
+        self.program.marks = read.marks
+        for item in read.found {
+            self.program.units[unit].scope[item.name] = Meaning.Functions([len(self.program.functions)])
+            @self.program.functions.push(FunctionEntry{unit, owner: -1, item})
+        }
+    }
+
+    /// `__check("name", __made_0, |__values: T_10| { xs: [i64] = __values.xs … true })`
+    called(@self, unit: i64, name: str, maker: str, type: str, block: Block, params: i64) : Block {
+        make = Making{lo: block.lo, hi: block.hi, marks: self.program.marks}
+        stmts = []
+        for stmt in block.stmts.take(params) {
+            param = binding_of(stmt) or continue
+            values = @make.of(ExprKind.Name("__values"))
+            param.value = @make.of(ExprKind.Field(values, param.name))
+            next = stmt
+            next.kind = StmtKind.Bind(param)
+            @stmts.push(next)
+        }
+        leaves = Leaves{}
+        for block.stmts.skip(params) { @stmts.extend(@leaves.stmt(it)) }
+        yes = @make.of(ExprKind.Bool(true))
+        @stmts.push(Stmt{kind: StmtKind.Value(yes), lo: yes.lo, hi: yes.hi})
+        place = @make.place()
+        of = TypeExpr{kind: TypeKind.Named(type), lo: place, hi: place}
+        param = Param{changes: false, comptime: false, name: "__values", type: of, lo: place, hi: place}
+        place = @make.place()
+        result = TypeExpr{kind: TypeKind.Named("bool"), lo: place, hi: place}
+        steps = Block{stmts, lo: block.lo, hi: block.hi}
+        lambda = @make.of(ExprKind.Lambda([param], result, Body.Steps(steps)))
+        checks = with_home("__check", self.library)
+        _ = @self.program.bring(checks, unit)
+        callee, text, made = @make.of(ExprKind.Name(checks)), @make.of(ExprKind.Text(escaped(name))), @make.of(ExprKind.Name(maker))
+        found = @make.block(@make.of(ExprKind.Call(callee, [text, made, lambda], false)))
+        self.program.marks = make.marks
+        found
+    }
+}
+
+/// Writes the makers for one test.
+Writer = {
+    program: Program
+    /// The file of the test, which gets them.
+    unit: i64
+    library: i64
+    heights: _
+    /// The number of the test, which is in the names of the makers.
+    first: i64
+    choices: i64 = -1
+    out: str = ""
+    /// The name of the maker of each type, by its text, and the types whose maker is not written yet.
+    names: _ = {}
+    todo: _ = []
+    is_wrong: bool = false
+
+    line(@self, text: str) { self.out += text + NL }
+
+    whole(@self, at: Block) {
+        while len(self.todo) > 0 {
+            shape = @self.todo.pop() or break
+            @self.maker(shape, at)
+        }
+    }
+
+    /// What the type `type` in the file `unit` is, where `given` has what stands for the parameters.
+    shape(@self, unit: i64, type: TypeExpr, given: _) : Shape {
+        when type.kind {
+            TypeKind.Named { name } => given[name] or @self.named(unit, name, [], type)
+            TypeKind.Path { names } => @self.named(unit, names.join("."), [], type)
+            TypeKind.Apply { name, args } => {
+                found = []
+                for args { @found.push(@self.shape(unit, it, given)) }
+                @self.named(unit, name, found, type)
+            }
+            TypeKind.Optional { inner } => Shape.Optional(@self.shape(unit, inner, given))
+            TypeKind.List { item } => Shape.List(@self.shape(unit, item, given))
+            TypeKind.Map { key, value } => {
+                if key.text() != "str" { return Shape.Closed(type.text()) }
+                Shape.Map(@self.shape(unit, value, given))
+            }
+            else => Shape.Closed(type.text())
+        }
+    }
+
+    named(@self, unit: i64, name: str, args: _, type: TypeExpr) : Shape {
+        when self.program.named(unit, name) {
+            Meaning.Type { id } => {
+                self.program.units[self.unit].scope["T_{id}"] = Meaning.Type(id)
+                Shape.Own(id, args)
+            }
+            Meaning.Conditional { id } => {
+                self.program.units[self.unit].scope["C_{id}"] = Meaning.Conditional(id)
+                Shape.Conditional(id)
+            }
+            else => PLAIN.contains(name) || RANGES.has(name) ? Shape.Plain(name) : Shape.Closed(type.text())
+        }
+    }
+
+    wrong(@self, lo: i64, hi: i64, message: str) {
+        self.is_wrong = true
+        @self.program.report(self.unit, lo, hi, message)
+    }
+
+    /// Code that makes such a value out of `by`.
+    any(@self, shape: Shape, at: _) : str {
+        when shape {
+            Shape.Plain { name } => { return plain(name) }
+            Shape.Closed { text } => {
+                @self.wrong(at.lo, at.hi, "a test cannot make values of the type `{unmarked_text(text)}`")
+                return "none"
+            }
+            else => {}
+        }
+        text = spelled(shape)
+        name = self.names[text] or ""
+        if name == "" {
+            name = "__any_{self.first}_{len(self.names)}"
+            self.names[text] = name
+            @self.todo.push(shape)
+        }
+        "{name}(@by)"
+    }
+
+    maker(@self, shape: Shape, at: Block) {
+        text = spelled(shape)
+        lines = when shape {
+            Shape.List { item } => {
+                value = @self.any(item, at)
+                "  out: {text} = []\n  while @by.more() \{\n    a = {value}\n    @out.push(a)\n  }\n  out"
+            }
+            Shape.Map { value: of } => {
+                value = @self.any(of, at)
+                "  out: {text} = \{}\n  while @by.more() \{\n    key = @by.text()\n    a = {value}\n    out[key] = a\n  }\n  out"
+            }
+            Shape.Optional { inner } => {
+                value = @self.any(inner, at)
+                "  if !@by.more() \{ return none }\n  {value}"
+            }
+            Shape.Conditional { id } => @self.conditional(id, at)
+            Shape.Own { id, args } => @self.own(id, args, at)
+            else => ""
+        }
+        @self.line("{self.names[text]}(@by: T_{self.choices}) : {text} \{\n{lines}\n}")
+    }
+
+    own(@self, id: i64, args: _, at: Block) : str {
+        entry = self.program.types[id]
+        name = spelled(Shape.Own(id, args))
+        // The type knows best.
+        for self.program.methods_of(id, "any") { if self.makes_itself(it) { return "  T_{id}.any(@by)" } }
+        given = {}
+        for entry.generics { if index < len(args) { given[it.name] = args[index] } }
+        lines = ["  @by.__enter()"]
+        fields = []
+        if !entry.is_sum {
+            for field in entry.fields {
+                if field.private && entry.unit != self.unit {
+                    @self.wrong(at.lo, at.hi, "a test cannot make values of the type `{entry.name}`: its field `{field.name}` is file-private")
+                    return ""
+                }
+                value = @self.any(@self.shape(entry.unit, field.type, given), at)
+                @lines.push("  a{len(fields)} = {value}")
+                @fields.push("{field.name}: a{len(fields)}")
+            }
+            given_fields = fields.join(", ")
+            @lines.push("  @by.__leave()\n  {name}\{{given_fields}}")
+            return lines.join(NL)
+        }
+        simplest, height = -1, 0
+        for case in entry.cases {
+            own = height_of(self.program, entry.unit, case.fields.map(it[1]), self.heights)
+            if own != none && (simplest < 0 || own < height) { simplest, height = index, own }
+        }
+        if simplest < 0 {
+            @self.wrong(at.lo, at.hi, "a test cannot make values of the type `{entry.name}`: every case of it holds another one")
+            return ""
+        }
+        lines = ["  picked = @by.__case({len(entry.cases)}, {simplest})\n  @by.__enter()"]
+        for case in entry.cases {
+            @lines.push("  if picked == {index} \{")
+            values = []
+            for field in case.fields {
+                value = @self.any(@self.shape(entry.unit, field[1], given), at)
+                @lines.push("    a{len(values)} = {value}")
+                @values.push("a{len(values)}")
+            }
+            of = len(values) == 0 ? "" : "(" + values.join(", ") + ")"
+            @lines.push("    @by.__leave()\n    return {name}.{case.name}{of}\n  }")
+        }
+        @lines.push("  panic \"there is no such case\"")
+        lines.join(NL)
+    }
+
+    /// Is the method `id` one like `any(@by: Choices) : T`?
+    makes_itself(self, id: i64) : bool {
+        entry = self.program.functions[id]
+        params = entry.item.params
+        if len(params) != 1 || !params[0].changes { return false }
+        when self.program.named(entry.unit, params[0].type.text()) {
+            Meaning.Type { id: of } => of == self.choices
+            else => false
+        }
+    }
+
+    /// Tries values until one meets the condition: the numbers in that are good places to look at.
+    conditional(@self, id: i64, at: Block) : str {
+        entry = self.program.conditionals[id]
+        base = @self.shape(entry.unit, entry.item.base, {})
+        value = ""
+        when base {
+            Shape.Plain { name } => {
+                if name == "str" {
+                    value = "@by.__near_text(attempt)"
+                } else if RANGES.has(name) || ["i64", "i128", "u128"].contains(name) {
+                    search = Numbers{}
+                    _ = @search.expr(entry.item.condition)
+                    marks = search.found.keys().map(to_i64(it) or 0).sorted().join(", ")
+                    value = "@by.__near(attempt, [{marks}], {limits(name)})"
+                }
+            }
+            else => {}
+        }
+        if value == "" { value = @self.any(base, at) }
+        "  for attempt in 0..{ATTEMPTS} \{\n    a = {value}\n    return C_{id}.of(a) or err \{ continue }\n  }\n  panic \"no value for `{entry.item.name}` was found: give the parameter a struct that has a function `any(@by: Choices)`\""
+    }
+}
+
+PLAIN = ["i64", "i128", "u128", "f64", "f32", "bool", "str", "duration"]
+
+plain(name: str) : str {
+    when name {
+        "i64" | "i128" => "@by.int()"
+        "f64" => "@by.float()"
+        "f32" => "@by.int(-8000000, 8000000) / 8.0"
+        "bool" => "@by.flag()"
+        "str" => "@by.text()"
+        "duration" => "@by.time()"
+        else => "@by.int({limits(name)})"
+    }
+}
+
+limits(name: str) : str {
+    range = RANGES[name == "u128" ? "u64" : name]
+    range == none ? "(-9223372036854775807 - 1), 9223372036854775807" : "{range[0]}, {range[1]}"
+}
+
+/// The type in the generated text.
+spelled(shape: Shape) : str {
+    when shape {
+        Shape.Plain { name } => name
+        Shape.List { item } => "[" + spelled(item) + "]"
+        Shape.Map { value } => "\{str: " + spelled(value) + "}"
+        Shape.Optional { inner } => spelled(inner) + "?"
+        Shape.Own { id, args } => len(args) == 0 ? "T_{id}" : "T_{id}[" + args.map(spelled(it)).join(", ") + "]"
+        Shape.Conditional { id } => "C_{id}"
+        Shape.Closed { text } => text
+    }
+}
+
+type_in(scope: _, name: str) : i64 {
+    when scope[name] {
+        Meaning.Type { id } => id
+        else => -1
+    }
+}
+
+no_type() : TypeExpr => TypeExpr{kind: TypeKind.Named("_"), lo: 0, hi: 0}
+
+binding_of(stmt: Stmt) : Binding? {
+    when stmt.kind {
+        StmtKind.Bind { binding } => binding
+        else => none
+    }
+}
+
+/// How many types lie within each other at least, for the types that may hold themselves.
+heights_of(program: Program) : _ {
+    known = {}
+    is_done = false
+    while !is_done {
+        is_done = true
+        for entry in program.types {
+            if known.has("{index}") { continue }
+            height = none
+            if entry.is_sum {
+                for case in entry.cases {
+                    own = height_of(program, entry.unit, case.fields.map(it[1]), known)
+                    if own != none && (height == none || own < height) { height = own }
+                }
+            } else {
+                height = height_of(program, entry.unit, entry.fields.map(it.type), known)
+            }
+            if height != none {
+                known["{index}"] = height + 1
+                is_done = false
+            }
+        }
+    }
+    known
+}
+
+/// The largest height of these types, or none if that is not known yet. A list may be empty, and an optional `none`.
+height_of(program: Program, unit: i64, types: _, known: _) : i64? {
+    most = 0
+    for type in types {
+        name = when type.kind {
+            TypeKind.Named { name } => name
+            TypeKind.Path { names } => names.join(".")
+            TypeKind.Apply { name, args: _ } => name
+            else => ""
+        }
+        when program.named(unit, name) {
+            Meaning.Type { id } => {
+                height = known["{id}"] or return none
+                if height > most { most = height }
+            }
+            else => {}
+        }
+    }
+    most
+}
+
+/// The whole numbers in a condition.
+Numbers: Rewrite = {
+    found: _ = {}
+
+    expr(@self, expr: Expr) : Expr {
+        when expr.kind {
+            ExprKind.Int { value } => { self.found["{value}"] = true }
+            else => {}
+        }
+        @self.inside(expr)
+    }
+}
+
+/// `return` in a test says that the case is of no use to it.
+Leaves: Rewrite = {
+    stmt(@self, stmt: Stmt) : _ {
+        next = @self.within(stmt)
+        when next.kind {
+            StmtKind.Return { value: _ } => {
+                next.kind = StmtKind.Return(Expr{kind: ExprKind.Bool(false), lo: next.lo, hi: next.hi})
+            }
+            else => {}
+        }
+        [next]
+    }
+
+    expr(@self, expr: Expr) : Expr {
+        when expr.kind {
+            // A function in the test has returns of its own.
+            ExprKind.Lambda { params: _, result: _, body: _ } => expr
+            else => @self.inside(expr)
+        }
+    }
+}

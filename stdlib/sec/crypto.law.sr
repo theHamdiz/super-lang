@@ -1,0 +1,176 @@
+//! Laws for `std.sec.crypto`: published vectors, agreement with versions written in Super, and
+//! that every seal, signature, record and code is good for exactly what it was made for.
+
+use std.sec.otp
+use std.sec.sha2
+
+/// Hex text of `n` bytes that depend on `seed`.
+law_hex(seed: str, n: i64) : str => sha512_hex(seed)[0..(2 * n)]
+
+/// `hex` with one bit of the digit at `at` changed.
+law_flip(hex: str, at: i64) : str {
+    n = host.sys_str_len(hex)
+    k = (at & 0xFFFF_FFFF) % n
+    v = host.sys_str_find("0123456789abcdef", hex[k])
+    hex[0..k] + "0123456789abcdef"[v ^ (1 << (at & 3))] + hex[(k + 1)..n]
+}
+
+#law("sealed text opens with its key and nonce, and with no digit changed")
+crypto_aead(seed: str, text: str, at: i64) {
+    key = law_hex(seed, 32)
+    nonce = law_hex(seed + "n", 12)
+    blob = aead_encrypt(key, nonce, text) or ""
+    #assert(host.sys_str_len(blob) == 2 * (host.sys_byte_len(text) + 16))
+    #assert((aead_decrypt(key, nonce, blob) or "failed!") == text)
+    #assert((aead_decrypt(key, nonce, law_flip(blob, at)) or "failed!") == "failed!")
+    #assert((aead_decrypt(law_flip(key, at), nonce, blob) or "failed!") == "failed!")
+    #assert((aead_decrypt(key, law_flip(nonce, at), blob) or "failed!") == "failed!")
+    #assert((aead_decrypt(key, nonce, blob[2..host.sys_str_len(blob)]) or "failed!") == "failed!")
+}
+
+#law("the keystream depends on the nonce and does not repeat")
+crypto_aead_keystream(seed: str) {
+    key = law_hex(seed, 32)
+    a = aead_encrypt(key, law_hex("1", 12), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") or ""
+    b = aead_encrypt(key, law_hex("2", 12), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") or ""
+    #assert(a[0..64] != a[64..128] && a[0..32] != a[32..64] && a[0..64] != b[0..64])
+}
+
+#law("keys and nonces of another length are errors")
+crypto_key_sizes(text: str) {
+    ensure host.sys_str_len(text) != 64 && host.sys_str_len(text) != 24 else { return }
+    good = law_hex("k", 32)
+    #assert((aead_encrypt(text, law_hex("n", 12), "x") or "failed") == "failed")
+    #assert((aead_encrypt(good, text, "x") or "failed") == "failed")
+    #assert((ed25519_public(text) or "failed") == "failed" && (ed25519_sign(text, "x") or "failed") == "failed")
+    #assert(!ed25519_verify(text, "x", text) && !ed25519_verify(good, "x", text))
+}
+
+#law("a signature is good for its message and the signer's public key only")
+crypto_ed25519(seed: str, msg: str, other: str, at: i64) {
+    secret = law_hex(seed, 32)
+    public = ed25519_public(secret) or ""
+    sig = ed25519_sign(secret, msg) or ""
+    #assert(ed25519_verify(public, msg, sig) && (ed25519_sign(secret, msg) or "") == sig)
+    #assert(ed25519_verify(public, other, sig) == (msg == other))
+    #assert(!ed25519_verify(public, msg, law_flip(sig, at)) && !ed25519_verify(law_flip(public, at), msg, sig))
+    #assert(!ed25519_verify(secret, msg, sig))
+}
+
+#law("PBKDF2 is the chain of RFC 8018 section 5.2")
+crypto_pbkdf2(password: str, salt: str, rounds: i64) {
+    ensure rounds >= 1 && rounds <= 4 else { return }
+    p = host.sys_str_to_bytes(password)
+    u = host.sys_str_to_bytes(salt)
+    for [0, 0, 0, 1] { u = host.sys_arr_push(u, it) }
+    u = sha2_hmac(p, u)
+    t = u
+    for 1..rounds {
+        u = sha2_hmac(p, u)
+        for 0..32 { t[it] = t[it] ^ u[it] }
+    }
+    #assert(pbkdf2_hex(password, salt, rounds, 32) == sha2_hex_of(t))
+    #assert(pbkdf2_hex(password, salt, rounds, 48)[0..64] == sha2_hex_of(t))
+}
+
+#law("a password record verifies its own password, whatever the salt")
+crypto_password(password: str, other: str, salt: str, rounds: i64, at: i64) {
+    ensure rounds >= -2 && rounds <= 5 else { return }
+    rec = pw_hash_with(password, salt, rounds)
+    #assert(pw_verify(password, rec) && pw_verify(other, rec) == (password == other))
+    parts = pw_parts(rec)
+    #assert(host.sys_arr_len(parts) == 4 && parts[0] == CR_PW_SCHEME && parts[2] == salt)
+    head = rec[0..(host.sys_str_len(rec) - 64)]
+    #assert(!pw_verify(password, head + law_flip(parts[3], at)) && !pw_verify(password, head))
+    // The cost is what was used, and it decides when to hash again.
+    used = if rounds < 1 { 1 } else { rounds }
+    #assert(!pw_needs_rehash(rec, used) && pw_needs_rehash(rec, used + 1))
+}
+
+#law("records of another form are refused")
+crypto_password_malformed(text: str) {
+    ensure host.sys_str_find(text, CR_PW_SCHEME) != 0 else { return }
+    #assert(!pw_verify("x", text) && pw_needs_rehash(text, 1))
+    #assert(!pw_verify("x", "md5" + text) && !pw_verify("x", CR_PW_SCHEME + "$1$"))
+    #assert(!pw_verify("x", CR_PW_SCHEME + "${CR_PW_MAX_ITERS + 1}$s$" + text))
+    for [0, 1] { #assert(pw_verify("x", CR_PW_SCHEME + "${it}$s$" + pbkdf2_hex("x", "s", 1, 32)) == (it == 1)) }
+}
+
+#law("an integer is read from digits only, and never wraps")
+crypto_to_int(n: i64, s: str) {
+    ensure n >= 0 else { return }
+    #assert(cr_to_int("{n}") == n && cr_to_int("0{n}") == n)
+    #assert(cr_to_int("-{n}") == -1 && cr_to_int("{n} ") == -1 && cr_to_int("9223372036854775808") == -1 && cr_to_int("99999999999999999999{n}") == -1)
+    #assert(cr_to_int(s) >= -1)
+}
+
+#law("hex and bytes convert into each other")
+crypto_hex(n: i64, width: i64) {
+    ensure width >= 0 && width <= 10 else { return }
+    h = cr_be_hex(n, width)
+    bytes = hex_to_bytes(h)
+    #assert(host.sys_str_len(h) == 2 * width && host.sys_arr_len(bytes) == width)
+    v = 0
+    for bytes { v = (v << 8) | it }
+    if width >= 8 { #assert(v == n) } else { #assert(v == (n & ((1 << (8 * width)) - 1))) }
+    #assert(sha2_hex_of(bytes) == h)
+}
+
+#law("the comparison is equality")
+crypto_ct_eq(a: str, b: str) {
+    #assert(ct_eq(a, b) == (a == b) && ct_eq(a, a) && !ct_eq(a, a + "x") && !ct_eq("x" + a, a))
+}
+
+#law("a version 4 UUID keeps 122 of its 128 bits")
+crypto_uuid(seed: str) {
+    h = law_hex(seed, 16)
+    u = uuid_from_hex(h)
+    #assert(host.sys_str_len(u) == 36 && u[14] == "4")
+    v = host.sys_str_find("0123456789abcdef", u[19])
+    #assert((v >> 2) == 2 && (v & 3) == (host.sys_str_find("0123456789abcdef", h[16]) & 3))
+    plain = u[0..8] + u[9..13] + u[14..18] + u[19..23] + u[24..36]
+    #assert(plain[0..12] == h[0..12] && plain[13..16] == h[13..16] && plain[17..32] == h[17..32])
+    #assert(u[8] == "-" && u[13] == "-" && u[18] == "-" && u[23] == "-")
+}
+
+#law("random text has the length asked for and does not repeat")
+crypto_random(n: i64) {
+    ensure n >= 8 && n <= 64 else { return }
+    #assert(host.sys_str_len(rand_hex(n)) == 2 * n && rand_hex(n) != rand_hex(n) && rand_token(n) != rand_token(n))
+    #assert(pw_new_salt() != pw_new_salt() && uuid_v4() != uuid_v4())
+}
+
+#law("a signed message opens with its key only, and not when it was changed")
+crypto_signed_message(key: str, msg: str, other: str) {
+    signed = sign_message(key, msg)
+    #assert((open_message(key, signed) or "refused!") == msg)
+    #assert((open_message(key + "x", signed) or "refused!") == "refused!")
+    tag = signed[host.sys_str_len(msg)..host.sys_str_len(signed)]
+    if other != msg { #assert((open_message(key, other + tag) or "refused!") == "refused!") }
+    #assert((open_message(key, signed + "0") or "refused!") == "refused!" && (open_message(key, msg) or "refused!") == "refused!")
+}
+
+#law("HOTP agrees with the one in std.sec.otp, and has the digits asked for")
+crypto_hotp(key: str, counter: i64, digits: i64) {
+    ensure digits >= 6 && digits <= 9 && counter >= 0 else { return }
+    code = hotp(key, counter, digits)
+    #assert(code == otp_hotp_sha256(key, counter, digits) && code >= 0 && code < cr_pow10(digits))
+}
+
+#law("TOTP of RFC 6238 appendix B, SHA-256")
+crypto_totp_vectors() {
+    key = "12345678901234567890123456789012"
+    times = [59, 1111111109, 1111111111, 1234567890, 2000000000, 20000000000]
+    codes = ["46119246", "68084774", "67062674", "91819424", "90698825", "77737706"]
+    for times { #assert(totp(key, it, 30, 8) == codes[index]) }
+}
+
+#law("memory-hard and slow hashes tell passwords apart")
+crypto_slow_hashes() {
+    a = argon2id_hash("pässword", "salt-salt")
+    #assert(argon2id_verify("pässword", a) && !argon2id_verify("passwort", a) && !argon2id_verify("", a))
+    #assert(argon2id_hash("pässword", "other-salt") != a)
+    b = bcrypt_hash("pässword", 4) or ""
+    #assert(bcrypt_verify("pässword", b) && !bcrypt_verify("passwort", b) && !bcrypt_verify("", b))
+    #assert((bcrypt_hash("pässword", 4) or "") != b)
+}

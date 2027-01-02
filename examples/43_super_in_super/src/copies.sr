@@ -1,0 +1,1268 @@
+//! Generic types and functions. `Stack[T] = { … }` is a pattern: every `Stack[i64]` in the program gets an
+//! ordinary type of its own, in which `T` is replaced everywhere. A function becomes a pattern if its code
+//! asks its `T` for something, or names a type like `Stack[T]`; then every use has a function of its own. The
+//! types and constants that belong to types are replaced too: `Names.Item` by the type that it is, and
+//! `self.LIMIT` by the name of a value. What comes afterwards knows none of this.
+
+use std.core.str.{split, to_i64}
+use program
+use rewrite
+use token
+use tree
+use walk
+
+/// What a call of a pattern means: its number, and the types that its parameters stand for.
++Told = {
+    id: i64
+    /// Array of `TypeExpr`.
+    types: _
+}
+
+/// Types that grow without end have no copies beyond these.
+MOST_COPIES = 20000
+LONGEST_NAME = 2000
+
+/// Something whose code still has names in it that stand for types.
+Job = {
+    /// A function, a module value and a type; -1 for those that it is not.
+    function: i64 = -1
+    value: i64 = -1
+    type: i64 = -1
+    /// `TypeExpr`s for the names of type parameters.
+    named: _ = {}
+    /// The type that it belongs to, or -1, and the braces of it, as in `FunctionEntry.group`.
+    owner: i64 = -1
+    group: i64 = 0
+    /// Does the code stand somewhere else as well?
+    is_copy: bool = false
+    /// The pattern that it is a copy of.
+    pattern: i64 = -1
+}
+
+/// Where code stands, and what names mean there.
+Around = {
+    unit: i64
+    named: _ = {}
+    owner: i64 = -1
+    group: i64 = 0
+    locals: _ = []
+}
+
+/// Is there anything that is replaced here?
++needs_copies(program: Program) : bool {
+    program.types.any(len(it.generics) + len(it.belongings) > 0)
+        || program.functions.any(it.owner < 0 && len(it.item.generics) > 0)
+        || program.traits.any(len(it.item.generics) + len(it.item.members) > 0)
+}
+
+/// The program with a copy of each pattern for each use that says its types.
++settled(program: Program) : Program {
+    placer = Placer{program}
+    @placer.find_patterns()
+    placer.program.is_settled = true
+    placer.program.stages = program.staged
+    @placer.whole()
+    @placer.finish()
+    placer.program
+}
+
+/// The same for the calls whose types the checker has found out. `told` has a map of `Told` for each unit,
+/// by the place of the call, and `nodes` the functions and values in which they are.
++settled_calls(program: Program, told: _, nodes: _) : Program {
+    placer = Placer{program, told}
+    for node in nodes {
+        id = to_i64(node[1..len(node)]) or continue
+        if node[0] == "f" { @placer.queue.push(Job{function: id}) }
+        if node[0] == "g" { @placer.queue.push(Job{value: id}) }
+        if node[0] == "d" { @placer.queue.push(Job{type: id}) }
+    }
+    @placer.finish()
+    placer.program
+}
+
+/// Is `type` what stands for any type?
+is_open(type: TypeExpr) : bool {
+    when type.kind {
+        TypeKind.Named { name } => name == "_"
+        else => false
+    }
+}
+
+Placer: Rewrite = {
+    program: Program
+    told: _ = []
+    queue: _ = []
+    around: Around = Around{unit: 0}
+    /// What the numbers of places in a copy start after, or -1 where nothing is copied.
+    offset: i64 = -1
+    /// The highest of them so far.
+    highest: i64 = 0
+    /// The pattern that is being copied.
+    pattern: i64 = -1
+    /// The name of a function that is called: its types are for the checker to find.
+    called: str = ""
+    /// `Stack.Item` that are being looked up.
+    pending: _ = {}
+
+    // --- which functions are patterns ---
+
+    find_patterns(@self) {
+        generic = []
+        for self.program.functions { if it.owner < 0 && len(it.item.generics) > 0 { @generic.push(index) } }
+        if len(generic) == 0 { return }
+        found = self.told_types(generic)
+        for id in found { self.program.functions[id].pattern = true }
+        loop {
+            before = len(found)
+            for id in generic {
+                if self.program.functions[id].pattern || !self.asks(id) { continue }
+                self.program.functions[id].pattern = true
+                @found.push(id)
+            }
+            if len(found) == before { break }
+        }
+    }
+
+    /// Those of the functions `generic` that some call tells the types: `make[User]()`.
+    told_types(self, generic: _) : _ {
+        names = {}
+        for generic { names[self.program.functions[it].item.name + "["] = true }
+        // Most programs have no such call.
+        if !self.program.units.any(names_one(it.source, names)) { return [] }
+        search = Applications{program: self.program}
+        for entry in self.program.functions {
+            search.unit = entry.unit
+            @search.function(entry.item)
+        }
+        for entry in self.program.values {
+            search.unit = entry.unit
+            @search.expr(entry.value)
+        }
+        for entry in self.program.types {
+            search.unit = entry.unit
+            for entry.fields { @search.maybe(it.default) }
+        }
+        generic.keep(search.found.has("{it}"))
+    }
+
+    /// Does the function ask its type parameters for something, or pass them on to a pattern?
+    asks(self, id: i64) : bool {
+        entry = self.program.functions[id]
+        for param in entry.item.generics {
+            for bound in param.bound_types { if len(bound.types) > 0 { return true } }
+        }
+        search = Search{program: self.program, unit: entry.unit, params: names_of(entry.item.generics)}
+        @search.function(entry.item)
+        search.found
+    }
+
+    // --- everything ---
+
+    whole(@self) {
+        for 0..len(self.program.types) { if self.is_whole(it) { @self.give_constants(it) } }
+        for 0..len(self.program.types) { if self.is_whole(it) { @self.queue.push(Job{type: it, owner: it}) } }
+        for id in 0..len(self.program.functions) {
+            entry = self.program.functions[id]
+            if entry.pattern { continue }
+            // Laws and proofs are for the tests, and no code calls them.
+            if entry.owner >= 0 && !self.is_whole(entry.owner) || entry.item.attributes.any(it.name == "law" || it.name == "proof") {
+                self.program.functions[id].pattern = true
+                continue
+            }
+            @self.queue.push(Job{function: id, owner: entry.owner, group: entry.group, is_copy: entry.from >= 0})
+        }
+        for 0..len(self.program.values) { if !self.is_queued(it) { @self.queue.push(Job{value: it}) } }
+        for id in 0..len(self.program.code) {
+            remains = self.program.code[id]
+            self.around = Around{unit: remains.unit}
+            self.program.code[id].value = @self.maybe(remains.value)
+        }
+    }
+
+    is_whole(self, type: i64) : bool => len(self.program.types[type].generics) == 0
+
+    /// Constants of types have a place in the queue already.
+    is_queued(self, value: i64) : bool => self.queue.any(it.value == value)
+
+    finish(@self) {
+        done = 0
+        while done < len(self.queue) {
+            job = self.queue[done]
+            done += 1
+            @self.begin(job)
+            if job.function >= 0 { @self.fill_function(job) }
+            if job.value >= 0 { @self.fill_value(job.value) }
+            if job.type >= 0 { @self.fill_type(job.type) }
+            if self.offset >= 0 { self.program.marks = self.highest }
+        }
+    }
+
+    begin(@self, job: Job) {
+        self.offset = job.is_copy ? self.program.marks : -1
+        self.highest = self.program.marks
+        self.pattern = job.pattern
+        self.around = Around{unit: self.unit_of(job), named: job.named, owner: job.owner, group: job.group}
+        if job.owner < 0 && job.function >= 0 { self.around.owner = self.program.functions[job.function].owner }
+    }
+
+    unit_of(self, job: Job) : i64 {
+        if job.function >= 0 { return self.program.functions[job.function].unit }
+        job.value >= 0 ? self.program.values[job.value].unit : self.program.types[job.type].unit
+    }
+
+    fill_function(@self, job: Job) {
+        entry = self.program.functions[job.function]
+        if entry.from >= 0 && job.is_copy { self.around = @self.inside_trait(job.owner, entry.from) }
+        for entry.item.generics { @self.around.named.remove(it.name) }
+        item = @self.function(entry.item)
+        if job.is_copy { item.attributes = entry.item.attributes.keep(it.cond == none) }
+        if entry.owner >= 0 && len(item.params) > 0 && item.params[0].name == "self" {
+            name = self.program.types[entry.owner].name
+            if name != "__Array" && name != "__Map" {
+                item.params[0].type.kind = TypeKind.Named(@self.reference(entry.owner))
+            }
+        }
+        self.program.functions[job.function].item = item
+    }
+
+    fill_value(@self, id: i64) {
+        entry = self.program.values[id]
+        self.program.values[id].type = @self.maybe_type(entry.type)
+        self.program.values[id].value = @self.expr(entry.value)
+    }
+
+    fill_type(@self, id: i64) {
+        entry = self.program.types[id]
+        for field in entry.fields {
+            self.program.types[id].fields[index].type = @self.type(field.type)
+            at = index
+            self.program.types[id].fields[at].default = @self.maybe(field.default)
+        }
+        for case in entry.cases {
+            at = index
+            fields = []
+            for case.fields { @fields.push([it[0], @self.type(it[1])]) }
+            self.program.types[id].cases[at].fields = fields
+        }
+    }
+
+    wrong(@self, at: TypeExpr, message: str) { @self.program.report(self.around.unit, at.lo, at.hi, message) }
+
+    // --- names ---
+
+    is_local(self, name: str) : bool => self.around.locals.contains(name)
+
+    binder(@self, name: str) : str {
+        @self.around.locals.push(name)
+        name
+    }
+
+    at(@self, place: i64) : i64 {
+        if self.offset < 0 { return place }
+        mark = self.offset + 1 + mark_of(place)
+        if mark > self.highest { self.highest = mark }
+        marked_place(place, mark)
+    }
+
+    /// `name` means something in the file `home_of(name)`, and now it does here too.
+    brought(@self, name: str) : str {
+        if home_of(name) >= 0 && !self.program.units[self.around.unit].knows(name) {
+            @self.program.bring(name, self.around.unit)
+        }
+        name
+    }
+
+    /// A name for the type `id` that means it in every file.
+    reference(@self, id: i64) : str {
+        entry = self.program.types[id]
+        @self.brought(with_home(entry.key == "" ? entry.name : entry.key, entry.unit))
+    }
+
+    /// `type`, whose names mean the same everywhere, for this file.
+    here(@self, type: TypeExpr) : TypeExpr {
+        for name in names_in_type(type) { @self.brought(name) }
+        type
+    }
+
+    // --- types as they are written ---
+
+    type(@self, type: TypeExpr) : TypeExpr {
+        if !self.is_replaced(type) { return @self.inside_type(type) }
+        found = @self.exact(type)
+        found.lo = @self.at(type.lo)
+        found.hi = @self.at(type.hi)
+        found
+    }
+
+    /// Is there something in `type` that stands for another type?
+    is_replaced(self, type: TypeExpr) : bool {
+        when type.kind {
+            TypeKind.Named { name } => self.stands_for(name)
+            TypeKind.Path { names } => self.stands_for(names.join("."))
+            TypeKind.Member { of: _, name: _ } => true
+            TypeKind.Apply { name, args } => name != "Fn" || args.any(self.is_replaced(it))
+            TypeKind.Optional { inner } => self.is_replaced(inner)
+            TypeKind.Fallible { inner } => self.is_replaced(inner)
+            TypeKind.Chan { inner } => self.is_replaced(inner)
+            TypeKind.Quoted { inner } => self.is_replaced(inner)
+            TypeKind.List { item } => self.is_replaced(item)
+            TypeKind.Map { key, value } => self.is_replaced(key) || self.is_replaced(value)
+            TypeKind.Type => false
+        }
+    }
+
+    stands_for(self, name: str) : bool {
+        if self.around.named.has(name) || self.owns(name) { return true }
+        when self.program.named(self.around.unit, name) {
+            Meaning.Type { id } => !self.is_whole(id)
+            none => name.contains(".")
+            else => false
+        }
+    }
+
+    /// Is `name` a type that the type around says, as in `Item: type = i64`?
+    owns(self, name: str) : bool => self.around.owner >= 0 && self.belonging(self.around.owner, name, self.around.group) != none
+
+    /// The type `name` that belongs to the type `id`, for code in the braces `group`: -1 may use all.
+    belonging(self, id: i64, name: str, group: i64) : Belonging? {
+        for self.program.types[id].belongings {
+            if it.member.name == name && it.member.is_type && it.member.type != none && (group < 0 || it.group == group) { return it }
+        }
+        if group > 0 { return none }
+        for key in self.program.types[id].declared {
+            asked = self.trait_at(key) or continue
+            for asked.item.members {
+                if it.name == name && it.is_type && it.type != none { return Belonging{unit: asked.unit, around: [], member: it, group: -1} }
+            }
+        }
+        none
+    }
+
+    /// The trait with this key in `TypeEntry.declared`, unless it is one of the language.
+    trait_at(self, key: str) : TraitEntry? {
+        id = to_i64(key) or return none
+        self.program.traits[id]
+    }
+
+    /// The same type in names that mean the same in every file.
+    exact(@self, type: TypeExpr) : TypeExpr {
+        found = type
+        found.kind = when type.kind {
+            TypeKind.Named { name } => { return @self.exact_name(name, type) }
+            TypeKind.Path { names } => { return @self.exact_name(names.join("."), type) }
+            TypeKind.Member { of, name } => {
+                around = @self.exact(of)
+                return @self.type_inside(around, name, type)
+            }
+            TypeKind.Apply { name, args } => {
+                given = @self.all_exact(args)
+                if name != "Fn" { return @self.applied_type(name, given, type) }
+                TypeKind.Apply(name, given)
+            }
+            TypeKind.Optional { inner } => TypeKind.Optional(@self.exact(inner))
+            TypeKind.Fallible { inner } => TypeKind.Fallible(@self.exact(inner))
+            TypeKind.Chan { inner } => TypeKind.Chan(@self.exact(inner))
+            TypeKind.Quoted { inner } => TypeKind.Quoted(@self.exact(inner))
+            TypeKind.List { item } => TypeKind.List(@self.exact(item))
+            TypeKind.Map { key, value } => {
+                keys = @self.exact(key)
+                TypeKind.Map(keys, @self.exact(value))
+            }
+            TypeKind.Type => type.kind
+        }
+        found
+    }
+
+    all_exact(@self, types: _) : _ {
+        found = []
+        for types { @found.push(@self.exact(it)) }
+        found
+    }
+
+    exact_name(@self, name: str, at: TypeExpr) : TypeExpr {
+        found = @self.type_called(name, at)
+        if found != none { return found }
+        when self.program.named(self.around.unit, name) {
+            Meaning.Type { id } => {
+                @self.report_bare(self.program.types[id].name, self.program.types[id].generics, at)
+                named_type("_", at)
+            }
+            Meaning.Conditional { id } => {
+                entry = self.program.conditionals[id]
+                named_type(@self.brought(with_home(entry.item.name, entry.unit)), at)
+            }
+            Meaning.Trait { id } => {
+                entry = self.program.traits[id]
+                named_type(@self.brought(with_home(entry.item.name, entry.unit)), at)
+            }
+            else => named_type(name, at)
+        }
+    }
+
+    report_bare(@self, name: str, generics: _, at: TypeExpr) {
+        params = names_of(generics).join(", ")
+        plural = len(generics) == 1 ? "a type" : "types"
+        @self.wrong(at, "`{name}` needs {plural} here, as in `{name}[{params}]`")
+    }
+
+    /// The type that `name` stands for, exactly, or none if it is no type that exists. `Stack.Item` and
+    /// `models.Names.Item` are names too.
+    type_called(@self, name: str, at: TypeExpr) : TypeExpr? {
+        direct = @self.type_named(name, at)
+        if direct != none { return direct }
+        names = split(name, ".")
+        for count in 1..len(names) {
+            type = @self.type_named(names.take(count).join("."), at) or continue
+            for names.skip(count) { type = @self.type_inside(type, it, at) }
+            return type
+        }
+        none
+    }
+
+    type_named(@self, name: str, at: TypeExpr) : TypeExpr? {
+        around = self.around
+        if around.named.has(name) {
+            found: TypeExpr = @self.here(around.named[name])
+            found.lo, found.hi = at.lo, at.hi
+            return found
+        }
+        if around.owner >= 0 && self.owns(name) { return @self.type_belonging(around.owner, name, around.group, at) }
+        id = type_of(self.program.named(around.unit, name))
+        if id < 0 { return none }
+        if around.owner >= 0 && self.program.types[around.owner].origin == id { id = around.owner }
+        self.is_whole(id) ? named_type(@self.reference(id), at) : none
+    }
+
+    /// The type `name` that belongs to `type`, as in `Names.Item`.
+    type_inside(@self, type: TypeExpr, name: str, at: TypeExpr) : TypeExpr {
+        if is_open(type) { return type }
+        id = self.id_of(type)
+        found = id < 0 ? none : @self.type_belonging(id, name, -1, at)
+        if found == none { @self.wrong(at, "`{unmarked_text(type.text())}` has no type `{name}`") }
+        found or named_type("_", at)
+    }
+
+    /// The number of the type that `type` names, or -1.
+    id_of(self, type: TypeExpr) : i64 {
+        when type.kind {
+            TypeKind.Named { name } => type_of(self.program.named(self.around.unit, name))
+            else => -1
+        }
+    }
+
+    type_belonging(@self, id: i64, name: str, group: i64, at: TypeExpr) : TypeExpr? {
+        found = self.belonging(id, name, group) or return none
+        key = "{id}.{name}"
+        if self.pending.has(key) {
+            @self.wrong(at, "`{self.program.types[id].name}.{name}` stands for itself")
+            return named_type("_", at)
+        }
+        self.pending[key] = true
+        here = self.around
+        self.around = @self.around_belonging(id, found)
+        type = @self.exact(found.member.type or at)
+        self.around = here
+        @self.pending.remove(key)
+        type.lo, type.hi = at.lo, at.hi
+        @self.here(type)
+    }
+
+    /// Where something that belongs to the type `id` stands.
+    around_belonging(@self, id: i64, found: Belonging) : Around {
+        entry = self.program.types[id]
+        if found.group >= 0 { return Around{unit: found.unit, named: paired(found.around, entry.args), owner: id, group: found.group} }
+        for key in entry.declared {
+            asked = self.trait_at(key) or continue
+            if asked.unit == found.unit && asked.item.members.any(it.lo == found.member.lo) {
+                return @self.inside_trait(id, to_i64(key) or 0)
+            }
+        }
+        Around{unit: found.unit, owner: id, group: -1}
+    }
+
+    /// Where the code of the trait `asked` stands for the type `id`.
+    inside_trait(@self, id: i64, asked: i64) : Around {
+        entry = self.program.traits[asked]
+        type = self.program.types[id]
+        given = type.given["{asked}"]
+        named = {}
+        if given != none {
+            here = self.around
+            self.around = Around{unit: given.unit, named: paired(given.around, type.args), owner: id, group: given.group}
+            named = paired(names_of(entry.item.generics), @self.all_exact(given.types))
+            self.around = here
+        }
+        for entry.item.generics { if !named.has(it.name) { named[it.name] = named_type("_", TypeExpr{kind: TypeKind.Type, lo: it.lo, hi: it.hi}) } }
+        Around{unit: entry.unit, named, owner: id, group: -1}
+    }
+
+    // --- copies ---
+
+    /// `name[given]`.
+    applied_type(@self, name: str, given: _, at: TypeExpr) : TypeExpr {
+        when self.program.named(self.around.unit, name) {
+            Meaning.Type { id } => {
+                own = @self.copy_of_type(id, given, at)
+                named_type(own < 0 ? "_" : @self.reference(own), at)
+            }
+            // Which types it has decides nothing about its values.
+            Meaning.Trait { id: _ } => @self.exact_name(name, at)
+            else => {
+                @self.wrong(at, "`{name}` takes no types")
+                named_type("_", at)
+            }
+        }
+    }
+
+    /// The number of the type `id` with these types, which is made if there is none yet, or -1.
+    copy_of_type(@self, id: i64, given: _, at: TypeExpr) : i64 {
+        entry = self.program.types[id]
+        if !@self.may_take(entry.name, entry.generics, given, at) { return -1 }
+        written = types_text(given)
+        key = "t{id}[{written}]"
+        known = self.program.copies[key]
+        if known != none { return known }
+        if !@self.may_grow(entry.name, written, at) { return -1 }
+        own = len(self.program.types)
+        self.program.copies[key] = own
+        copy = entry
+        copy.name = unmarked_text("{entry.name}[{written}]")
+        copy.key = self.free_name(entry.unit, copy.name)
+        copy.generics = []
+        copy.origin = id
+        copy.args = given
+        copy.methods = {}
+        copy.families = {}
+        @self.program.types.push(copy)
+        self.program.units[entry.unit].scope[copy.key] = Meaning.Type(own)
+        @self.copy_stage("d{id}", "d{own}")
+        for name in entry.methods {
+            for old in self.program.methods_of(id, name) { @self.copy_method(old, own) }
+        }
+        @self.give_constants(own)
+        @self.queue.push(Job{type: own, named: paired(names_of(entry.generics), given), owner: own, is_copy: true})
+        own
+    }
+
+    copy_method(@self, id: i64, type: i64) {
+        entry = self.program.functions[id]
+        @self.program.add_method(type, entry.unit, entry.item, [], [])
+        own = len(self.program.functions) - 1
+        self.program.functions[own].from = entry.from
+        self.program.functions[own].group = entry.group
+        @self.copy_stage("f{id}", "f{own}")
+        named = paired(entry.around, self.program.types[type].args)
+        @self.queue.push(Job{function: own, named, owner: type, group: entry.group, is_copy: true})
+    }
+
+    /// The same for a function, whose name for this file is given.
+    copy_of_function(@self, id: i64, given: _, at: TypeExpr) : str {
+        entry = self.program.functions[id]
+        name = entry.item.name
+        if !@self.may_take(name, entry.item.generics, given, at) { return name }
+        written = types_text(given)
+        key = "f{id}[{written}]"
+        known = self.program.copies[key]
+        if known != none { return @self.brought(known) }
+        if !@self.may_grow(name, written, at) { return name }
+        own = len(self.program.functions)
+        plain = self.free_name(entry.unit, unmarked_text("{name}[{written}]"))
+        self.program.copies[key] = with_home(plain, entry.unit)
+        named = paired(names_of(entry.item.generics), given)
+        copy = FunctionEntry{unit: entry.unit, owner: -1, item: entry.item}
+        copy.item.generics = []
+        @self.program.functions.push(copy)
+        self.program.units[entry.unit].scope[plain] = Meaning.Functions([own])
+        @self.copy_stage("f{id}", "f{own}")
+        @self.queue.push(Job{function: own, named, is_copy: true, pattern: id})
+        @self.brought(with_home(plain, entry.unit))
+    }
+
+    /// `name`, or something like it that means nothing yet in the file `unit`.
+    free_name(self, unit: i64, name: str) : str {
+        found = name
+        while self.program.units[unit].scope.has(found) { found += "'" }
+        found
+    }
+
+    copy_stage(@self, from: str, to: str) { if self.program.stages.has(from) { self.program.staged[to] = true } }
+
+    may_take(@self, name: str, generics: _, given: _, at: TypeExpr) : bool {
+        if len(generics) == len(given) { return true }
+        if len(generics) == 0 {
+            @self.wrong(at, "`{name}` takes no types")
+        } else {
+            params = names_of(generics).join(", ")
+            plural = len(generics) == 1 ? "" : "s"
+            @self.wrong(at, "`{name}[{params}]` takes {len(generics)} type{plural}, not {len(given)}")
+        }
+        false
+    }
+
+    may_grow(@self, name: str, written: str, at: TypeExpr) : bool {
+        if len(written) <= LONGEST_NAME && len(self.program.copies) < MOST_COPIES { return true }
+        @self.wrong(at, "`{name}` needs itself with ever larger types")
+        false
+    }
+
+    /// Makes a module value of every constant that the type `id` has.
+    give_constants(@self, id: i64) {
+        entry = self.program.types[id]
+        have = {}
+        for key in entry.declared {
+            asked = self.trait_at(key) or continue
+            for wanted in asked.item.members {
+                if wanted.is_type || have.has(wanted.name) { continue }
+                have[wanted.name] = true
+                own = entry.belongings.keep(it.member.name == wanted.name && it.member.value != none).first()
+                around = @self.inside_trait(id, to_i64(key) or 0)
+                if own == none && wanted.value == none {
+                    @self.program.report(entry.unit, entry.lo, entry.hi, "`{entry.name}` does not satisfy `{asked.item.name}`: missing the constant `{wanted.name}`")
+                    continue
+                }
+                here = self.around
+                self.around = around
+                type = wanted.type == none ? none : @self.exact(wanted.type)
+                self.around = here
+                if own != none { around = @self.around_belonging(id, own) }
+                @self.give_constant(id, own == none ? wanted : own.member, type, around, own == none)
+            }
+        }
+        for entry.belongings {
+            if it.member.is_type || it.member.value == none || have.has(it.member.name) { continue }
+            have[it.member.name] = true
+            @self.give_constant(id, it.member, it.member.type, @self.around_belonging(id, it), false)
+        }
+    }
+
+    give_constant(@self, id: i64, member: Member, type: TypeExpr?, around: Around, is_shared: bool) {
+        value = member.value or return
+        entry = self.program.types[id]
+        own = len(self.program.values)
+        name = "{entry.name}.{member.name}"
+        plain = self.free_name(around.unit, (entry.key == "" ? entry.name : entry.key) + "." + member.name)
+        @self.program.values.push(ValueEntry{
+            unit: around.unit, lo: value.lo, name, type, value, is_state: false, comptime: true
+        })
+        self.program.units[around.unit].scope[plain] = Meaning.Value(own)
+        self.program.constants["{id}.{member.name}"] = with_home(plain, around.unit)
+        self.program.staged["g{own}"] = true
+        @self.queue.push(Job{value: own, named: around.named, owner: id, group: around.group, is_copy: is_shared || entry.origin >= 0})
+    }
+
+    /// The name of the constant `name` of the type `id` for this file, or nothing.
+    constant(@self, id: i64, name: str) : str {
+        known = self.program.constants["{id}.{name}"] or return ""
+        @self.brought(known)
+    }
+
+    // --- code ---
+
+    block(@self, block: Block) : Block {
+        since = len(self.around.locals)
+        found = block
+        found.stmts = @self.stmts(block.stmts)
+        @self.around.locals.truncate(since)
+        @self.settled(found)
+    }
+
+    stmt(@self, stmt: Stmt) : _ {
+        since = len(self.around.locals)
+        found = @self.within(stmt)
+        when stmt.kind {
+            StmtKind.Bind { binding: _ } => {}
+            StmtKind.Unpack { names: _, value: _ } => {}
+            StmtKind.AssignAll { places, values: _ } => {
+                for places { if variable(it) != "" { @self.around.locals.push(variable(it)) } }
+            }
+            else => { @self.around.locals.truncate(since) }
+        }
+        [found]
+    }
+
+    arms(@self, arms: _) : _ {
+        found = []
+        for arm in arms {
+            since = len(self.around.locals)
+            next = @self.settled(arm)
+            next.pattern = @self.pattern(arm.pattern)
+            next.body = @self.expr(arm.body)
+            @self.around.locals.truncate(since)
+            @found.push(next)
+        }
+        found
+    }
+
+    function(@self, function: Function) : Function {
+        found = @self.settled(function)
+        found.params = @self.params(function.params)
+        found.result = @self.maybe_type(function.result)
+        found.body = @self.body(function.body)
+        found
+    }
+
+    pattern(@self, pattern: Pattern) : Pattern {
+        when pattern {
+            Pattern.Else => pattern
+            Pattern.Test { value } => Pattern.Test(@self.expr(value))
+            Pattern.After { delay } => Pattern.After(@self.expr(delay))
+            Pattern.Open { sum, types, case, names, lo, hi } => {
+                found = []
+                for names { @found.push([it[0], @self.binder(it[1])]) }
+                Pattern.Open(@self.sum_of(sum, types, lo, hi), [], case, found, @self.at(lo), @self.at(hi))
+            }
+            Pattern.Tuple { patterns, lo, hi } => {
+                found = []
+                for patterns { @found.push(@self.pattern(it)) }
+                Pattern.Tuple(found, @self.at(lo), @self.at(hi))
+            }
+        }
+    }
+
+    /// The name of the sum in `Holder[i64].Item.Case { … }`.
+    sum_of(@self, sum: str, types: _, lo: i64, hi: i64) : str {
+        at = TypeExpr{kind: TypeKind.Type, lo, hi}
+        type = @self.applied_path(sum, types, at)
+        when type == none ? at.kind : type.kind {
+            TypeKind.Named { name } => name
+            else => sum
+        }
+    }
+
+    /// The type that `path` is with the types `types` for the first pattern in it. none if it is no type, or
+    /// only the name of a pattern.
+    applied_path(@self, path: str, types: _, at: TypeExpr) : TypeExpr? {
+        if len(types) == 0 { return @self.type_called(path, at) }
+        names = split(path, ".")
+        for count in 1..(len(names) + 1) {
+            when self.program.named(self.around.unit, names.take(count).join(".")) {
+                Meaning.Type { id: _ } => {
+                    type = @self.applied_type(names.take(count).join("."), @self.all_exact(types), at)
+                    for names.skip(count) { type = @self.type_inside(type, it, at) }
+                    return type
+                }
+                else => {}
+            }
+        }
+        none
+    }
+
+    expr(@self, expr: Expr) : Expr {
+        since = len(self.around.locals)
+        next = @self.meant(expr)
+        found = @self.inside(next)
+        @self.around.locals.truncate(since)
+        found
+    }
+
+    /// `expr` with other names for the types, constants and copies in its head. The parts come later.
+    meant(@self, expr: Expr) : Expr {
+        called = self.called
+        self.called = ""
+        when expr.kind {
+            ExprKind.Name { name } => name == called ? expr : @self.name(expr, name)
+            ExprKind.Applied { types, value } => @self.applied(expr, types, value)
+            ExprKind.Index { base, at } => @self.index(expr, base, at)
+            ExprKind.Case { sum, name, args } => @self.case(expr, sum, name, args)
+            ExprKind.Field { base, name } => @self.field(expr, base, name)
+            ExprKind.Method { base, name, args } => @self.method(expr, base, name, args)
+            ExprKind.Unary { op, value } => op == "@" ? @self.lent(expr, value) : expr
+            ExprKind.Call { callee, args, fill } => @self.call(expr, callee, args, fill)
+            ExprKind.Struct { module, name, fields } => {
+                if name == none { return expr }
+                path = module == none ? name : module + "." + name
+                if self.is_plain(path) { return expr }
+                type = @self.type_called(path, type_at(expr)) or return expr
+                like(expr, ExprKind.Struct(none, name_of(type) or name, fields))
+            }
+            else => expr
+        }
+    }
+
+    /// Does `path` stand for itself?
+    is_plain(self, path: str) : bool => !self.stands_for(path)
+
+    name(@self, expr: Expr, name: str) : Expr {
+        if self.is_local(name) { return expr }
+        if self.stands_for(name) {
+            type = @self.type_called(name, type_at(expr)) or return expr
+            return @self.type_name(expr, type)
+        }
+        ids = functions_in(self.program.units[self.around.unit].scope, name)
+        if len(ids) == 0 || !ids.all(self.program.functions[it].pattern) { return expr }
+        // A function that is no more than a name takes values of any type.
+        like(expr, ExprKind.Name(@self.copy_for_all(ids[0], expr)))
+    }
+
+    copy_for_all(@self, id: i64, expr: Expr) : str {
+        any = named_type("_", type_at(expr))
+        @self.copy_of_function(id, self.program.functions[id].item.generics.map(any), any)
+    }
+
+    /// `type` where a value is expected, or where something is asked about it.
+    type_name(@self, expr: Expr, type: TypeExpr) : Expr {
+        name = name_of(type)
+        if name == none {
+            @self.wrong(type, "this is `{unmarked_text(type.text())}` here, which has no name to use as a value")
+            return like(expr, ExprKind.Absent)
+        }
+        like(expr, ExprKind.Name(name))
+    }
+
+    /// `Stack[i64].new()`, `Stack[i64]{…}`, `wrap[i64](x)`.
+    applied(@self, expr: Expr, types: _, value: Expr) : Expr {
+        path = head_of(types, value)
+        first = split(path, ".")[0]
+        if path == "" || self.is_local(first) || self.is_value(path) { return @self.meant(element_of(types, value)) }
+        unit = self.around.unit
+        ids = path.contains(".") ? functions_of(self.program.named(unit, path)) : functions_in(self.program.units[unit].scope, path)
+        if len(ids) > 0 {
+            fitting = ids.keep(self.program.functions[it].pattern && len(self.program.functions[it].item.generics) == len(types))
+            if len(fitting) == 0 {
+                @self.wrong(type_at(expr), "`{unmarked(path)}` does not take {len(types)} types")
+                return value
+            }
+            own = @self.copy_of_function(fitting[0], @self.all_exact(types), type_at(expr))
+            self.called = own
+            return with_head(types, value, own)
+        }
+        type = @self.applied_path(path, types, type_at(expr)) or return value
+        name = name_of(type) or return value
+        @self.meant(with_head(types, value, name))
+    }
+
+    is_value(self, path: str) : bool {
+        when self.program.named(self.around.unit, path) {
+            Meaning.Value { id: _ } => true
+            else => false
+        }
+    }
+
+    /// `Stack[i64]` where a value is expected, and `wrap[i64]` as a function.
+    index(@self, expr: Expr, base: Expr, at: Expr) : Expr {
+        path = type_path(base)
+        if path == "" || self.is_local(split(path, ".")[0]) || self.is_value(path) { return expr }
+        type = type_from(at) or return expr
+        when self.program.named(self.around.unit, path) {
+            Meaning.Type { id } => {
+                if self.is_whole(id) { return expr }
+                @self.type_name(expr, @self.applied_type(path, [@self.exact(type)], type_at(expr)))
+            }
+            Meaning.Functions { ids } => {
+                fitting = ids.keep(self.program.functions[it].pattern && len(self.program.functions[it].item.generics) == 1)
+                if len(fitting) == 0 { return expr }
+                like(expr, ExprKind.Name(@self.copy_of_function(fitting[0], [@self.exact(type)], type_at(expr))))
+            }
+            else => expr
+        }
+    }
+
+    /// `self.LIMIT` as the value that it is, or none.
+    own_constant(@self, base: str, name: str) : str {
+        if base != "self" || self.around.owner < 0 { return "" }
+        @self.constant(self.around.owner, name)
+    }
+
+    /// The type that stands before a point, or none if that is something else.
+    type_before(@self, base: Expr) : TypeExpr? {
+        when base.kind {
+            ExprKind.Applied { types, value } => {
+                path = head_of(types, value)
+                if type_path(value) == "" || self.is_local(split(path, ".")[0]) || self.is_value(path) { return none }
+                // `Stack[i64].Item`, but not `Stack[i64].LIMIT`
+                applied = @self.applied(base, types, value)
+                name = type_path(applied)
+                name == "" ? none : @self.type_on_path(applied)
+            }
+            ExprKind.Index { base: of, at } => {
+                name = variable(@self.index(base, of, at))
+                name == "" ? none : @self.type_called(name, type_at(base))
+            }
+            ExprKind.Field { base: of, name } => {
+                around = @self.type_before(of)
+                if around != none { return @self.type_inside_any(around, name, type_at(base)) }
+                @self.type_on_path(base)
+            }
+            else => @self.type_on_path(base)
+        }
+    }
+
+    type_on_path(@self, base: Expr) : TypeExpr? {
+        path = type_path(base)
+        if path == "" || self.is_local(split(path, ".")[0]) { return none }
+        if @self.constant_on_path(path) != "" { return none }
+        if !path.contains(".") || @self.leads_to_type(path) { return @self.type_called(path, type_at(base)) }
+        none
+    }
+
+    /// Is there a type for every name in `path` after the first one that is a type?
+    leads_to_type(@self, path: str) : bool {
+        names = split(path, ".")
+        for count in 1..(len(names) + 1) {
+            type = @self.type_named(names.take(count).join("."), type_at(nowhere())) or continue
+            for name in names.skip(count) {
+                id = self.id_of(type)
+                if id < 0 || self.belonging(id, name, -1) == none { return false }
+                type = @self.type_inside(type, name, type_at(nowhere()))
+            }
+            return true
+        }
+        false
+    }
+
+    /// The constant that `Paint.LIMIT` names, or nothing.
+    constant_on_path(@self, path: str) : str {
+        names = split(path, ".")
+        if len(names) < 2 { return "" }
+        of = names.take(len(names) - 1).join(".")
+        if of == "self" { return @self.own_constant(of, names[len(names) - 1]) }
+        if self.is_local(names[0]) || !@self.leads_to_type(of) { return "" }
+        type = @self.type_called(of, type_at(nowhere())) or return ""
+        id = self.id_of(type)
+        id < 0 ? "" : @self.constant(id, names[len(names) - 1])
+    }
+
+    /// The type `name` of `type`, or none if that has no such type.
+    type_inside_any(@self, type: TypeExpr, name: str, at: TypeExpr) : TypeExpr? {
+        id = self.id_of(type)
+        id < 0 || self.belonging(id, name, -1) == none ? none : @self.type_inside(type, name, at)
+    }
+
+    /// `Sum.Case(args)`, `Type.LIMIT`, `Type.function(args)` or `Type.Item`.
+    case(@self, expr: Expr, sum: str, name: str, args: _) : Expr {
+        own = @self.own_constant(sum, name)
+        if own != "" { return called_or_read(expr, own, args) }
+        if self.is_local(split(sum, ".")[0]) { return expr }
+        type = @self.type_called(sum, type_at(expr)) or return expr
+        @self.of_type(expr, type, name, args, sum) or expr
+    }
+
+    /// `type.name(args)`, or none if nothing about it changes. `written` is the type in the source.
+    of_type(@self, expr: Expr, type: TypeExpr, name: str, args: _, written: str) : Expr? {
+        id = self.id_of(type)
+        if id >= 0 {
+            known = @self.constant(id, name)
+            if known != "" { return called_or_read(expr, known, args) }
+            is_case = self.program.types[id].is_sum && self.program.types[id].position(name) >= 0
+            if !is_case && self.belonging(id, name, -1) != none && len(args) == 0 {
+                return @self.type_name(expr, @self.type_inside(type, name, type_at(expr)))
+            }
+        }
+        if written != "" && self.is_plain(written) { return none }
+        like(expr, ExprKind.Case(name_of(type) or written, name, args))
+    }
+
+    field(@self, expr: Expr, base: Expr, name: str) : Expr {
+        own = @self.own_constant(variable(base), name)
+        if own != "" { return like(expr, ExprKind.Name(own)) }
+        type = @self.type_before(base) or return expr
+        @self.member(expr, base, type, name, none)
+    }
+
+    /// `base.name` and `base.name(args)`, where `base` is `type`.
+    member(@self, expr: Expr, base: Expr, type: TypeExpr, name: str, args: _) : Expr {
+        id = self.id_of(type)
+        known = id < 0 ? "" : @self.constant(id, name)
+        if known != "" { return args == none ? like(expr, ExprKind.Name(known)) : called_or_read(expr, known, args) }
+        if id >= 0 && self.program.types[id].is_sum && self.program.types[id].position(name) >= 0 {
+            return like(expr, ExprKind.Case(name_of(type) or "", name, args or []))
+        }
+        if id >= 0 && args == none && self.belonging(id, name, -1) != none {
+            return @self.type_name(expr, @self.type_inside(type, name, type_at(expr)))
+        }
+        path = type_path(base)
+        // The parts of `expr` come later, and `base` would be replaced once more.
+        if path != "" && self.is_plain(path) { return expr }
+        of = @self.type_name(base, type)
+        like(expr, args == none ? ExprKind.Field(of, name) : ExprKind.Method(of, name, args))
+    }
+
+    method(@self, expr: Expr, base: Expr, name: str, args: _) : Expr {
+        own = @self.own_constant(variable(base), name)
+        if own != "" { return called_or_read(expr, own, args) }
+        type = @self.type_before(base)
+        if type != none { return @self.member(expr, base, type, name, args) }
+        copy = @self.told_copy(expr)
+        if copy == "" { return expr }
+        @self.called_copy(expr, copy, self.is_space(base) ? args : [base] + args)
+    }
+
+    /// `@stack.first()` lends the stack to the function `first`.
+    lent(@self, expr: Expr, value: Expr) : Expr {
+        when value.kind {
+            ExprKind.Method { base, name: _, args } => {
+                copy = @self.told_copy(value)
+                if copy == "" { return expr }
+                lent = like(base, ExprKind.Unary("@", base))
+                @self.called_copy(value, copy, self.is_space(base) ? args : [lent] + args)
+            }
+            else => expr
+        }
+    }
+
+    is_space(self, base: Expr) : bool {
+        name = variable(base)
+        name != "" && !self.is_local(name) && self.program.units[self.around.unit].spaces.has(name)
+    }
+
+    /// The name of the function that the checker has found for the call `expr`, or nothing.
+    told_copy(@self, expr: Expr) : str {
+        if len(self.told) == 0 { return "" }
+        found = self.told[self.around.unit][place_key(expr)] or return ""
+        @self.copy_of_function(found.id, found.types, type_at(expr))
+    }
+
+    called_copy(@self, expr: Expr, name: str, args: _) : Expr {
+        self.called = name
+        callee = Expr{kind: ExprKind.Name(name), lo: expr.lo, hi: expr.lo}
+        like(expr, ExprKind.Call(callee, args, false))
+    }
+
+    call(@self, expr: Expr, callee: Expr, args: _, fill: bool) : Expr {
+        name = variable(callee)
+        when callee.kind {
+            ExprKind.Macro { name: called, open: _, input: _ } => { name = called }
+            else => {}
+        }
+        if name == "" || self.is_local(name) { return expr }
+        ids = functions_in(self.program.units[self.around.unit].scope, name)
+        if len(ids) == 0 { return expr }
+        if variable(callee) != "" { self.called = name }
+        copy = @self.told_copy(expr)
+        // Inside of `wrap[T]`, `wrap(…)` is the function itself.
+        if copy == "" && ids == [self.pattern] {
+            types = names_of(self.program.functions[self.pattern].item.generics)
+            named = self.around.named
+            copy = @self.copy_of_function(self.pattern, types.map(named[it]), type_at(expr))
+        }
+        if copy == "" { return expr }
+        if variable(callee) != "" { self.called = copy }
+        head = when callee.kind {
+            ExprKind.Macro { name: _, open, input } => ExprKind.Macro(copy, open, input)
+            else => ExprKind.Name(copy)
+        }
+        like(expr, ExprKind.Call(like(callee, head), args, fill))
+    }
+}
+
+/// Looks for functions that a call tells the types.
+Applications: Rewrite = {
+    program: Program
+    unit: i64 = 0
+    /// Numbers of functions.
+    found: _ = {}
+
+    expr(@self, expr: Expr) : Expr {
+        when expr.kind {
+            ExprKind.Applied { types, value } => { @self.look(head_of(types, value), len(types)) }
+            ExprKind.Index { base, at } => { if type_from(at) != none { @self.look(type_path(base), 1) } }
+            else => {}
+        }
+        @self.inside(expr)
+    }
+
+    look(@self, path: str, count: i64) {
+        if path == "" { return }
+        for functions_of(self.program.named(self.unit, path)) {
+            if len(self.program.functions[it].item.generics) == count { self.found["{it}"] = true }
+        }
+    }
+}
+
+/// Looks for uses of the type parameters `params` that need to know the type.
+Search: Rewrite = {
+    program: Program
+    unit: i64
+    params: _
+    found: bool = false
+
+    named(@self, name: str) : str {
+        if self.params.contains(name) { self.found = true }
+        name
+    }
+
+    type(@self, type: TypeExpr) : TypeExpr {
+        when type.kind {
+            // `T` alone may be anything.
+            TypeKind.Named { name: _ } => { return type }
+            TypeKind.Path { names } => { if self.params.contains(names[0]) { self.found = true } }
+            TypeKind.Member { of, name: _ } => { if self.names_param(of) { self.found = true } }
+            TypeKind.Apply { name, args } => {
+                if self.is_pattern(name) && args.any(self.names_param(it)) { self.found = true }
+                for args { @self.type(it) }
+                return type
+            }
+            else => {}
+        }
+        @self.inside_type(type)
+    }
+
+    pattern(@self, pattern: Pattern) : Pattern {
+        when pattern {
+            Pattern.Open { sum: _, types, case: _, names: _, lo: _, hi: _ } => {
+                if types.any(self.names_param(it)) { self.found = true }
+            }
+            Pattern.Test { value } => { @self.expr(value) }
+            Pattern.After { delay } => { @self.expr(delay) }
+            Pattern.Tuple { patterns, lo: _, hi: _ } => { for patterns { @self.pattern(it) } }
+            Pattern.Else => {}
+        }
+        pattern
+    }
+
+    expr(@self, expr: Expr) : Expr {
+        when expr.kind {
+            ExprKind.Applied { types, value } => {
+                if types.any(self.names_param(it)) && self.is_pattern(head_of(types, value)) { self.found = true }
+            }
+            ExprKind.Name { name } => { @self.calls(name) }
+            ExprKind.Method { base: _, name, args: _ } => { @self.calls(name) }
+            else => {}
+        }
+        @self.inside(expr)
+    }
+
+    calls(@self, name: str) {
+        ids = functions_in(self.program.units[self.unit].scope, name)
+        if ids.any(self.program.functions[it].pattern) { self.found = true }
+    }
+
+    is_pattern(self, name: str) : bool {
+        when self.program.named(self.unit, name) {
+            Meaning.Type { id } => len(self.program.types[id].generics) > 0
+            Meaning.Trait { id } => len(self.program.traits[id].item.generics) > 0
+            Meaning.Functions { ids } => ids.any(self.program.functions[it].pattern)
+            else => false
+        }
+    }
+
+    names_param(self, type: TypeExpr) : bool {
+        when type.kind {
+            TypeKind.Named { name } => self.params.contains(name)
+            TypeKind.Path { names } => self.params.contains(names[0])
+            TypeKind.Member { of, name: _ } => self.names_param(of)
+            TypeKind.Apply { name: _, args } => args.any(self.names_param(it))
+            TypeKind.Optional { inner } => self.names_param(inner)
+            TypeKind.Fallible { inner } => self.names_param(inner)
+            TypeKind.Chan { inner } => self.names_param(inner)
+            TypeKind.Quoted { inner } => self.names_param(inner)
+            TypeKind.List { item } => self.names_param(item)
+            TypeKind.Map { key, value } => self.names_param(key) || self.names_param(value)
+            TypeKind.Type => false
+        }
+    }
+}
+
+// --- questions about code ---
+
+nowhere() : Expr => Expr{kind: ExprKind.Absent, lo: 0, hi: 0}
+
+/// Is one of `names` in `source`?
+names_one(source: str, names: _) : bool => names.keys().any(source.contains(it))
+
+/// `kind` in the place of `expr`.
+like(expr: Expr, kind: ExprKind) : Expr => Expr{kind, lo: expr.lo, hi: expr.hi}
+
+type_at(expr: Expr) : TypeExpr => TypeExpr{kind: TypeKind.Type, lo: expr.lo, hi: expr.hi}
+
+named_type(name: str, at: TypeExpr) : TypeExpr => TypeExpr{kind: TypeKind.Named(name), lo: at.lo, hi: at.hi}
+
+/// The name that the type is, or none.
+name_of(type: TypeExpr) : str? {
+    when type.kind {
+        TypeKind.Named { name } => name
+        else => none
+    }
+}
+
+/// A map from `names` to `types`.
+paired(names: _, types: _) : _ {
+    found = {}
+    if len(names) == len(types) { for names { found[it] = types[index] } }
+    found
+}
+
+/// All names in a type that a file has to know.
+names_in_type(type: TypeExpr) : _ {
+    when type.kind {
+        TypeKind.Named { name } => [name]
+        TypeKind.Path { names } => [names[0]]
+        TypeKind.Member { of, name: _ } => names_in_type(of)
+        TypeKind.Apply { name: _, args } => {
+            found = []
+            for args { @found.extend(names_in_type(it)) }
+            found
+        }
+        TypeKind.Optional { inner } => names_in_type(inner)
+        TypeKind.Fallible { inner } => names_in_type(inner)
+        TypeKind.Chan { inner } => names_in_type(inner)
+        TypeKind.Quoted { inner } => names_in_type(inner)
+        TypeKind.List { item } => names_in_type(item)
+        TypeKind.Map { key, value } => names_in_type(key) + names_in_type(value)
+        TypeKind.Type => []
+    }
+}
+
+/// `name(args)`, or `name` without any.
+called_or_read(expr: Expr, name: str, args: _) : Expr {
+    callee = like(expr, ExprKind.Name(name))
+    len(args) == 0 ? callee : like(expr, ExprKind.Call(callee, args, false))
+}
+
+/// What `types` stand behind: `models.Stack` in `models.Stack[i64].new()`.
+head_of(types: _, value: Expr) : str {
+    if value.hi <= types[0].lo { return type_path(value) }
+    when value.kind {
+        ExprKind.Method { base, name: _, args: _ } => head_of(types, base)
+        ExprKind.Field { base, name: _ } => head_of(types, base)
+        ExprKind.Call { callee, args: _, fill: _ } => head_of(types, callee)
+        ExprKind.Case { sum, name: _, args: _ } => sum
+        // `Stack[i64].Item{…}`, but `models.Stack[i64]{…}`
+        ExprKind.Struct { module, name, fields: _ } => {
+            module == none ? name or "" : begins_type(module) ? module : module + "." + (name or "")
+        }
+        else => ""
+    }
+}
+
+begins_type(name: str) : bool => byte_at(name, 0) >= 65 && byte_at(name, 0) <= 90
+
+/// `value` without the types, with `own` in the place of its head.
+with_head(types: _, value: Expr, own: str) : Expr {
+    if value.hi <= types[0].lo { return like(value, ExprKind.Name(own)) }
+    kind = when value.kind {
+        ExprKind.Method { base, name, args } => ExprKind.Method(with_head(types, base, own), name, args)
+        ExprKind.Field { base, name } => ExprKind.Field(with_head(types, base, own), name)
+        ExprKind.Call { callee, args, fill } => ExprKind.Call(with_head(types, callee, own), args, fill)
+        ExprKind.Case { sum: _, name, args } => ExprKind.Case(own, name, args)
+        ExprKind.Struct { module, name, fields } => {
+            begins_type(module or "a") ? ExprKind.Struct(own, name, fields) : ExprKind.Struct(none, own, fields)
+        }
+        else => value.kind
+    }
+    like(value, kind)
+}
+
+/// `expr` read as a type, where only a type makes sense.
+type_from(expr: Expr) : TypeExpr? {
+    kind = when expr.kind {
+        ExprKind.Name { name } => TypeKind.Named(name)
+        ExprKind.Array { items } => {
+            if len(items) != 1 { return none }
+            item = type_from(items[0]) or return none
+            TypeKind.List(item)
+        }
+        ExprKind.Index { base, at } => {
+            path = type_path(base)
+            if path == "" { return none }
+            item = type_from(at) or return none
+            TypeKind.Apply(path, [item])
+        }
+        else => {
+            path = type_path(expr)
+            if path == "" { return none }
+            TypeKind.Named(path)
+        }
+    }
+    TypeExpr{kind, lo: expr.lo, hi: expr.hi}
+}

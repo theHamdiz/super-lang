@@ -1,0 +1,1172 @@
+//! std.fmt.zstd — Zstandard compression (RFC 8878)
+//!
+//! Import with:
+//!   use std.fmt.zstd
+//!
+//!   packed = zstd_compress(data)
+//!   data = zstd_decompress(packed, 1_000_000) or err { … }
+//!
+//! Bytes are `i64` values in 0..255 stored in an array, as in `std.core.bytes`. What
+//! `zstd_compress` gives holds a checksum, and every other Zstandard program reads it. The reader
+//! takes everything that such programs write, except data that needs a dictionary. It takes the most
+//! bytes that it may produce, and refuses malformed input with the byte offset where it is wrong.
+
+/// Most bytes that `zstd_decompress(data)` produces: 64 MiB.
++ZSTD_MAX_SIZE = 67108864
+
+/// The number that begins every frame.
+MAGIC = 0xFD2FB528
+
+/// The first of the sixteen numbers that begin a frame to be passed over.
+SKIPPED = 0x184D2A50
+
+/// Most bytes that one block stands for.
+BLOCK = 131072
+
+/// The farthest that a match looks back. Every reader has to manage a window of this size.
+FARTHEST = 8388608
+
+/// A literal length with the code `c` is `LITERAL_FROM[c]` and as many bits as `LITERAL_BITS[c]`.
+LITERAL_FROM = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32, 40, 48, 64, 128, 256, 512, 1024, 2048, 4096,
+    8192, 16384, 32768, 65536
+]
+LITERAL_BITS = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16
+]
+/// The same for the length of a match.
+MATCH_FROM = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 37,
+    39, 41, 43, 47, 51, 59, 67, 83, 99, 131, 259, 515, 1027, 2051, 4099, 8195, 16387, 32771, 65539
+]
+MATCH_BITS = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5,
+    7, 8, 9, 10, 11, 12, 13, 14, 15, 16
+]
+/// How often each code is expected if a block does not say so, in 64, 32 and 64 parts. -1 is less than one.
+USUAL_LITERALS = [
+    4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1, -1, -1, -1, -1
+]
+USUAL_OFFSETS = [1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1]
+USUAL_MATCHES = [
+    1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, -1, -1, -1, -1, -1, -1, -1
+]
+
+// --- checksum -----------------------------------------------------------------------------
+
+P1 = 0x9E3779B185EBCA87
+P2 = 0xC2B2AE3D27D4EB4F
+P3 = 0x165667B19E3779F9
+P4 = 0x85EBCA77C2B2AE63
+P5 = 0x27D4EB2F165667C5
+
+turned(x: i64, by: i64) : i64 => (x << by) | (x >>> (64 - by))
+
+/// `size` bytes at `at` as one number, the lowest first.
+number_at(data: [i64], at: i64, size: i64) : i64 {
+    n = 0
+    for 0..size { n = n | ((data[at + it] & 255) << (8 * it)) }
+    n
+}
+
+mixed(x: i64, n: i64) : i64 => turned(x + n * P2, 31) * P1
+
+/// XXH64 of `data`, a fast checksum against errors. Everyone can find other data with the same one.
++xxh64(data: [i64], seed: i64) : i64 {
+    n = len(data)
+    at = 0
+    sum = seed + P5
+    if n >= 32 {
+        a, b, c, d = seed + P1 + P2, seed + P2, seed, seed - P1
+        while at + 32 <= n {
+            a = mixed(a, number_at(data, at, 8))
+            b = mixed(b, number_at(data, at + 8, 8))
+            c = mixed(c, number_at(data, at + 16, 8))
+            d = mixed(d, number_at(data, at + 24, 8))
+            at += 32
+        }
+        sum = turned(a, 1) + turned(b, 7) + turned(c, 12) + turned(d, 18)
+        for [a, b, c, d] { sum = (sum ^ mixed(0, it)) * P1 + P4 }
+    }
+    sum += n
+    while at + 8 <= n {
+        sum = turned(sum ^ mixed(0, number_at(data, at, 8)), 27) * P1 + P4
+        at += 8
+    }
+    if at + 4 <= n {
+        sum = turned(sum ^ (number_at(data, at, 4) * P1), 23) * P2 + P3
+        at += 4
+    }
+    while at < n {
+        sum = turned(sum ^ ((data[at] & 255) * P5), 11) * P1
+        at += 1
+    }
+    sum = (sum ^ (sum >>> 33)) * P2
+    sum = (sum ^ (sum >>> 29)) * P3
+    sum ^ (sum >>> 32)
+}
+
+// --- bits ---------------------------------------------------------------------------------
+
+/// The number of the highest bit that is set in `n`, which is above 0.
+highest(n: i64) : i64 {
+    at = 0
+    left = n
+    for [32, 16, 8, 4, 2, 1] {
+        if left >> it > 0 {
+            at += it
+            left = left >> it
+        }
+    }
+    at
+}
+
+/// Bits that are read from the last one to the first one.
+Backward = {
+    /// The byte in which they begin, and how many are left. Below 0 more were read than there are.
+    from: i64
+    left: i64
+
+    /// The next `n` bits, at most 32. Zeros stand where nothing is left.
+    peek(self, data: [i64], n: i64) : i64 {
+        at = self.left - n
+        if at < 0 { return self.left <= 0 ? 0 : self.peek(data, self.left) << (n - self.left) }
+        byte = self.from + (at >> 3)
+        shift = at & 7
+        found = 0
+        have = 0
+        while have < shift + n {
+            found = found | (data[byte] << have)
+            byte += 1
+            have += 8
+        }
+        (found >> shift) & ((1 << n) - 1)
+    }
+
+    take(@self, data: [i64], n: i64) : i64 {
+        found = self.peek(data, n)
+        self.left -= n
+        found
+    }
+}
+
+/// The bits in the bytes `lo..hi`. The highest bit that is set only marks where they end.
+backward(data: [i64], lo: i64, hi: i64) : Backward! {
+    ensure hi > lo && data[hi - 1] > 0 else { fail "zstd: the bits at byte {lo} have no end" }
+    Backward{from: lo, left: (hi - lo - 1) * 8 + highest(data[hi - 1])}
+}
+
+/// Bits that are written from the first one to the last one.
+Writer = {
+    out: [i64]
+    held: i64 = 0
+    count: i64 = 0
+
+    put(@self, n: i64, bits: i64) {
+        self.held = self.held | (n << self.count)
+        self.count += bits
+        while self.count >= 8 {
+            @self.out.push(self.held & 255)
+            self.held = self.held >> 8
+            self.count -= 8
+        }
+    }
+
+    /// Marks the end and gives the bytes.
+    ended(@self) : [i64] {
+        @self.put(1, 1)
+        if self.count > 0 { @self.out.push(self.held) }
+        self.out
+    }
+}
+
+// --- tables of states ---------------------------------------------------------------------
+
+/// A code whose states stand for symbols: from the state `s` comes `symbol[s]`, and the next state is
+/// `base[s]` and the next `bits[s]` bits.
+States = {
+    log: i64
+    symbol: [i64]
+    bits: [i64]
+    base: [i64]
+}
+
+/// The states for symbols that come as often as `parts` says, in `1 << log` parts.
+states_of(parts: [i64], log: i64) : States {
+    size = 1 << log
+    symbol, high = [0; size], size - 1
+    next = [0; len(parts)]
+    for part in parts {
+        next[index] = part < 0 ? 1 : part
+        if part < 0 {
+            symbol[high] = index
+            high -= 1
+        }
+    }
+    at = 0
+    for part in parts {
+        name = index
+        for 0..part {
+            symbol[at] = name
+            at = (at + (size >> 1) + (size >> 3) + 3) & (size - 1)
+            while at > high { at = (at + (size >> 1) + (size >> 3) + 3) & (size - 1) }
+        }
+    }
+    bits, base = [0; size], [0; size]
+    for name in symbol {
+        n = next[name]
+        next[name] += 1
+        bits[index] = log - highest(n)
+        base[index] = (n << bits[index]) - size
+    }
+    States{log, symbol, bits, base}
+}
+
+/// One symbol, whatever comes.
+always(symbol: i64) : States => States{log: 0, symbol: [symbol], bits: [0], base: [0]}
+
+/// Reads how often the symbols come, from the byte `at` on. `most` is the highest symbol, `finest` the
+/// largest number of parts as a power of two. Also gives the byte after it.
+read_states(data: [i64], at: i64, end: i64, most: i64, finest: i64) : _! {
+    bit = at * 8
+    bits_at = |from: i64, n: i64| => {
+        found = 0
+        for 0..n {
+            byte = (from + it) >> 3
+            if byte < end { found = found | (((data[byte] >> ((from + it) & 7)) & 1) << it) }
+        }
+        found
+    }
+    log = bits_at(bit, 4) + 5
+    ensure log <= finest else { fail "zstd: the table at byte {at} is too fine" }
+    bit += 4
+    left = 1 << log
+    parts: [i64] = []
+    while left > 0 {
+        ensure len(parts) <= most && bit < end * 8 else { fail "zstd: malformed table at byte {at}" }
+        // A number up to `left + 1`. The small ones take one bit less.
+        n = highest(left + 1) + 1
+        found = bits_at(bit, n)
+        low = (1 << (n - 1)) - 1
+        spare = (1 << n) - 2 - left
+        if (found & low) < spare {
+            found = found & low
+            bit += n - 1
+        } else {
+            if found > low { found -= spare }
+            bit += n
+        }
+        part = found - 1
+        left -= part < 0 ? 1 : part
+        @parts.push(part)
+        more = part == 0 ? 3 : 0
+        while more == 3 {
+            more = bits_at(bit, 2)
+            bit += 2
+            for 0..more { @parts.push(0) }
+            ensure len(parts) <= most + 1 && bit <= end * 8 else { fail "zstd: malformed table at byte {at}" }
+        }
+    }
+    ensure left == 0 && bit <= end * 8 && len(parts) <= most + 1 else { fail "zstd: malformed table at byte {at}" }
+    {states: states_of(parts, log), next: (bit + 7) >> 3}
+}
+
+// --- literals -----------------------------------------------------------------------------
+
+/// A code of whole bits for bytes: the next `most` bits say which symbol comes, and how many of them it takes.
+Codes = {
+    most: i64
+    symbol: [i64]
+    bits: [i64]
+}
+
+/// The code in which the symbol `s` has the weight `weights[s]`: none, or 1 for the longest codes, and each
+/// further one for a code that is one bit shorter. The last weight follows from the others.
+codes_of(weights: [i64], at: i64) : Codes! {
+    sum = 0
+    for weights {
+        ensure it <= 12 else { fail "zstd: malformed code at byte {at}" }
+        if it > 0 { sum += 1 << (it - 1) }
+    }
+    ensure sum > 0 else { fail "zstd: malformed code at byte {at}" }
+    most = highest(sum) + 1
+    rest = (1 << most) - sum
+    ensure most <= 11 && (rest & (rest - 1)) == 0 else { fail "zstd: malformed code at byte {at}" }
+    all = weights + [highest(rest) + 1]
+    symbol: [i64] = []
+    bits: [i64] = []
+    for weight in 1..(most + 1) {
+        for found in all {
+            if found != weight { continue }
+            name = index
+            for 0..(1 << (weight - 1)) {
+                @symbol.push(name)
+                @bits.push(most + 1 - weight)
+            }
+        }
+    }
+    Codes{most, symbol, bits}
+}
+
+/// Reads the code at the byte `at`. Also gives the byte after it.
+read_codes(data: [i64], at: i64, end: i64) : _! {
+    ensure at < end else { fail "zstd: the data ends too early at byte {at}" }
+    head = data[at]
+    weights: [i64] = []
+    if head >= 128 {
+        count = head - 127
+        next = at + 1 + (count + 1) / 2
+        ensure next <= end else { fail "zstd: the data ends too early at byte {at}" }
+        for 0..count {
+            two = data[at + 1 + it / 2]
+            @weights.push((it & 1) == 0 ? two >> 4 : two & 15)
+        }
+        return {codes: codes_of(weights, at) or err { fail err }, next}
+    }
+    next = at + 1 + head
+    ensure next <= end else { fail "zstd: the data ends too early at byte {at}" }
+    table = read_states(data, at + 1, next, 255, 6) or err { fail err }
+    states: States = table.states
+    bits = backward(data, table.next, next) or err { fail err }
+    // Two states take turns.
+    now = @bits.take(data, states.log)
+    then = @bits.take(data, states.log)
+    ensure bits.left >= 0 else { fail "zstd: malformed code at byte {at}" }
+    while true {
+        ensure len(weights) < 254 else { fail "zstd: malformed code at byte {at}" }
+        @weights.push(states.symbol[now])
+        if bits.left < states.bits[now] {
+            @weights.push(states.symbol[then])
+            break
+        }
+        now, then = then, states.base[now] + @bits.take(data, states.bits[now])
+    }
+    {codes: codes_of(weights, at) or err { fail err }, next}
+}
+
+/// Reads `count` symbols from the bytes `lo..hi`.
+read_coded(data: [i64], lo: i64, hi: i64, codes: Codes, count: i64, @out: [i64]) : bool! {
+    bits = backward(data, lo, hi) or err { fail err }
+    most, symbol, sizes = codes.most, codes.symbol, codes.bits
+    for 0..count {
+        found = bits.peek(data, most)
+        @out.push(symbol[found])
+        bits.left -= sizes[found]
+    }
+    ensure bits.left == 0 else { fail "zstd: the literals at byte {lo} do not end where they should" }
+    true
+}
+
+// --- reading ------------------------------------------------------------------------------
+
+/// What a block leaves for the next one.
+Kept = {
+    codes: Codes? = none
+    /// Of the lengths of literals, of the offsets and of the lengths of matches.
+    tables: [States?] = [none, none, none]
+    /// The last three offsets.
+    offsets: [i64] = [1, 4, 8]
+}
+
+/// The literals of the block at `at`, and the byte after them.
+read_literals(data: [i64], at: i64, end: i64, @kept: Kept) : _! {
+    kind, form = data[at] & 3, (data[at] >> 2) & 3
+    literals: [i64] = []
+    if kind < 2 {
+        width = (form & 1) == 0 ? 1 : (form == 1 ? 2 : 3)
+        ensure at + width <= end else { fail "zstd: the data ends too early at byte {at}" }
+        size = number_at(data, at, width) >> (width == 1 ? 3 : 4)
+        from = at + width
+        next = from + (kind == 0 ? size : 1)
+        ensure next <= end && size <= BLOCK else { fail "zstd: malformed literals at byte {at}" }
+        if kind == 1 { return {literals: [data[from]; size], next} }
+        for from..next { @literals.push(data[it]) }
+        return {literals, next}
+    }
+    width = form < 2 ? 3 : form + 2
+    bits = form < 2 ? 10 : (form == 2 ? 14 : 18)
+    ensure at + width <= end else { fail "zstd: the data ends too early at byte {at}" }
+    head = number_at(data, at, width) >> 4
+    size, packed = head & ((1 << bits) - 1), head >> bits
+    from, next = at + width, at + width + packed
+    ensure next <= end && size <= BLOCK else { fail "zstd: malformed literals at byte {at}" }
+    if kind == 2 {
+        found = read_codes(data, from, next) or err { fail err }
+        kept.codes = found.codes
+        from = found.next
+    }
+    codes = kept.codes or { fail "zstd: the literals at byte {at} use a code that was never given" }
+    if form == 0 {
+        _ = read_coded(data, from, next, codes, size, @literals) or err { fail err }
+        return {literals, next}
+    }
+    // Four streams, each with a fourth of them.
+    ensure next - from >= 10 && size >= 6 else { fail "zstd: malformed literals at byte {at}" }
+    part = (size + 3) / 4
+    begin = from + 6
+    for 0..4 {
+        stop = it == 3 ? next : begin + number_at(data, from + 2 * it, 2)
+        ensure stop <= next else { fail "zstd: malformed literals at byte {at}" }
+        _ = read_coded(data, begin, stop, codes, it == 3 ? size - 3 * part : part, @literals) or err { fail err }
+        begin = stop
+    }
+    {literals, next}
+}
+
+/// Copies what the block `at..end` stands for to `out`, which may get `most` bytes long. Matches reach back to `start`.
+read_block(data: [i64], at: i64, end: i64, @kept: Kept, @out: [i64], start: i64, most: i64) : bool! {
+    ensure at < end else { fail "zstd: the block at byte {at} is empty" }
+    read = read_literals(data, at, end, @kept) or err { fail err }
+    literals: [i64] = read.literals
+    next: i64 = read.next
+    limit = most - len(out) < BLOCK ? most : len(out) + BLOCK
+    ensure next < end else { fail "zstd: the data ends too early at byte {next}" }
+    count = data[next]
+    next += 1
+    if count >= 128 {
+        more = count == 255 ? 2 : 1
+        ensure next + more <= end else { fail "zstd: the data ends too early at byte {next}" }
+        count = count == 255 ? number_at(data, next, 2) + 0x7F00 : ((count - 128) << 8) + data[next]
+        next += more
+    }
+    taken = 0
+    if count > 0 {
+        ensure next < end else { fail "zstd: the data ends too early at byte {next}" }
+        modes = data[next]
+        ensure (modes & 3) == 0 else { fail "zstd: malformed sequences at byte {next}" }
+        next += 1
+        for which in 0..3 {
+            mode = (modes >> (6 - 2 * which)) & 3
+            most_code, finest = [35, 31, 52][which], [9, 8, 9][which]
+            if mode == 0 { kept.tables[which] = usual(which) }
+            if mode == 1 {
+                ensure next < end && data[next] <= most_code else { fail "zstd: malformed sequences at byte {next}" }
+                kept.tables[which] = always(data[next])
+                next += 1
+            }
+            if mode == 2 {
+                found = read_states(data, next, end, most_code, finest) or err { fail err }
+                kept.tables[which] = found.states
+                next = found.next
+            }
+        }
+        lengths = kept.tables[0] or { fail "zstd: the block at byte {at} uses a table that was never given" }
+        offsets = kept.tables[1] or { fail "zstd: the block at byte {at} uses a table that was never given" }
+        matches = kept.tables[2] or { fail "zstd: the block at byte {at} uses a table that was never given" }
+        bits = backward(data, next, end) or err { fail err }
+        l, o, m = @bits.take(data, lengths.log), @bits.take(data, offsets.log), @bits.take(data, matches.log)
+        for 0..count {
+            code = offsets.symbol[o]
+            offset = (1 << code) + @bits.take(data, code)
+            code = matches.symbol[m]
+            length = MATCH_FROM[code] + @bits.take(data, MATCH_BITS[code])
+            code = lengths.symbol[l]
+            before = LITERAL_FROM[code] + @bits.take(data, LITERAL_BITS[code])
+            ensure bits.left >= 0 else { fail "zstd: the sequences at byte {next} end too early" }
+            back = @kept.offset_for(offset, before)
+            ensure taken + before <= len(literals) else { fail "zstd: the block at byte {at} has too few literals" }
+            ensure len(out) + before + length <= limit else { fail "zstd: the data stands for more bytes than are allowed" }
+            for taken..(taken + before) { @out.push(literals[it]) }
+            taken += before
+            ensure back > 0 && back <= len(out) - start else { fail "zstd: the block at byte {at} repeats what is not there" }
+            for 0..length { @out.push(out[len(out) - back]) }
+            if it + 1 < count {
+                l = lengths.base[l] + @bits.take(data, lengths.bits[l])
+                m = matches.base[m] + @bits.take(data, matches.bits[m])
+                o = offsets.base[o] + @bits.take(data, offsets.bits[o])
+            }
+        }
+        ensure bits.left == 0 else { fail "zstd: the sequences at byte {next} do not end where they should" }
+    } else {
+        ensure next == end else { fail "zstd: the block at byte {at} does not end where it should" }
+    }
+    ensure len(out) + len(literals) - taken <= limit else { fail "zstd: the data stands for more bytes than are allowed" }
+    for taken..len(literals) { @out.push(literals[it]) }
+    true
+}
+
+/// The offset that `value` stands for after `before` literals. 1, 2 and 3 are the last ones again.
+offset_for(@kept: Kept, value: i64, before: i64) : i64 {
+    first, second, third = kept.offsets[0], kept.offsets[1], kept.offsets[2]
+    if value > 3 {
+        kept.offsets = [value - 3, first, second]
+        return value - 3
+    }
+    which = before == 0 ? value + 1 : value
+    if which == 1 { return first }
+    found = which == 2 ? second : (which == 3 ? third : first - 1)
+    kept.offsets = which == 2 ? [found, first, third] : [found, first, second]
+    found
+}
+
+usual(which: i64) : States {
+    when which {
+        0 => states_of(USUAL_LITERALS, 6)
+        1 => states_of(USUAL_OFFSETS, 5)
+        else => states_of(USUAL_MATCHES, 6)
+    }
+}
+
+/// The bytes that `data` stands for, at most `ZSTD_MAX_SIZE`. Fails on malformed data.
++zstd_decompress(data: [i64]) : [i64]! => zstd_decompress(data, ZSTD_MAX_SIZE)
+
+/// The bytes that `data` stands for: one frame, or several, whose bytes follow one another. Fails when
+/// that are more than `most`, when the data is malformed or cut off, when a checksum differs, and when
+/// a dictionary is needed.
++zstd_decompress(data: [i64], most: i64) : [i64]! {
+    for data {
+        ensure it >= 0 && it < 256 else { fail "zstd: the value at index {index} is no byte" }
+    }
+    out: [i64] = []
+    at = 0
+    while true {
+        ensure len(data) - at >= 4 else { fail "zstd: the data ends too early at byte {at}" }
+        mark = number_at(data, at, 4)
+        if mark >= SKIPPED && mark < SKIPPED + 16 {
+            ensure len(data) - at >= 8 else { fail "zstd: the data ends too early at byte {at}" }
+            at += 8 + number_at(data, at + 4, 4)
+            ensure at <= len(data) else { fail "zstd: the data ends too early at byte {len(data)}" }
+        } else {
+            ensure mark == MAGIC else { fail "zstd: no frame begins at byte {at}" }
+            at = read_frame(data, at + 4, @out, most) or err { fail err }
+        }
+        if at == len(data) { break }
+    }
+    out
+}
+
+/// Reads the frame whose header is at `at`, and gives the byte after it.
+read_frame(data: [i64], at: i64, @out: [i64], most: i64) : i64! {
+    begin, start = at, len(out)
+    ensure at < len(data) else { fail "zstd: the data ends too early at byte {at}" }
+    head = data[at]
+    ensure (head & 8) == 0 else { fail "zstd: unknown kind of frame at byte {at}" }
+    one = head >> 5 & 1
+    wide = [0, 1, 2, 4][head & 3]
+    sized = [one, 2, 4, 8][head >> 6]
+    ensure at + 2 - one + wide + sized <= len(data) else { fail "zstd: the data ends too early at byte {at}" }
+    at += 1
+    window = 0
+    if one == 0 {
+        unit = 1 << (10 + (data[at] >> 3))
+        window = unit + (unit >> 3) * (data[at] & 7)
+        at += 1
+    }
+    ensure number_at(data, at, wide) == 0 else { fail "zstd: the frame at byte {begin} needs a dictionary" }
+    at += wide
+    size = number_at(data, at, sized) + (sized == 2 ? 256 : 0)
+    at += sized
+    if sized > 0 {
+        ensure size >= 0 && size <= most - start else { fail "zstd: the data stands for more bytes than are allowed" }
+    }
+    if one == 1 { window = size }
+    largest = window < BLOCK ? window : BLOCK
+    kept = Kept{}
+    last = false
+    while !last {
+        ensure at + 3 <= len(data) else { fail "zstd: the data ends too early at byte {at}" }
+        block = number_at(data, at, 3)
+        last = (block & 1) == 1
+        kind, length = (block >> 1) & 3, block >> 3
+        ensure kind < 3 && length <= largest else { fail "zstd: malformed block at byte {at}" }
+        at += 3
+        next = at + (kind == 1 ? 1 : length)
+        ensure next <= len(data) else { fail "zstd: the data ends too early at byte {at}" }
+        if kind == 2 {
+            _ = read_block(data, at, next, @kept, @out, start, most) or err { fail err }
+        } else {
+            ensure length <= most - len(out) else { fail "zstd: the data stands for more bytes than are allowed" }
+            for 0..length { @out.push(data[kind == 1 ? at : at + it]) }
+        }
+        at = next
+    }
+    ensure sized == 0 || len(out) - start == size else { fail "zstd: the frame at byte {begin} has another size than it says" }
+    if (head & 4) != 0 {
+        ensure at + 4 <= len(data) else { fail "zstd: the data ends too early at byte {at}" }
+        whole = start == 0 ? out : out[start..len(out)]
+        ensure (xxh64(whole, 0) & 0xFFFF_FFFF) == number_at(data, at, 4) else { fail "zstd: wrong checksum at byte {at}" }
+        at += 4
+    }
+    at
+}
+
+// --- writing ------------------------------------------------------------------------------
+
+/// Bits of the index of the table in which earlier places are found.
+TABLE_BITS = 16
+
+put_number(@out: [i64], n: i64, size: i64) {
+    for 0..size { @out.push((n >>> (8 * it)) & 255) }
+}
+
+/// `data` as one frame with a checksum. Of each number the low eight bits count. The result is at most
+/// `20 + n + n / 30000` bytes long for `n` bytes of input.
++zstd_compress(data: [i64]) : [i64] {
+    n = len(data)
+    bytes = data.map(it & 255)
+    out: [i64] = []
+    put_number(@out, MAGIC, 4)
+    if n <= FARTHEST {
+        // The window is the whole content.
+        width = n < 256 ? 0 : (n < 65792 ? 1 : 2)
+        @out.push((width << 6) | 0x24)
+        put_number(@out, width == 1 ? n - 256 : n, 1 << width)
+    } else {
+        @out.push(0xC4)
+        @out.push(13 << 3)
+        put_number(@out, n, 8)
+    }
+    seen = Seen{last: [0; 1 << TABLE_BITS], before: [0; CHAIN + 1]}
+    at = 0
+    while true {
+        end = n - at < BLOCK ? n : at + BLOCK
+        put_block(@out, bytes, at, end, @seen)
+        at = end
+        if at == n { break }
+    }
+    put_number(@out, xxh64(bytes, 0), 4)
+    out
+}
+
+/// The bytes `lo..hi` as one block, the last one if they end the data.
+put_block(@out: [i64], data: [i64], lo: i64, hi: i64, @seen: Seen) {
+    last = hi == len(data) ? 1 : 0
+    size = hi - lo
+    same = size > 4
+    for (lo + 1)..hi {
+        if data[it] != data[lo] {
+            same = false
+            break
+        }
+    }
+    if same {
+        put_number(@out, last | 2 | (size << 3), 3)
+        @out.push(data[lo])
+        return
+    }
+    packed = packed_block(data, lo, hi, @seen)
+    if len(packed) > 0 && len(packed) < size {
+        put_number(@out, last | 4 | (len(packed) << 3), 3)
+        for packed { @out.push(it) }
+        return
+    }
+    put_number(@out, last | (size << 3), 3)
+    for lo..hi { @out.push(data[it]) }
+}
+
+/// Where four bytes with the same hash were seen last, and before each place the one before it. Each is one
+/// more than the place, and 0 stands for none.
+Seen = {
+    last: [i64]
+    before: [i64]
+
+    /// Notes the place `at`, and gives the one before it with that hash, or -1.
+    entered(@self, data: [i64], at: i64) : i64 {
+        slot = ((number_at(data, at, 4) * 0x9E37_79B1) & 0xFFFF_FFFF) >> (32 - TABLE_BITS)
+        found = self.last[slot]
+        if found == at + 1 { return self.before[at & CHAIN] - 1 }
+        self.before[at & CHAIN] = found
+        self.last[slot] = at + 1
+        found - 1
+    }
+}
+
+/// The places whose chain is kept: the last 65,536.
+CHAIN = 0xFFFF
+
+/// How many earlier places are looked at.
+LOOKS = 24
+
+/// What is repeated at some place.
+Match = {
+    length: i64
+    back: i64
+}
+
+/// The longest repetition at `at` of more than `least` bytes, or one of no bytes.
+longest(data: [i64], at: i64, hi: i64, least: i64, @seen: Seen) : Match {
+    best = Match{length: 0, back: 0}
+    most = least
+    found = @seen.entered(data, at)
+    for 0..LOOKS {
+        if found < 0 || at - found > FARTHEST - BLOCK { break }
+        if at + most < hi && data[found + most] == data[at + most] {
+            n = 0
+            while at + n < hi && data[at + n] == data[found + n] { n += 1 }
+            if n > most {
+                most = n
+                best = Match{length: n, back: at - found}
+            }
+        }
+        if at - found > CHAIN { break }
+        next = seen.before[found & CHAIN] - 1
+        if next >= found { break }
+        found = next
+    }
+    best
+}
+
+/// The content of a block of its own kind for the bytes `lo..hi`.
+packed_block(data: [i64], lo: i64, hi: i64, @seen: Seen) : [i64] {
+    literals: [i64] = []
+    // For each match: the literals before it, how far back it is, and its length.
+    befores: [i64] = []
+    backs: [i64] = []
+    lengths: [i64] = []
+    pending = lo
+    at = lo
+    misses = 0
+    while at + 4 <= hi {
+        best = longest(data, at, hi, 3, @seen)
+        if best.length < 4 {
+            // Data that does not repeat itself is passed in growing steps.
+            misses += 1
+            at += 1 + (misses >> 6)
+            continue
+        }
+        misses = 0
+        // A longer one may begin with the next byte.
+        while best.length < 64 && at + 5 <= hi {
+            later = longest(data, at + 1, hi, best.length, @seen)
+            if later.length <= best.length { break }
+            best = later
+            at += 1
+        }
+        from, length = at - best.back, best.length
+        while at > pending && from > 0 && data[at - 1] == data[from - 1] { at, from, length = at - 1, from - 1, length + 1 }
+        for pending..at { @literals.push(data[it]) }
+        @befores.push(at - pending)
+        @backs.push(at - from)
+        @lengths.push(length)
+        // What the match covers is found later too.
+        for (at + 2)..(at + length) {
+            if it + 4 > hi || it > at + 64 { break }
+            _ = @seen.entered(data, it)
+        }
+        at += length
+        pending = at
+    }
+    for pending..hi { @literals.push(data[it]) }
+    out = packed_literals(literals)
+    count = len(backs)
+    if count < 128 {
+        @out.push(count)
+    } else if count < 0x7F00 {
+        @out.push((count >> 8) + 128)
+        @out.push(count & 255)
+    } else {
+        @out.push(255)
+        put_number(@out, count - 0x7F00, 2)
+    }
+    if count == 0 { return out }
+    for sequences(befores, backs, lengths) { @out.push(it) }
+    out
+}
+
+/// The code of a length: the last one that begins at `n` or before.
+code_for(from: [i64], n: i64) : i64 {
+    code = len(from) - 1
+    while from[code] > n { code -= 1 }
+    code
+}
+
+/// For each symbol the states that stand for it.
+Choices = {
+    states: States
+    of: [[i64]]
+
+    /// A state for `symbol` from which the state `next` can be reached.
+    before(self, symbol: i64, next: i64) : i64 {
+        for self.of[symbol] {
+            if next >= self.states.base[it] && next < self.states.base[it] + (1 << self.states.bits[it]) { return it }
+        }
+        panic "zstd: no state leads to {next}"
+    }
+}
+
+choices_of(states: States, count: i64) : Choices {
+    of: [[i64]] = []
+    for 0..count { @of.push([]) }
+    for states.symbol { @of[it].push(index) }
+    Choices{states, of}
+}
+
+/// Parts of `1 << log` for symbols that come as often as `counts` says. Each one that comes gets a part.
+shared_out(counts: [i64], log: i64) : [i64] {
+    total = counts.sum()
+    size = 1 << log
+    parts = counts.map(it == 0 ? 0 : (it * size < total ? 1 : it * size / total))
+    left = size - parts.sum()
+    while left != 0 {
+        // The largest one gets what is left, or gives what is missing.
+        top = 0
+        for parts {
+            if it > parts[top] { top = index }
+        }
+        change = left > 0 ? left : (parts[top] / 2 < -left ? -(parts[top] / 2) : left)
+        parts[top] += change
+        left -= change
+    }
+    parts
+}
+
+/// The fewest parts, as a power of two, that describe `counts` well, and at most `finest`.
+fineness(counts: [i64], finest: i64) : i64 {
+    log = highest(counts.sum() + 1)
+    used = counts.keep(it > 0).len()
+    while (1 << log) < 2 * used { log += 1 }
+    log < 5 ? 5 : (log > finest ? finest : log)
+}
+
+/// Writes `parts` of `1 << log` as `read_states` reads them.
+written_states(parts: [i64], log: i64) : [i64] {
+    w = Writer{out: []}
+    @w.put(log - 5, 4)
+    left = 1 << log
+    at = 0
+    while left > 0 {
+        value = parts[at] + 1
+        n = highest(left + 1) + 1
+        low = (1 << (n - 1)) - 1
+        spare = (1 << n) - 2 - left
+        if value < spare {
+            @w.put(value, n - 1)
+        } else {
+            @w.put(value > low ? value + spare : value, n)
+        }
+        left -= parts[at]
+        at += 1
+        if value == 1 {
+            none_of: i64 = 0
+            while parts[at] == 0 { none_of, at = none_of + 1, at + 1 }
+            while none_of >= 3 {
+                @w.put(3, 2)
+                none_of -= 3
+            }
+            @w.put(none_of, 2)
+        }
+    }
+    if w.count > 0 { @w.put(0, 8 - w.count) }
+    w.out
+}
+
+/// The table for the codes `codes`: which kind it is, how a block gives it, and its choices.
+Chosen = {
+    mode: i64
+    head: [i64]
+    choices: Choices
+}
+
+/// How many bits `counts` takes with `parts` of `1 << log`, in 1/256; or a lot, if a symbol has none.
+cost(counts: [i64], parts: [i64], log: i64) : i64 {
+    sum = 0
+    for counts {
+        if it == 0 { continue }
+        part = parts[index] == -1 ? 1 : parts[index]
+        if part == 0 { return 1 << 60 }
+        // The logarithm between two powers of two is close to a line.
+        high = highest(part)
+        sum += it * (((log - high) << 8) - (((part << 8) >> high) - 256))
+    }
+    sum
+}
+
+/// The best table for `codes`, which are below `count`.
+chosen(codes: [i64], which: i64) : Chosen {
+    usual_parts, usual_log = [USUAL_LITERALS, USUAL_OFFSETS, USUAL_MATCHES][which], [6, 5, 6][which]
+    count = len(usual_parts)
+    counts = [0; count]
+    for codes { counts[it] += 1 }
+    if counts.any(it == len(codes)) {
+        return Chosen{mode: 1, head: [codes[0]], choices: choices_of(always(codes[0]), count)}
+    }
+    log = fineness(counts, [9, 8, 9][which])
+    parts = shared_out(counts, log)
+    head = written_states(parts, log)
+    if cost(counts, parts, log) + (len(head) << 11) < cost(counts, usual_parts, usual_log) {
+        return Chosen{mode: 2, head, choices: choices_of(states_of(parts, log), count)}
+    }
+    Chosen{mode: 0, head: [], choices: choices_of(usual(which), count)}
+}
+
+/// The tables and the bits of the sequences.
+sequences(befores: [i64], backs: [i64], lengths: [i64]) : [i64] {
+    before_codes = befores.map(code_for(LITERAL_FROM, it))
+    offset_codes = backs.map(highest(it + 3))
+    length_codes = lengths.map(code_for(MATCH_FROM, it))
+    tables = [chosen(before_codes, 0), chosen(offset_codes, 1), chosen(length_codes, 2)]
+    first, second, third = tables[0].choices, tables[1].choices, tables[2].choices
+    w = Writer{out: []}
+    l, o, m = 0, 0, 0
+    last = len(backs) - 1
+    // The reader goes the other way.
+    for 0..len(backs) {
+        i = last - it
+        before, offset, length = befores[i], backs[i] + 3, lengths[i]
+        before_code, offset_code, length_code = before_codes[i], offset_codes[i], length_codes[i]
+        if i == last {
+            l, o, m = first.of[before_code][0], second.of[offset_code][0], third.of[length_code][0]
+        } else {
+            next_l, next_o, next_m = first.before(before_code, l), second.before(offset_code, o), third.before(length_code, m)
+            @w.put(o - second.states.base[next_o], second.states.bits[next_o])
+            @w.put(m - third.states.base[next_m], third.states.bits[next_m])
+            @w.put(l - first.states.base[next_l], first.states.bits[next_l])
+            l, o, m = next_l, next_o, next_m
+        }
+        @w.put(before - LITERAL_FROM[before_code], LITERAL_BITS[before_code])
+        @w.put(length - MATCH_FROM[length_code], MATCH_BITS[length_code])
+        @w.put(offset - (1 << offset_code), offset_code)
+    }
+    @w.put(m, third.states.log)
+    @w.put(o, second.states.log)
+    @w.put(l, first.states.log)
+    head = [(tables[0].mode << 6) | (tables[1].mode << 4) | (tables[2].mode << 2)]
+    head + tables[0].head + tables[1].head + tables[2].head + @w.ended()
+}
+
+/// The literals with their header: as they are, or in a code of their own if that is shorter.
+packed_literals(literals: [i64]) : [i64] {
+    n = len(literals)
+    out: [i64] = []
+    coded = n < 64 ? [] : coded_literals(literals)
+    if len(coded) > 0 && len(coded) + 5 < n {
+        // Two bits for the kind, two for the form, and both sizes.
+        form, bits = n < 1024 ? 1 : (n < 16384 ? 2 : 3), n < 1024 ? 10 : (n < 16384 ? 14 : 18)
+        put_number(@out, 2 | (form << 2) | (n << 4) | (len(coded) << (4 + bits)), form + 2)
+        return out + coded
+    }
+    if n < 32 {
+        @out.push(n << 3)
+    } else if n < 4096 {
+        put_number(@out, 4 | (n << 4), 2)
+    } else {
+        put_number(@out, 12 | (n << 4), 3)
+    }
+    out + literals
+}
+
+/// The code for `literals` and four streams in it, or nothing if no short code can be given.
+coded_literals(literals: [i64]) : [i64] {
+    counts = [0; 256]
+    for literals { counts[it] += 1 }
+    top = 255
+    while counts[top] == 0 { top -= 1 }
+    if counts[top] == len(literals) { return [] }
+    sizes = code_sizes(counts, top)
+    most = sizes.reduce(0, it > acc ? it : acc)
+    weights = sizes.map(it == 0 ? 0 : most + 1 - it)
+    out = coded_weights(weights[0..top])
+    if len(out) == 0 || top <= 128 && len(out) > 1 + (top + 1) / 2 {
+        // The weights of more symbols need a code themselves.
+        if top > 128 { return [] }
+        out = [127 + top]
+        for 0..((top + 1) / 2) { @out.push((weights[2 * it] << 4) | (2 * it + 1 < top ? weights[2 * it + 1] : 0)) }
+    }
+    // The codes, as a reader makes them: the longest ones first, and then in the order of the symbols.
+    codes, next = [0; top + 1], 0
+    for weight in 1..(most + 1) {
+        for 0..(top + 1) {
+            if weights[it] != weight { continue }
+            codes[it] = next >> (weight - 1)
+            next += 1 << (weight - 1)
+        }
+    }
+    part = (len(literals) + 3) / 4
+    streams: [[i64]] = []
+    for 0..4 {
+        w = Writer{out: []}
+        at = it == 3 ? len(literals) - 1 : (it + 1) * part - 1
+        while at >= it * part {
+            symbol = literals[at]
+            @w.put(codes[symbol], sizes[symbol])
+            at -= 1
+        }
+        @streams.push(@w.ended())
+    }
+    for 0..3 { put_number(@out, len(streams[it]), 2) }
+    for stream in streams {
+        for stream { @out.push(it) }
+    }
+    out
+}
+
+/// `weights` with their length in a code of their own, or nothing if it cannot hold them.
+coded_weights(weights: [i64]) : [i64] {
+    counts = [0; 13]
+    for weights { counts[it] += 1 }
+    if len(weights) < 3 || counts.any(it == len(weights)) { return [] }
+    log = fineness(counts, 6)
+    parts = shared_out(counts, log)
+    states = states_of(parts, log)
+    choices = choices_of(states, 13)
+    w = Writer{out: []}
+    // Two states take turns, and the last two weights need no more than a state.
+    last = len(weights) - 1
+    now, then = choices.of[weights[last]][0], choices.of[weights[last - 1]][0]
+    // The reader stops when a state asks for more bits than there are, so the last one has to ask for some.
+    for choices.of[weights[last - 1]] {
+        if states.bits[it] > 0 { then = it }
+    }
+    if states.bits[then] == 0 { return [] }
+    for 2..len(weights) {
+        before = choices.before(weights[last - it], now)
+        @w.put(now - states.base[before], states.bits[before])
+        now, then = then, before
+    }
+    @w.put(now, log)
+    @w.put(then, log)
+    body = written_states(parts, log) + @w.ended()
+    len(body) < 128 ? [len(body)] + body : []
+}
+
+/// How many bits the symbols `0..top + 1` get that come as often as `counts` says: few for those that come often,
+/// none for those that never come, and never more than 11.
+code_sizes(counts: [i64], top: i64) : [i64] {
+    flat = counts
+    while true {
+        // The two rarest groups become one until one is left.
+        weights: [i64] = []
+        parents: [i64] = []
+        open: [i64] = []
+        for 0..(top + 1) {
+            @weights.push(flat[it])
+            @parents.push(-1)
+            if flat[it] > 0 { @open.push(it) }
+        }
+        while len(open) > 1 {
+            @open.sort_by(|a, b| => weights[a] > weights[b] || weights[a] == weights[b] && a > b)
+            one, two = @open.pop() or 0, @open.pop() or 0
+            parents[one] = len(weights)
+            parents[two] = len(weights)
+            @open.push(len(weights))
+            @weights.push(weights[one] + weights[two])
+            @parents.push(-1)
+        }
+        sizes = [0; top + 1]
+        longest = 0
+        for 0..(top + 1) {
+            if flat[it] == 0 { continue }
+            at, size = it, 0
+            while parents[at] >= 0 { at, size = parents[at], size + 1 }
+            sizes[it] = size
+            if size > longest { longest = size }
+        }
+        if longest <= 11 { return sizes }
+        // Rare symbols are made less rare until no code is too long.
+        flat = flat.map(it == 0 ? 0 : (it >> 1) + 1)
+    }
+}
+
+// --- tests --------------------------------------------------------------------------------
+
+bytes_of(text: str) : [i64] => host.sys_str_to_bytes(text)
+
+/// What unpacking `data` gives: its text, or the message of the failure.
+unpacked(data: [i64]) : str {
+    out = zstd_decompress(data, 1000) or err { return "{err}" }
+    host.sys_bytes_to_str(out)
+}
+
+/// `n` numbers below `below` that hardly repeat, the same for each seed.
+noise(n: i64, seed: i64, below: i64) : [i64] {
+    out: [i64] = []
+    x = seed
+    for 0..n {
+        x = (x * 1103515245 + 12345) & 0x7FFF_FFFF
+        @out.push((x >> 12) % below)
+    }
+    out
+}
+
+/// Test the checksum with values that other programs give.
+test "xxh64" {
+    assert_eq(xxh64([], 0), 0xEF46DB3751D8E999)
+    assert_eq(xxh64(bytes_of("a"), 0), 0xD24EC4F1A98C6E5B)
+    assert_eq(xxh64(bytes_of("abc"), 0), 0x44BC2CF5AD770999)
+    assert_eq(xxh64(bytes_of("Nobody inspects the spammish repetition"), 0), 0xFBCEA83C8A378BF1)
+}
+
+/// Test frames written by hand.
+test "frames written by hand" {
+    head = [0x28, 0xB5, 0x2F, 0xFD]
+    assert_eq(unpacked(head + [0x20, 0, 1, 0, 0]), "")
+    assert_eq(unpacked(head + [0x20, 3, 25, 0, 0, 97, 98, 99]), "abc")
+    // One byte five times, and two blocks.
+    assert_eq(unpacked(head + [0x20, 5, 43, 0, 0, 97]), "aaaaa")
+    assert_eq(unpacked(head + [0x20, 3, 8, 0, 0, 97, 17, 0, 0, 98, 99]), "abc")
+    // A window instead of a size, something to pass over, and two frames.
+    assert_eq(unpacked(head + [0, 0, 25, 0, 0, 97, 98, 99]), "abc")
+    assert_eq(unpacked([0x53, 0x2A, 0x4D, 0x18, 2, 0, 0, 0, 7, 7] + head + [0x20, 1, 9, 0, 0, 97] + head + [0x20, 1, 9, 0, 0, 98]), "ab")
+}
+
+digit_of(byte: i64) : i64 => byte > 57 ? byte - 87 : byte - 48
+
+/// Test a frame from the program `zstd`, which gives its tables in every way.
+test "a frame of another program" {
+    text = ""
+    for 0..40 { text += "{it * it * 7919 % 1000003} über {it % 7};\n" }
+    hex = bytes_of(
+        "28b52ffd647501d5050062cf2113e0190e2680198883db4ea624a54cb2b7a2730166a28a548917d2e96e6cc822764b459b3b369513be14" +
+        "9ac543fb95dd7419eb8d7d33add67a74d3d2eaca3b7d4f2f9e39e2958de5d7a55c56f5fae7359eb1790fa7ead2b76d85eef83a91e35d89" +
+        "64c69b142b7f01c1e8521f40a8f2f988c4360484d24303c2988d05041ecf802041410cc6114828a81010217174d8ba019097161e208226" +
+        "ca07e259815b5dcbe6de24dbf0c5cfb2cc63b1376b736581b9b05b2c12dca65788d961"
+    )
+    packed = (0..(len(hex) / 2)).map(digit_of(hex[2 * it]) * 16 + digit_of(hex[2 * it + 1]))
+    assert_eq(unpacked(packed), text)
+}
+
+/// Test that every size and every kind of data comes back.
+test "round trips" {
+    for n in [0, 1, 4, 5, 31, 32, 63, 64, 65, 255, 256, 257, 1023, 1024, 4096, 65791, 65792, 131071, 131072, 131073, 140000] {
+        for data in [noise(n, n, 256), [n & 255; n], noise(n, 3, 5), noise(n / 2, 5, 90) + noise(n - n / 2, 5, 90)] {
+            packed = zstd_compress(data)
+            #assert(len(packed) <= 20 + n + n / 30000)
+            #assert((zstd_decompress(packed, n) or [-1]) == data)
+        }
+    }
+    assert_eq(zstd_decompress(zstd_compress([-1, 256])) or [], [255, 0])
+}
+
+/// Test that text gets short, also with a code for more than 128 symbols.
+test "text" {
+    text = ""
+    for 0..400 { text += "{it * it} the quick brown fox jumps över the lazy dog {it % 7}\n" }
+    data = bytes_of(text)
+    packed = zstd_compress(data)
+    #assert(len(packed) * 8 < len(data))
+    #assert((zstd_decompress(packed) or []) == data)
+}
+
+/// Test that malformed data is refused, with the place.
+test "malformed frames" {
+    head = [0x28, 0xB5, 0x2F, 0xFD]
+    assert_eq(unpacked([]), "zstd: the data ends too early at byte 0")
+    assert_eq(unpacked([1, 2, 3, 4]), "zstd: no frame begins at byte 0")
+    assert_eq(unpacked([300]), "zstd: the value at index 0 is no byte")
+    assert_eq(unpacked(head), "zstd: the data ends too early at byte 4")
+    assert_eq(unpacked(head + [0x28, 0, 1, 0, 0]), "zstd: unknown kind of frame at byte 4")
+    assert_eq(unpacked(head + [0x21, 5, 0, 1, 0, 0]), "zstd: the frame at byte 4 needs a dictionary")
+    assert_eq(unpacked(head + [0x20, 0, 7, 0, 0]), "zstd: malformed block at byte 6")
+    assert_eq(unpacked(head + [0x20, 3, 25, 0, 0, 97, 98]), "zstd: the data ends too early at byte 9")
+    assert_eq(unpacked(head + [0x20, 4, 25, 0, 0, 97, 98, 99]), "zstd: the frame at byte 4 has another size than it says")
+    assert_eq(unpacked(head + [0x24, 1, 9, 0, 0, 97, 1, 2, 3, 4]), "zstd: wrong checksum at byte 10")
+    assert_eq(unpacked(head + [0x60, 0xE9, 2, 1, 0, 0]), "zstd: the data stands for more bytes than are allowed")
+}
+
+/// Test that no damage goes unnoticed.
+test "damage" {
+    data = bytes_of("the quick brown fox jumps over the lazy dog, and the lazy dog jumps over the quick brown fox")
+    data = data + data
+    packed = zstd_compress(data)
+    for packed {
+        at = index
+        for bit in [1, 16, 128] {
+            broken = packed
+            broken[at] = broken[at] ^ bit
+            found = zstd_decompress(broken, 1000) or data
+            #assert(found == data)
+        }
+        #assert_err(zstd_decompress(packed[0..at], 1000))
+    }
+}

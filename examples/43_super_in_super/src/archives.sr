@@ -1,0 +1,204 @@
+//! Pods in one file, `NAME-VERSION.pod`: a tar archive, packed with Zstandard, whose first member
+//! `pod.manifest` says what it is.
+//!
+//! Equal files give equal archives. An archive from elsewhere gets nothing outside of the directory it is
+//! unpacked into.
+
+use pods
+use std.core.str.{byte_len, byte_slice, contains, ends_with, split, starts_with, to_i64, trim}
+use std.fmt.toml.{toml_quote, toml_unquote}
+use std.fmt.zstd.{zstd_compress, zstd_decompress}
+use std.io.archive.{ar_tar_data, ar_tar_entries, TarEntry, TarWriter}
+use std.sec.sha2.{sha2_256_range, sha2_hex_of}
+use std.sys.fs
+use std.sys.path
+
+FIRST = "pod.manifest"
+NL = "\n"
+/// The version of Super that is written into an archive.
+VERSION = "0.1.0"
+/// Larger things are refused.
+MOST_IN_FILE = 67108864
+MOST_IN_ALL = 536870912
+MOST_FILES = 100000
+
++Packed = {
+    path: str
+    bytes: i64
+    /// `sha256:` and the checksum of the archive.
+    hash: str
+}
+
+/// What an archive says about itself.
++Contents = {
+    format: i64
+    name: str
+    version: str
+}
+
+/// Packs the Pod in the directory `root` into the file `to`.
++packed(root: str, to: str) : Packed! {
+    pod = pod_in(root) or err { fail err }
+    ensure pod.name != "" else { fail "manifest has no [pod] table" }
+    w = TarWriter.new()
+    lines = ["format = 1", "name = {toml_quote(pod.name)}", "version = {toml_quote(pod.version)}", "super = {toml_quote(VERSION)}"]
+    _ = @w.add_file(FIRST, host.sys_str_to_bytes(lines.join(NL) + NL), 0) or err { fail err }
+    for members(root, "") or err { fail err } {
+        if it == FIRST { continue }
+        data = fs_read_bytes(path_join(root, it)) or err { fail err }
+        ensure len(data) <= MOST_IN_FILE else { fail "{it} is larger than 64 MiB" }
+        _ = @w.add_file(it, data, 0) or err { fail err }
+    }
+    whole = w.finish()
+    ensure len(whole) <= MOST_IN_ALL else { fail "the files are larger than 512 MiB together" }
+    data = zstd_compress(whole)
+    fs_mkdir_all(path_dirname(to)) or err { fail err }
+    fs_write_bytes(to, data) or err { fail err }
+    Packed{path: to, bytes: len(data), hash: hash_of(data)}
+}
+
++hash_of(data: [i64]) : str {
+    bytes: [u8] = []
+    for data { @bytes.push(it) }
+    "sha256:" + sha2_hex_of(sha2_256_range(bytes, 0, len(bytes)))
+}
+
+/// The files below `root` that belong into an archive, in an order that is the same everywhere.
+members(root: str, below: str) : [str]! {
+    found: [str] = []
+    for fs_list_dir(path_join(root, below)).sorted() {
+        name = below == "" ? it : "{below}/{it}"
+        path = path_join(root, name)
+        if it == "target" || it == ".git" || it == "Pod.lock" || ends_with(it, ".pod") { continue }
+        ensure !fs_is_link(path) else { fail "refusing symlink member {path}" }
+        if fs_is_dir(path) {
+            @found.extend(members(root, name) or err { fail err })
+        } else {
+            @found.push(name)
+        }
+    }
+    found
+}
+
+/// Is it an archive at all?
+is_packed(data: [i64]) : bool => len(data) >= 4 && data.take(4) == [0x28, 0xB5, 0x2F, 0xFD]
+
+/// What is in an archive, before anything of it is written.
+Opened = {
+    contents: Contents
+    /// The tar archive, and its members.
+    whole: [i64]
+    entries: [TarEntry]
+}
+
+/// Reads the archive `file`. Fails if it has a member that could get out of its directory.
+opened(file: str) : Opened! {
+    data = fs_read_bytes(file) or err { fail err }
+    ensure is_packed(data) else { fail "{file} is not a zstd archive (missing magic 0xFD2FB528)" }
+    whole = zstd_decompress(data, MOST_IN_ALL) or err { fail err }
+    entries = ar_tar_entries(whole) or err { fail err }
+    ensure len(entries) > 0 else { fail "empty archive" }
+    ensure len(entries) <= MOST_FILES else { fail "the archive has more than {MOST_FILES} files" }
+    first = entries[0]
+    ensure first.name == FIRST else { fail "first tar entry must be `{FIRST}`, got `{first.name}`" }
+    for entry in entries {
+        ensure entry.is_file() || entry.is_dir() else { fail "refusing link member `{entry.name}`" }
+        ensure entry.size <= MOST_IN_FILE else { fail "{entry.name} is larger than 64 MiB" }
+        _ = place_for(entry.name) or err { fail err }
+    }
+    Opened{contents: contents_in(host.sys_bytes_to_str(ar_tar_data(whole, first))) or err { fail err }, whole, entries}
+}
+
+/// What the archive `file` says about itself, if it is a sound one.
++contents_of(file: str) : Contents! => (opened(file) or err { fail err }).contents
+
+/// Unpacks the archive `file` into the directory `to`.
++unpacked(file: str, to: str) : Contents! {
+    archive = opened(file) or err { fail err }
+    fs_mkdir_all(to) or err { fail err }
+    for entry in archive.entries {
+        path = path_join(to, place_for(entry.name) or err { fail err })
+        if entry.is_dir() {
+            fs_mkdir_all(path) or err { fail err }
+            continue
+        }
+        fs_mkdir_all(path_dirname(path)) or err { fail err }
+        fs_write_bytes(path, ar_tar_data(archive.whole, entry)) or err { fail err }
+    }
+    archive.contents
+}
+
+/// `name`, if it stays below the directory on every system.
+place_for(name: str) : str! {
+    ensure name != "" && !starts_with(name, "/") && !contains(name, "\\") && !contains(name, ":") else { fail "unsafe archive member `{name}`" }
+    parts = split(name, "/").keep(it != "" && it != ".")
+    ensure len(parts) > 0 else { fail "unsafe archive member `{name}`" }
+    ensure !parts.contains("..") else { fail "refusing `..` in member `{name}`" }
+    parts.join("/")
+}
+
+/// `text` without its first `n` bytes.
+byte_from(text: str, n: i64) : str => byte_slice(text, n, byte_len(text))
+
+contents_in(text: str) : Contents! {
+    said = {}
+    for split(text, NL) {
+        line = trim(it)
+        if line == "" || starts_with(line, "#") || !contains(line, "=") { continue }
+        key = split(line, "=")[0]
+        value = trim(byte_from(line, byte_len(key) + 1))
+        said[trim(key)] = starts_with(value, "\"") ? toml_unquote(value) : value
+    }
+    name, version = said["name"] or "", said["version"] or ""
+    ensure name != "" && version != "" else { fail "pod.manifest missing name/version" }
+    Contents{format: to_i64(said["format"] or "0") or err { fail "bad format" }, name, version}
+}
+
+/// Writes into the lock file of the Pod in `root` which archive was made of it.
++noted(root: str, hash: str) : bool! {
+    pod = pod_in(root) or err { fail err }
+    path = path_join(root, "Pod.lock")
+    parts = split(fs_read_str(path) or "version = 1{NL}", "[[package]]")
+    mine = [""] + parts.skip(1).keep(name_in(it) == pod.name)
+    kept = split(trim(mine[len(mine) - 1]), NL).keep(it != "" && !starts_with(it, "version = ") && !starts_with(it, "content_hash = "))
+    if len(kept) == 0 { kept = ["name = {toml_quote(pod.name)}", "source = \"path\""] }
+    version = ["version = {toml_quote(pod.version)}"]
+    // The features come after the version.
+    at = kept.position(starts_with(it, "features"))
+    if at < 0 { at = len(kept) }
+    entry = NL + (kept.take(at) + version + kept.skip(at) + ["content_hash = {toml_quote(hash)}"]).join(NL) + NL
+    head = trim(split(parts[0], "package = []").join("")) + NL
+    entries: [str] = []
+    is_there = false
+    for parts.skip(1) {
+        if name_in(it) == pod.name {
+            @entries.push(entry)
+            is_there = true
+        } else {
+            @entries.push(NL + trim(it) + NL)
+        }
+    }
+    if !is_there { @entries.push(entry) }
+    fs_write_str(path, head + NL + entries.map("[[package]]" + it).join(NL)) or err { fail err }
+    true
+}
+
+/// The archive that the lock file of the Pod in `root` names for it.
++noted_in(root: str) : str? {
+    pod = pod_in(root) or return none
+    for split(fs_read_str(path_join(root, "Pod.lock")) or "", "[[package]]").skip(1) {
+        if name_in(it) != pod.name { continue }
+        for split(it, NL) {
+            if starts_with(it, "content_hash = ") { return toml_unquote(trim(byte_from(it, 15))) }
+        }
+    }
+    none
+}
+
+/// The name in the entry `text` of a lock file.
+name_in(text: str) : str {
+    for split(text, NL) {
+        if starts_with(it, "name = ") { return toml_unquote(trim(byte_from(it, 7))) }
+    }
+    ""
+}

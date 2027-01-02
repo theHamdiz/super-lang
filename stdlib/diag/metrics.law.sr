@@ -1,0 +1,185 @@
+//! Laws for `std.diag.metrics`: counters, series names, the text format, histograms and statistics.
+
+/// Small samples, some below zero, from arbitrary integers.
+law_samples(xs: _) : _ => xs.map(host.sys_to_float((it & 65535) % 200 - 50))
+
+/// `n` in 0 to `top`, excluded.
+law_pick(n: i64, top: i64) : i64 => (n & 65535) % top
+
+#law("a counter is the sum of its positive steps, a gauge the sum of all, each by its own name")
+metrics_counters_and_gauges(xs: _) {
+    m = Metrics.new()
+    up = 0.0
+    all = 0.0
+    for law_samples(xs) {
+        if it > 0.0 { up += it }
+        all += it
+        #assert(@m.inc("c", it) == up && @m.gauge_add("g", it) == all)
+    }
+    #assert(m.counter("c") == up && m.gauge("g") == all && m.counter("other") == 0.0)
+    @m.gauge_set("g", 7.0)
+    #assert(m.gauge("g") == 7.0 && m.counter("c") == up)
+    #assert(m.len() == if len(xs) > 0 { 2 } else { 1 })
+}
+
+/// The labels of a series as a reader of the text format sees them: `[name, value, …]`.
+law_read_labels(text: str) : _ {
+    out = []
+    rest = text
+    while rest != "" {
+        parts = str_cut(rest, "=\"")
+        value = ""
+        i = 0
+        while parts.tail[i] != "\"" {
+            c = parts.tail[i]
+            if c == "\\" {
+                i += 1
+                c = parts.tail[i] == "n" ? "\n" : parts.tail[i]
+            }
+            value = value + c
+            i += 1
+        }
+        out = arr_push(arr_push(out, parts.head), value)
+        rest = strip_prefix(parts.tail[(i + 1)..char_count(parts.tail)], ",")
+    }
+    out
+}
+
+#law("a series name gives back its family and labels, whatever text the labels hold")
+metrics_series_names(xs: _, s: str) {
+    odd = ""
+    for xs { odd = odd + ["\"", "\\", "\n", "n", ",", "=", "\{", "\}", "é"][law_pick(it, 9)] }
+    labels = ["route", s, "q", odd]
+    key = metric_key("req", labels)
+    #assert(mt_base(key) == "req" && law_read_labels(mt_labels(key)) == labels && !contains(key, "\n"))
+    #assert(metric_key("req", []) == "req" && mt_labels("req") == "" && mt_base("req") == "req")
+}
+
+#law("the text lists every series once, right after others of its family, under one TYPE line")
+metrics_render_groups(xs: _) {
+    m = Metrics.new()
+    for xs {
+        family = ["a", "b", "ab"][law_pick(it, 3)]
+        @m.inc(metric_key(family, ["n", "{law_pick(it >> 2, 5)}"]), 1.0)
+    }
+    family = ""
+    families = []
+    series = 0
+    for split(strip_suffix(m.render(), "\n"), "\n").keep(it != "") {
+        if starts_with(it, "# TYPE ") {
+            family = split(it, " ")[2]
+            #assert(it == "# TYPE {family} counter" && len(families.keep(it == family)) == 0)
+            families = arr_push(families, family)
+        } else {
+            parts = str_cut(it, " ")
+            #assert(mt_base(parts.head) == family && (to_f64(parts.tail) or -1.0) == m.counter(parts.head))
+            series += 1
+        }
+    }
+    #assert(series == m.len())
+}
+
+#law("a histogram counts the samples at or below each bound, their number and their sum")
+metrics_histogram_counts(xs: _) {
+    samples = law_samples(xs)
+    m = Metrics.new()
+    @m.histogram("h", [-10.0, 0.0, 25.0, 100.0])
+    sum = 0.0
+    for samples {
+        @m.observe("h", it)
+        sum += it
+    }
+    want = "# TYPE h histogram\n"
+    for [-10.0, 0.0, 25.0, 100.0] {
+        bound = it
+        want = want + "h_bucket\{le=\"{bound}\"\} {len(samples.keep(it <= bound))}\n"
+    }
+    n = len(samples)
+    #assert(m.render() == want + "h_bucket\{le=\"+Inf\"\} {n}\nh_sum {sum}\nh_count {n}\n")
+    #assert(m.hist_count("h") == n && m.hist_sum("h") == sum)
+    #assert(m.hist_mean("h") == if n > 0 { sum / n } else { 0.0 })
+}
+
+#law("a quantile lies in the bucket of the sample of that rank, and grows with q")
+metrics_quantiles(xs: _, n: i64) {
+    samples = law_samples(xs)
+    total = len(samples)
+    ensure total > 0 else { return }
+    bounds = [-10.0, 0.0, 25.0, 100.0]
+    m = Metrics.new()
+    @m.histogram("h", bounds)
+    for samples { @m.observe("h", it) }
+    rank = law_pick(n, total) + 1
+    exact = mt_sort(samples)[rank - 1]
+    got = m.quantile("h", host.sys_to_float(rank) / total)
+    // The bucket that holds the sample, and the ends of the outer two.
+    above = len(bounds.keep(it < exact))
+    top = bounds[above > 3 ? 3 : above]
+    low = above == 0 ? top : (above > 3 ? top : bounds[above - 1])
+    #assert(got >= low && got <= top + 0.000001)
+    last = m.quantile("h", 0.0)
+    for 1..11 {
+        q = m.quantile("h", it / 10.0)
+        #assert(q >= last)
+        last = q
+    }
+}
+
+#law("sorting keeps every sample and puts them in order")
+metrics_sort(xs: _) {
+    s = mt_sort(xs)
+    #assert(len(s) == len(xs))
+    for 1..len(s) { #assert(s[it - 1] <= s[it]) }
+    for s {
+        x = it
+        #assert(len(s.keep(it == x)) == len(xs.keep(it == x)))
+    }
+    if len(s) > 0 { #assert(mt_min(xs) == s[0] && mt_max(xs) == s[len(s) - 1]) }
+}
+
+#law("a percentile has that share of the samples on each side, and is one of them at its rank")
+metrics_percentiles(xs: _, n: i64) {
+    samples = law_samples(xs)
+    total = len(samples)
+    ensure total > 1 else { return }
+    p = law_pick(n, 101)
+    got = mt_percentile(samples, p)
+    pos = p * (total - 1)
+    #assert(len(samples.keep(it < got - 0.000001)) * 100 <= pos + 100)
+    #assert(len(samples.keep(it > got + 0.000001)) * 100 <= (total - 1) * 100 - pos + 100)
+    k = law_pick(n, total)
+    exact = mt_percentile(samples, 100.0 * k / (total - 1))
+    #assert(is_near(exact, mt_sort(samples)[k]))
+    #assert(mt_percentile(samples, -1.0) == mt_min(samples) && mt_percentile(samples, 101.0) == mt_max(samples))
+    middle = mt_percentile([samples[0], samples[1]], p)
+    low = mt_min([samples[0], samples[1]])
+    #assert(is_near(middle, low + (mt_max([samples[0], samples[1]]) - low) * p / 100.0))
+}
+
+is_near(a: f64, b: f64) : bool => a - b < 0.000001 && b - a < 0.000001
+
+#law("mean and variance agree with the sums of the samples and of their squares")
+metrics_moments(xs: _) {
+    samples = law_samples(xs)
+    n = len(samples)
+    ensure n > 0 else { return }
+    sum = 0.0
+    squares = 0.0
+    for samples {
+        sum += it
+        squares += it * it
+    }
+    #assert(is_near(mt_mean(samples) * n, sum) && mt_sum(samples) == sum)
+    #assert(is_near(mt_variance(samples), squares / n - (sum / n) * (sum / n)))
+    #assert(is_near(mt_stddev(samples) * mt_stddev(samples), mt_variance(samples)))
+}
+
+#law("a moving average stays between the old value and the new sample")
+metrics_ewma(a: i64, b: i64, w: i64) {
+    prev = host.sys_to_float(law_pick(a, 2000) - 1000)
+    x = host.sys_to_float(law_pick(b, 2000) - 1000)
+    alpha = (law_pick(w, 100) + 1) / 100.0
+    got = ewma_update(prev, x, alpha)
+    #assert(got >= mt_min([prev, x]) - 0.000001 && got <= mt_max([prev, x]) + 0.000001)
+    #assert(is_near(got - prev, alpha * (x - prev)))
+}

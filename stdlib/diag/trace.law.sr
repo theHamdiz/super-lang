@@ -1,0 +1,158 @@
+//! Laws for `std.diag.trace`: identities survive the headers, broken headers do not, sampling is
+//! consistent between programs, and a queue loses nothing without counting it.
+
+use std.core.str
+use std.diag.sim
+use std.fmt.json
+
+/// `n` in 0 to `top`, excluded.
+law_pick(n: i64, top: i64) : i64 => (n & 1048575) % top
+
+/// The 16 hex digits of `n`.
+law_hex(n: i64) : str {
+    out = ""
+    for 0..16 { out += "0123456789abcdef"[(n >> (60 - 4 * it)) & 15] }
+    out
+}
+
+law_context(a: i64, b: i64, c: i64, sampled: bool) : SpanContext => SpanContext{trace_id: law_hex(a) + law_hex(b), span_id: law_hex(c), sampled, remote: true}
+
+law_tracer(seed: i64) : Tracer {
+    source = SeededEntropy.new(seed)
+    Tracer.new(@source) or err { panic "{err}" }
+}
+
+#law("the header gives the same identity back, unless a part is only zeros")
+trace_parent_round_trip(a: i64, b: i64, c: i64, sampled: bool) {
+    context = law_context(a, b, c, sampled)
+    back = SpanContext.parse(context.traceparent(), "") or {
+        #assert((a == 0 && b == 0) || c == 0)
+        return
+    }
+    #assert(back == context && (a != 0 || b != 0) && c != 0)
+}
+
+#law("a header with one character changed is refused, or it says just what it stands for")
+trace_parent_strict(a: i64, b: i64, c: i64, at: i64, code: i64) {
+    text = law_context(a, b, c, true).traceparent()
+    i = law_pick(at, 55)
+    changed = text[0..i] + chr(32 + law_pick(code, 95)) + text[i + 1..55]
+    back = SpanContext.parse(changed, "") or return
+    #assert(back.valid() && changed[2..53] == back.traceparent()[2..53])
+    #assert(back.sampled == (ord(changed[54]) % 2 == (changed[54] >= "a" ? 0 : 1)))
+    #assert_err(SpanContext.parse(changed + "0", ""))
+}
+
+#law("whatever is put into a tracestate can be read again, with the latest value first and no key twice")
+trace_state_round_trip(keys: _, s: str) {
+    state = VendorState{}
+    for keys {
+        key, value = ["a", "b-1", "0t@sys", "k{law_pick(it, 50)}", s][law_pick(it, 5)], "v{it}"
+        done = @state.put(key, value) or continue
+        #assert(done && state.entries[0] == VendorEntry{key, value} && state.get(key) == value)
+        #assert(state.entries.count(|e| => e.key == key) == 1)
+    }
+    #assert(len(state.entries) <= VENDOR_STATE_MAX)
+    #assert((VendorState.parse(state.text()) or VendorState{}) == state)
+}
+
+#law("a tracestate cut to size fits, and keeps its entries whole and in order")
+trace_state_fits(sizes: _, most: i64) {
+    state = VendorState{}
+    for sizes { _ = @state.put("k{index}", repeat("x", 1 + law_pick(it, 200))) }
+    max = law_pick(most, 1200)
+    text = state.text_within(max)
+    #assert(byte_len(text) <= max && (byte_len(state.text()) > max || text == state.text()))
+    rest = 0
+    for (VendorState.parse(text) or VendorState{}).entries {
+        while state.entries[rest] != it { rest += 1 }
+        rest += 1
+    }
+}
+
+#law("a trace that is recorded at one ratio is recorded at every higher one, and the last 56 bits decide")
+trace_sampling_nests(a: i64, b: i64, keep: i64, more: i64) {
+    range = 72057594037927936
+    low = keep & (range - 1)
+    high = low + (more & (range - 1)) % (range - low + 1)
+    id = law_hex(a) + law_hex(b)
+    #assert(!Sampler.Ratio(low).keeps(id) || Sampler.Ratio(high).keeps(id))
+    #assert(Sampler.Ratio(low).keeps(id) == ((b & (range - 1)) >= range - low))
+}
+
+#law("spans of one tracer have identities of their own, and children stay in their trace")
+trace_ids_are_apart(seed: i64, count: i64) {
+    tracer = law_tracer(seed)
+    root = @tracer.root("r", 1)
+    seen: {str: bool} = {}
+    seen[root.context.span_id] = true
+    span = root
+    for 0..1 + law_pick(count, 20) {
+        next = @tracer.child(span.context, "c", 1)
+        #assert(next.context.valid() && next.context.trace_id == root.context.trace_id && next.parent_id == span.context.span_id)
+        #assert(!seen.has(next.context.span_id) && @tracer.root("o", 1).context.trace_id != root.context.trace_id)
+        seen[next.context.span_id] = true
+        span = next
+    }
+}
+
+#law("a span never ends before it begins, and only the first end counts")
+trace_span_ends_once(start: i64, end: i64, again: i64) {
+    ensure start > 0 && start < 4611686018427387904 && end >= 0 && end < 4611686018427387904 else { return }
+    span = Span{context: SpanContext{}, name: "x", start_ns: start}
+    @span.finish(end)
+    #assert(span.end_ns >= start && span.duration_ns() == (end > start ? end - start : 0))
+    before = span.end_ns
+    @span.finish(again)
+    #assert(span.end_ns == before)
+}
+
+/// Takes every batch, but wants the body to be JSON with as many spans.
+LawSender: OtlpSender = {
+    bodies: [str] = []
+    post(@self, _url: str, _headers: [str], body: str) : OtlpReply! {
+        @self.bodies.push(body)
+        OtlpReply{status: 200}
+    }
+}
+
+#law("any span makes a JSON text that says the same")
+trace_body_is_json(s: str, t: str, n: i64, a: i64, b: i64) {
+    span = Span{context: law_context(a, b, n, true), name: s, start_ns: n}
+    @span.set_text(t, s)
+    @span.set_int("n", n)
+    @span.event(t, n, [Attr.text(s, t)])
+    @span.error(s)
+    text = OtlpExporter.new("", t, LawSender{}).body([span, span])
+    #assert(json_valid(text))
+    one = json_get_path(text, "resourceSpans.0.scopeSpans.0.spans.1") or ""
+    #assert(json_get_str(one, "name") == s && json_get_str(one, "traceId") == span.context.trace_id && json_get_str(one, "startTimeUnixNano") == "{n}")
+    #assert(json_get_str(json_get_raw_or(one, "status", ""), "message") == s)
+    last = len(span.attrs) - 1
+    #assert(json_get_path(one, "attributes.{last}.value.intValue") == "\"{n}\"")
+}
+
+#law("every span that a queue took is delivered once and in order, or counted as lost, or still waits")
+trace_queue_counts(steps: _, batch: i64, room: i64) {
+    queue = SpanQueue{batch: 1 + law_pick(batch, 4), max_waiting: 1 + law_pick(room, 8), delay_ns: 3, retry_ns: 4, max_tries: 2}
+    out = MemSpans{}
+    now, made = 1, 0
+    for step in steps {
+        now += 1
+        out.answers = when law_pick(step >> 3, 8) {
+            0 => [ExportResult.Later(0, "away")]
+            1 => [ExportResult.Refused("bad")]
+            else => []
+        }
+        if law_pick(step, 3) == 0 { _ = @queue.pump(@out, now) } else {
+            made += 1
+            span = Span{context: law_context(1, 1, made, true), name: "s", start_ns: made}
+            @span.finish(now + made)
+            @queue.add(span)
+        }
+        #assert(queue.sent + queue.dropped + queue.len() == made && queue.len() <= queue.max_waiting && queue.sent == len(out.spans))
+    }
+    out.answers = []
+    #assert(@queue.drain(@out, now) == 0 && queue.sent == len(out.spans) && queue.sent + queue.dropped == made)
+    for 1..len(out.spans) { #assert(out.spans[it - 1].start_ns < out.spans[it].start_ns) }
+}

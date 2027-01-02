@@ -1,0 +1,123 @@
+//! Laws for `std.net.tcp`: addresses, and the buffer that keeps every byte exactly once. The
+//! streams here have no socket (`fd` -1), so a law that asks for more than is buffered fails.
+
+law_stream(text: str) : TcpStream => TcpStream.{pending: host.sys_str_to_bytes(text)}
+
+#law("host and port come back out of the address they were joined into")
+tcp_address_round_trip(name: str, port: i64) {
+    ensure host.sys_str_find(name, ":") < 0 && host.sys_str_find(name, "[") < 0 && host.sys_str_find(name, "]") < 0 else { return }
+    p = port & 65535
+    #assert(tcp_port_of(tcp_addr(name, p)) == p && tcp_host_of(tcp_addr(name, p)) == name)
+    v6 = "fe80::" + name
+    #assert(tcp_port_of(tcp_addr(v6, p)) == p && tcp_host_of(tcp_addr(v6, p)) == v6)
+    #assert(tcp_addr("[{v6}]", p) == tcp_addr(v6, p))
+}
+
+#law("the host of an address is what stands before its port, without a pair of brackets")
+tcp_host_parts() {
+    #assert(tcp_host_of("[::1]:80") == "::1" && tcp_host_of("h:80") == "h" && tcp_host_of(":80") == "")
+    #assert(tcp_host_of("[]:80") == "" && tcp_host_of("[h:80") == "[h" && tcp_host_of("h]:80") == "h]")
+    #assert(tcp_host_of("h") == "" && tcp_host_of("::1") == "" && tcp_host_of("") == "")
+}
+
+#law("a delimiter that is not in the first max bytes is reported as such, not looked for on the wire")
+tcp_read_until_full(text: str, max: i64) {
+    ensure host.sys_str_find(text, ";;") < 0 && max >= 0 && max <= host.sys_byte_len(text) else { return }
+    s = law_stream(text)
+    n = host.sys_byte_len(text)
+    why = ""
+    @s.read_until(";;", max) or err {
+        why = "{err}"
+        ""
+    }
+    #assert(why == "read_until limit" && s.buffered() == n)
+}
+
+#law("a port is a plain number up to 65535")
+tcp_port_range(port: i64) {
+    #assert(tcp_port_of("h:{port}") == if port >= 0 && port <= 65535 { port } else { -1 })
+    for ["", "h", "h:", ":", "h:x", "h:1x", "h:+1", "h: 1", "::1", "fe80::1:80", "[::1]", "h:18446744073709551617"] {
+        #assert(tcp_port_of(it) == -1)
+    }
+}
+
+#law("a separator is found wherever it is, and only then")
+tcp_contains_finds(a: str, needle: str, b: str) {
+    ensure needle != "" else { return }
+    #assert(tcp_contains(a + needle + b, needle))
+    #assert(tcp_contains(a, needle) == (host.sys_str_find(a, needle) >= 0))
+    #assert(tcp_has_colon(a) == tcp_contains(a, ":"))
+}
+
+#law("reads of any size deliver the buffered bytes once and in order")
+tcp_reads_in_order(text: str, first: i64, second: i64) {
+    ensure text != "" && first >= 1 && first <= 40 && second >= 1 && second <= 40 else { return }
+    s = law_stream(text)
+    total = s.buffered()
+    out = host.sys_str_to_bytes("")
+    left = total
+    for 0..total {
+        if left == 0 { break }
+        n = if index % 2 == 0 { first } else { second }
+        got = @s.read(n) or err { break }
+        #assert(got.len <= n && got.len > 0)
+        out = host.sys_bytes_concat(out, got)
+        left -= got.len
+        #assert(s.buffered() == left)
+    }
+    #assert(host.sys_bytes_to_str(out) == text && left == 0)
+}
+
+#law("read_exact gives exactly n bytes and keeps the others")
+tcp_read_exact(text: str, n: i64) {
+    s = law_stream(text)
+    total = s.buffered()
+    ensure n >= 0 && n <= total else { return }
+    got = @s.read_exact(n) or err { panic "refused" }
+    rest = @s.read_exact(total - n) or err { panic "refused" }
+    #assert(got.len == n && rest.len == total - n)
+    #assert(host.sys_bytes_to_str(host.sys_bytes_concat(got, rest)) == text)
+}
+
+#law("a failed read_exact loses nothing")
+tcp_read_exact_keeps(text: str, more: i64) {
+    ensure more >= 1 && more <= 100000 else { return }
+    s = law_stream(text)
+    total = s.buffered()
+    #assert((@s.read_exact(total + more) or "failed") == "failed")
+    #assert(s.buffered() == total)
+    #assert(host.sys_bytes_to_str(@s.read_exact(total) or "lost") == text)
+}
+
+#law("read_line splits at the first line end and drops only that")
+tcp_read_line(a: str, b: str) {
+    ensure host.sys_str_find(a, "\n") < 0 && host.sys_str_find(a, "\r") < 0 else { return }
+    for ["\n", "\r\n"] {
+        s = law_stream(a + it + b)
+        #assert((@s.read_line(100000) or "failed") == a)
+        #assert(s.buffered() == host.sys_byte_len(b))
+    }
+}
+
+#law("read_until never returns more than max bytes, and fails without losing any")
+tcp_read_until_limit(a: str, b: str, max: i64) {
+    ensure host.sys_str_find(a, ";") < 0 && max >= 0 && max <= 64 else { return }
+    s = law_stream(a + ";" + b)
+    total = s.buffered()
+    size = host.sys_byte_len(a) + 1
+    got = @s.read_until(";", max) or "limit"
+    if size <= max {
+        #assert(got == a + ";" && s.buffered() == total - size)
+    } else {
+        #assert(got == "limit" && s.buffered() == total)
+    }
+}
+
+#law("a closed stream refuses work and cannot be closed twice")
+tcp_closed(text: str) {
+    s = law_stream(text)
+    #assert(@s.close() && !@s.close())
+    #assert(s.buffered() == 0)
+    #assert((@s.read(1) or "closed") == "closed" && (@s.read_exact(0) or "closed") == "closed")
+    #assert((@s.read_until("x", 9) or "closed") == "closed" && (@s.write_str("x") or -1) == -1)
+}

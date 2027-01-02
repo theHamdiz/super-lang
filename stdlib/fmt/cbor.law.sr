@@ -1,0 +1,153 @@
+//! Laws for `std.fmt.cbor`: every value reads back as it was written, equal values have one
+//! deterministic encoding, floats keep their bits, and no bytes make the reader panic.
+
+/// A value that depends on every number of `xs`: atoms, and the containers around them.
+law_value(xs: [i64], depth: i64) : Cbor {
+    ensure len(xs) > 0 else { return Cbor.Null }
+    n = xs[0]
+    rest = xs.skip(1)
+    kind = (n & 0xFFFF) % (depth > 3 ? 8 : 12)
+    when kind {
+        0 => Cbor.Int(n)
+        1 => Cbor.Int(n >> 40)
+        2 => Cbor.Wide(n > 0, (1 << 63) | n)
+        3 => Cbor.Bytes(rest.map(it & 255))
+        4 => Cbor.Text("text {n}")
+        5 => Cbor.Float(law_finite(n))
+        6 => Cbor.Bool(n > 0)
+        7 => n > 0 ? Cbor.Undefined : Cbor.Simple(32 + ((n >> 20) & 127))
+        8 => Cbor.Tag(n, law_value(rest, depth + 1))
+        9 => Cbor.Array([law_value(rest, depth + 1), Cbor.Int(1)])
+        10 => Cbor.Array(rest.map(Cbor.Int(it)))
+        else => Cbor.Map([KeyValue.of("b{n}", law_value(rest, depth + 1)), KeyValue.{key: Cbor.Int(n), value: Cbor.Null}])
+    }
+}
+
+law_finite(n: i64) : f64 => host.sys_to_float(n >> 11) * power_of_two((n & 1023) - 500)
+
+#law("every value reads back as it was written, by either way of writing")
+cbor_round_trip(xs: [i64]) {
+    value = law_value(xs, 0)
+    data = value.encode() or [-1]
+    #assert((Cbor.decode(data) or Cbor.Simple(-1)) == value)
+    sorted = value.encode_sorted() or [-1]
+    back = Cbor.decode_with(sorted, DecodeOptions.{sorted: true}) or Cbor.Simple(-1)
+    #assert(len(sorted) == len(data) && (back.encode() or []) == sorted)
+}
+
+#law("any shorter piece of an item is refused, and so is a byte more")
+cbor_is_self_delimiting(xs: [i64]) {
+    data = law_value(xs, 0).encode() or [-1]
+    for 0..len(data) { #assert_err(Cbor.decode(data[0..it])) }
+    #assert_err(Cbor.decode(data + [0]))
+}
+
+#law("the head of an item gives back its kind and its argument")
+cbor_heads(major: i64, value: i64) {
+    ensure major >= 0 && major < 7 else { return }
+    out: [i64] = []
+    put_head(@out, major, value)
+    r = CborReader.{data: out, end: len(out), options: DecodeOptions.{sorted: true}}
+    h = @r.head() or Head.{major: -1, info: 0, value: 0, begin: 0}
+    #assert(h.major == major && h.value == value && h.info != 31 && r.at == len(out))
+}
+
+#law("bytes read back")
+cbor_bytes_round_trip(xs: [i64]) {
+    item = Cbor.Bytes(xs.map(it & 255))
+    #assert((Cbor.decode(item.encode() or []) or Cbor.Null) == item)
+}
+
+#law("text reads back")
+cbor_text_round_trip(text: str) {
+    item = Cbor.Text(text)
+    #assert((Cbor.decode(item.encode() or []) or Cbor.Null) == item)
+}
+
+#law("every whole number has the shortest head that holds it, and reads back")
+cbor_integers(n: i64) {
+    data = Cbor.Int(n).encode() or []
+    size = n < 0 ? ~n : n
+    want = size < 24 ? 1 : (size < 256 ? 2 : (size < 65536 ? 3 : (size <= 0xFFFF_FFFF ? 5 : 9)))
+    #assert(len(data) == want && data[0] >> 5 == (n < 0 ? 1 : 0))
+    #assert((Cbor.decode(data) or Cbor.Null) == Cbor.Int(n))
+}
+
+#law("numbers beyond i64 keep their sign and all 64 bits")
+cbor_wide_integers(bits: i64, negative: bool) {
+    ensure bits < 0 else { return }
+    data = Cbor.Wide(negative, bits).encode() or []
+    #assert(len(data) == 9 && (Cbor.decode(data) or Cbor.Null) == Cbor.Wide(negative, bits))
+}
+
+#law("a float gives its bits, and the bits the float")
+cbor_float_bits(x: f64) {
+    bits = bits_of(x)
+    back = float_from(bits, 11, 52)
+    if x != x {
+        #assert(back != back)
+    } else {
+        #assert(back == x && bits_of(back) == bits && (bits < 0) == (x < 0.0 || (x == 0.0 && 1.0 / x < 0.0)))
+    }
+}
+
+#law("every pattern of bits that is no NaN is the pattern of its float")
+cbor_bits_of_floats(bits: i64) {
+    x = float_from(bits, 11, 52)
+    if x == x { #assert(bits_of(x) == bits) } else { #assert(((bits >> 52) & 0x7FF) == 0x7FF) }
+}
+
+#law("every one of the 65,536 half-precision numbers is written with the same 16 bits again")
+cbor_half_floats() {
+    wrong = 0
+    for 0..65536 {
+        x = float_from(it, 5, 10)
+        if x == x && narrowed(bits_of(x), 5, 10) != it { wrong += 1 }
+    }
+    #assert(wrong == 0)
+}
+
+#law("a float is made narrower only when nothing is lost")
+cbor_narrow_floats(x: f64) {
+    ensure x == x else { return }
+    half = narrowed(bits_of(x), 5, 10)
+    single = narrowed(bits_of(x), 8, 23)
+    if half >= 0 { #assert(float_from(half, 5, 10) == x && single >= 0) }
+    if single >= 0 { #assert(float_from(single, 8, 23) == x) }
+    #assert((Cbor.decode(Cbor.Float(x).encode() or []) or Cbor.Null) == Cbor.Float(x))
+}
+
+#law("the deterministic encoding does not depend on the order of the entries")
+cbor_sorted_is_unique(a: i64, b: i64, name: str) {
+    ensure a != b else { return }
+    entries = [KeyValue.{key: Cbor.Int(a), value: Cbor.Int(1)}, KeyValue.{key: Cbor.Int(b), value: Cbor.Null}, KeyValue.of(name, Cbor.Int(a))]
+    data = Cbor.Map(entries).encode_sorted() or [-1]
+    #assert(data == (Cbor.Map([entries[2], entries[1], entries[0]]).encode_sorted() or [-2]))
+    #assert(data == (Cbor.Map([entries[1], entries[0], entries[2]]).encode_sorted() or [-3]))
+}
+
+#law("no bytes make the reader panic, and what it accepts can be written and read again")
+cbor_any_bytes(xs: [i64], head: i64) {
+    data = [head & 255] + xs.map(it & 255)
+    item = Cbor.decode(data) or err {
+        #assert("{err}" != "")
+        return
+    }
+    again = item.encode() or [-1]
+    #assert(len(again) <= len(data) && "{Cbor.decode(again) or Cbor.Simple(-1)}" == "{item}")
+}
+
+#law("what the strict reader accepts is the deterministic encoding of its value")
+cbor_strict_bytes(xs: [i64], head: i64) {
+    data = [head & 255] + xs.map(it & 255)
+    item = Cbor.decode_with(data, DecodeOptions.{sorted: true}) or return
+    #assert((item.encode_sorted() or [-1]) == data)
+}
+
+#law("numbers that are no bytes are refused")
+cbor_not_bytes(n: i64, at: i64) {
+    ensure n < 0 || n > 255 else { return }
+    data = [0x83, 1, 2, 3]
+    data[at & 3] = n
+    #assert_err(Cbor.decode(data))
+}

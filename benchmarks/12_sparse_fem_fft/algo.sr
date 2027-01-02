@@ -1,0 +1,187 @@
+// 12_sparse_fem_fft — 128×128 reaction-Poisson CSR, Jacobi-PCG ×20, 2D FFT low-pass bank.
+use std.math.core
+
+G = 128
+N = 16384
+ITERS = 20
+PI = 3.141592653589793
+NZMAX = 5 * N
+LANES = 32 // sums running side by side
+STRIP = 16 // columns transformed side by side, so few that they stay in the nearest cache
+
+build_system(@indptr: [i32], @indices: [u16], @values: [f32], @diag: [f32]) {
+    nz = 0
+    for i in 0..N {
+        row, col, d = i / G, i % G, 4.0 + i * 37 % 11 * 0.25
+        diag[i] = d
+        if row > 0 {
+            indices[nz], values[nz] = i - G, -1.0
+            nz += 1
+        }
+        if col > 0 {
+            indices[nz], values[nz] = i - 1, -1.0
+            nz += 1
+        }
+        indices[nz], values[nz] = i, d
+        nz += 1
+        if col < G - 1 {
+            indices[nz], values[nz] = i + 1, -1.0
+            nz += 1
+        }
+        if row < G - 1 {
+            indices[nz], values[nz] = i + G, -1.0
+            nz += 1
+        }
+        indptr[i + 1] = nz
+    }
+}
+
+matvec(indptr: [i32], indices: [u16], values: [f32], x: [f64], @out: [f64]) {
+    for r in 0..N {
+        s = 0.0
+        for k in indptr[r]..indptr[r + 1] { s += values[k] * x[indices[k]] }
+        out[r] = s
+    }
+}
+
+dot(a: [f64], b: [f64]) : f64 {
+    sum = [0.0; LANES]
+    for block in 0..N / LANES {
+        at = block * LANES
+        for l in 0..LANES { sum[l] += a[at + l] * b[at + l] }
+    }
+    s = 0.0
+    for l in 0..LANES { s += sum[l] }
+    s
+}
+
+// Solves A x = r from x = 0; r becomes the residual. `ap` holds A p, then the preconditioned residual z.
+pcg(
+    indptr: [i32],
+    indices: [u16],
+    values: [f32],
+    diag: [f32],
+    @x: [f64],
+    @r: [f64],
+    @p: [f64],
+    @ap: [f64]
+) : f64 {
+    for i in 0..N {
+        p[i] = r[i] / diag[i]
+        ap[i] = p[i]
+    }
+    rz = dot(r, ap)
+    for 0..ITERS {
+        matvec(indptr, indices, values, p, @ap)
+        alpha = rz / dot(p, ap)
+        for i in 0..N {
+            x[i] += alpha * p[i]
+            r[i] -= alpha * ap[i]
+            ap[i] = r[i] / diag[i]
+        }
+        rz_new = dot(r, ap)
+        beta = rz_new / rz
+        for i in 0..N { p[i] = ap[i] + beta * p[i] }
+        rz = rz_new
+    }
+    dot(r, r)
+}
+
+// The twiddle factors of every level: level l has 2^l of them, from place 2^l on.
+init_fft(@twr: [f64], @twi: [f64]) {
+    half = 1
+    while half < G {
+        ang = -PI / half
+        for k in 0..half { twr[half + k], twi[half + k] = cos(ang * k), sin(ang * k) }
+        half *= 2
+    }
+}
+
+// Swaps rows and columns.
+transpose(@m: [f64]) {
+    for i in 0..G {
+        for j in 0..i { m[i * G + j], m[j * G + i] = m[j * G + i], m[i * G + j] }
+    }
+}
+
+// Radix-2 FFT of every column. One step works on two rows, many columns at once.
+fft_columns(@re: [f64], @im: [f64], twr: [f64], twi: [f64]) {
+    for i in 0..G {
+        rv = 0
+        for b in 0..7 { rv = (rv << 1) | (i >> b & 1) }
+        if i < rv {
+            a, b = i * G, rv * G
+            for c in 0..G {
+                re[a + c], re[b + c] = re[b + c], re[a + c]
+                im[a + c], im[b + c] = im[b + c], im[a + c]
+            }
+        }
+    }
+    for strip in 0..G / STRIP {
+        half = 1
+        while half < G {
+            for i in 0..G / 2 {
+                k = i & (half - 1)
+                row = 2 * i - k
+                a, b = row * G + strip * STRIP, (row + half) * G + strip * STRIP
+                wr, wi = twr[half + k], twi[half + k]
+                for c in 0..STRIP {
+                    tr = re[b + c] * wr - im[b + c] * wi
+                    ti = re[b + c] * wi + im[b + c] * wr
+                    re[b + c] = re[a + c] - tr
+                    im[b + c] = im[a + c] - ti
+                    re[a + c] = re[a + c] + tr
+                    im[a + c] = im[a + c] + ti
+                }
+            }
+            half *= 2
+        }
+    }
+}
+
+// Two-dimensional FFT. Rows and columns of the result are exchanged; the next transform exchanges them back.
+fft2(@re: [f64], @im: [f64], twr: [f64], twi: [f64]) {
+    fft_columns(@re, @im, twr, twi)
+    transpose(@re)
+    transpose(@im)
+    fft_columns(@re, @im, twr, twi)
+}
+
++main() {
+    // Every matrix entry is a multiple of 1/4, so an f32 holds it exactly.
+    indptr: [i32] = [0; N + 1]
+    indices: [u16] = [0; NZMAX]
+    values: [f32] = [0.0; NZMAX]
+    diag: [f32] = [0.0; N]
+    build_system(@indptr, @indices, @values, @diag)
+    x, r, p, ap = [0.0; N], [0.0; N], [0.0; N], [0.0; N]
+    for i in 0..N { r[i] = ((i * 7 + (i / G) * 13) % 17 - 8) / 8.0 }
+    res = sqrt(pcg(indptr, indices, values, diag, @x, @r, @p, @ap))
+    xs = dot(x, x)
+
+    // The solver is done: its vectors now hold the spectrum of x (in x and r) and its filtered copy (in p and ap).
+    twr, twi = [0.0; G], [0.0; G]
+    init_fft(@twr, @twi)
+    for i in 0..N { r[i] = 0.0 }
+    fft2(@x, @r, twr, twi)
+
+    energy, corner = 0.0, 0.0
+    for cut in [64, 256, 1024] {
+        for ky in 0..G {
+            fy, row = if ky <= G / 2 { ky } else { G - ky }, ky * G
+            for kx in 0..G {
+                fx = if kx <= G / 2 { kx } else { G - kx }
+                keep = if fx * fx + fy * fy <= cut { 1.0 / N } else { 0.0 }
+                p[row + kx] = x[row + kx] * keep
+                ap[row + kx] = r[row + kx] * keep
+            }
+        }
+        fft2(@ap, @p, twr, twi) // with the parts exchanged it is the inverse transform
+        energy += dot(p, p)
+        corner += p[0] + p[N / 2 + G / 2] + p[N - 1]
+    }
+
+    cs = to_int(floor(sqrt(xs) * 1000000.0)) + to_int(floor(energy * 1000.0))
+    cs += to_int(floor(corner * 1000000.0)) + to_int(floor(res * 1000000000.0))
+    print("CHECKSUM={cs}")
+}

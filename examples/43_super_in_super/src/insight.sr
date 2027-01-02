@@ -1,0 +1,620 @@
+//! What an editor knows about a file: what every name in it means, and where that is declared.
+
+use std.core.str.{byte_at, byte_find, byte_find_from, byte_len, byte_slice, starts_with, to_i64}
+use std.sys.path.{path_dirname, path_join, path_stem}
+use captures
+use cases
+use checker
+use installed
+use lexer
+use macros
+use parser
+use pods
+use program
+use replaced
+use routes
+use sights
+use stage
+use token
+use tree
+use types
+use words
+
+/// What a name means at one place.
++Sense = {
+    Unknown
+    /// A variable or a parameter, by its key in `Sights.variables`.
+    Variable(key: str)
+    /// Functions or methods of one name; they differ in their parameters.
+    Functions(ids: _)
+    /// The numbers of these count within the program.
+    Value(id: i64)
+    Type(id: i64)
+    Conditional(id: i64)
+    Trait(id: i64)
+    Macro(id: i64)
+    Unit(id: i64)
+    /// A field of a struct.
+    Field(type: i64, at: i64)
+    Case(type: i64, at: i64)
+    /// What a case carries.
+    Payload(type: i64, case: i64, at: i64)
+    /// A method that a trait asks for.
+    Promise(of: i64, at: i64)
+    /// `Item: type` or `LIMIT = 10` in a type.
+    Member(type: i64, at: i64)
+    /// A type parameter, by its number in `Insight.scopes`.
+    Parameter(at: i64)
+}
+
++is_unknown(sense: Sense) : bool {
+    when sense {
+        Sense.Unknown => true
+        else => false
+    }
+}
+
+/// A type parameter, and where its name means it.
++Scope = {
+    /// `T: Ord`.
+    text: str
+    name: str
+    declared: i64
+    lo: i64
+    hi: i64
+    /// The declaration it belongs to.
+    of: str
+}
+
+/// Where something is declared.
++Spot = {
+    unit: i64
+    lo: i64
+    hi: i64
+}
+
++Insight = {
+    path: str
+    source: str
+    program: Program
+    sights: Sights
+    types: Types
+    /// The number of the file in the program.
+    unit: i64
+    /// The file as it is written.
+    module: Module
+    words: [Word]
+    scopes: [Scope]
+    /// `Trouble` with the file and with those it needs, at most one kind: what comes later follows from what is first.
+    troubles: _
+    /// The senses of names where they are declared, by place.
+    declared: _ = {}
+    /// Where the variables are declared that the file names, by key, and the types of parameters as they are written.
+    placed: _ = {}
+    params: _ = {}
+    /// The keys of parameters of functions, in contrast to those of `|a, b| => …`, and without types.
+    of_functions: _ = {}
+    /// The keys of variables by the places of their names, and the places that only store something.
+    uses: _ = {}
+    stores: _ = {}
+
+    /// The number of the first word at `from` or behind it.
+    first_word(self, from: i64) : i64 {
+        lo, hi = 0, len(self.words)
+        while lo < hi {
+            middle = (lo + hi) / 2
+            if self.words[middle].lo < from { lo = middle + 1 } else { hi = middle }
+        }
+        lo
+    }
+
+    /// The place of `name` at the beginning of a declaration at `from`, or -1.
+    name_near(self, from: i64, name: str) : i64 {
+        if !is_written(from) { return -1 }
+        first = self.first_word(from)
+        for first..first + 2 { if it < len(self.words) && self.words[it].text == name { return self.words[it].lo } }
+        -1
+    }
+
+    find_declared(@self) {
+        program, unit = self.program, self.unit
+        for function in program.functions {
+            if function.unit != unit { continue }
+            item = function.item
+            owner = function.owner
+            at = self.name_near(item.lo, item.name)
+            if at < 0 { continue }
+            ids = owner < 0 ? functions_in(program.units[unit].own, item.name) : program.methods_of(owner, item.name)
+            self.declared["{at}"] = Sense.Functions(len(ids) > 0 ? ids : [index])
+            for item.params {
+                if it.type.text() != "type" { self.of_functions["{it.lo}:{it.name}"] = true }
+                text = it.type.text()
+                if it.name == "self" && owner >= 0 { text = program.types[owner].name }
+                if text != "_" { self.params["{it.lo}:{it.name}"] = unmarked_text(text) }
+            }
+        }
+        for type in program.types { if type.unit == unit { @self.declare_type(index, type) } }
+        for value in program.values {
+            at = value.unit == unit ? self.name_near(value.lo, value.name) : -1
+            if at >= 0 { self.declared["{at}"] = Sense.Value(index) }
+        }
+        for entry in program.traits {
+            if entry.unit != unit { continue }
+            id = index
+            @self.declare(entry.item.lo, entry.item.name, Sense.Trait(id))
+            for entry.item.methods { @self.declare(it.lo, it.name, Sense.Promise(id, index)) }
+        }
+        for entry in program.conditionals { if entry.unit == unit { @self.declare(entry.item.lo, entry.item.name, Sense.Conditional(index)) } }
+        for entry in program.macros { if entry.unit == unit { @self.declare(entry.item.lo, entry.item.name, Sense.Macro(index)) } }
+        for self.scopes { @self.declare(it.declared, it.name, Sense.Parameter(index)) }
+        for key in self.sights.variables {
+            at = self.variable_place(self.sights.variables[key])
+            if at < 0 { continue }
+            self.placed[key] = at
+            self.declared["{at}"] = Sense.Variable(key)
+        }
+        for place in self.sights.uses {
+            key = self.sights.uses[place]
+            marked = to_i64(place) or 0
+            at = place_in(marked)
+            if mark_of(marked) != 0 && self.uses.has("{at}") { continue }
+            first = self.first_word(at)
+            if first < len(self.words) && self.words[first].lo == at && self.words[first].text == self.sights.variables[key].name {
+                self.uses["{at}"] = key
+            }
+        }
+        for place in self.sights.stores {
+            colon = byte_find(place, ":")
+            from = place_in(to_i64(byte_slice(place, 0, colon)) or 0)
+            at = self.name_behind(from, byte_slice(place, colon + 1, byte_len(place)))
+            if at < 0 { continue }
+            self.uses["{at}"] = self.sights.stores[place]
+            // `{a, b} = pair` names what it fills behind its beginning.
+            self.stores["{at}"] = byte_at(self.source, from) == 123
+        }
+    }
+
+    -declare(@self, from: i64, name: str, sense: Sense) {
+        at = self.name_near(from, name)
+        if at >= 0 { self.declared["{at}"] = sense }
+    }
+
+    -declare_type(@self, id: i64, type: TypeEntry) {
+        @self.declare(type.lo, type.name, Sense.Type(id))
+        for type.fields { @self.declare(it.lo, it.name, Sense.Field(id, index)) }
+        for type.members { @self.declare(it.lo, it.name, Sense.Member(id, index)) }
+        for case in type.cases {
+            at = index
+            @self.declare(case.lo, case.name, Sense.Case(id, at))
+            for field in case.fields {
+                // `amount: f64`: the name is the word before the type.
+                before = self.first_word(place_in(field[1].lo)) - 1
+                if before >= 0 && self.words[before].text == field[0] {
+                    self.declared["{self.words[before].lo}"] = Sense.Payload(id, at, index)
+                }
+            }
+        }
+    }
+
+    /// Where the name of a variable is written for the first time, or -1 for those that the language makes.
+    -variable_place(self, variable: Variable) : i64 {
+        name, at = variable.name, place_in(variable.at)
+        if !variable.is_param && ["it", "index", "err", "result", "acc", "_", ""].contains(name) { return -1 }
+        first = self.first_word(at)
+        if first < len(self.words) && self.words[first].text == name && self.words[first].lo <= at + 1 { return self.words[first].lo }
+        if first > 0 && self.words[first - 1].text == "in" {
+            // `for name in items`: `at` is the place of the items.
+            before = first - 1
+            while before > 0 && self.words[before].text != "for" {
+                before -= 1
+                if self.words[before].text == name { return self.words[before].lo }
+            }
+            return -1
+        }
+        self.name_behind(at, name)
+    }
+
+    /// The first `name` at `at` or a little behind it that may be a variable, or -1.
+    -name_behind(self, at: i64, name: str) : i64 {
+        first = self.first_word(at)
+        for first..first + MOST_BEHIND {
+            if it >= len(self.words) { break }
+            word = self.words[it]
+            if word.text == name && !word.member && !word.label { return word.lo }
+        }
+        // `name: i64 = 1`.
+        for first..first + 2 { if it < len(self.words) && self.words[it].text == name { return self.words[it].lo } }
+        -1
+    }
+
+    // --- what a name means ---
+
+    /// What the word with the number `at` means.
+    sense(self, at: i64) : Sense {
+        if at < 0 || at >= len(self.words) { return Sense.Unknown }
+        word = self.words[at]
+        place = "{word.lo}"
+        found = self.declared[place]
+        if found != none { return found }
+        key = self.uses[place]
+        if key != none { return Sense.Variable(key) }
+        imported = self.imported(word)
+        if !is_unknown(imported) { return imported }
+        if word.member { return self.member(at) }
+        if word.hashed {
+            when self.scope()["#" + word.text] {
+                Meaning.Macro { id } => { return Sense.Macro(id) }
+                else => {}
+            }
+            when self.scope()[word.text] {
+                Meaning.Value { id } => { return self.program.values[id].comptime ? Sense.Value(id) : Sense.Unknown }
+                else => { return Sense.Unknown }
+            }
+        }
+        if word.label { return self.field_named(word) }
+        // `str` is the type, unless a point makes it the module.
+        if word.fixed || TYPE_NAMES.has(word.text) && !word.called && byte_at(self.source, word.hi) != 46 { return Sense.Unknown }
+        scope = self.parameter_at(word.text, word.lo)
+        scope >= 0 ? Sense.Parameter(scope) : self.named(word.text, word.called)
+    }
+
+    /// The names that the file can use.
+    scope(self) : _ => self.program.units[self.unit].scope
+
+    /// The type parameter that `name` stands for at `at`, or -1.
+    parameter_at(self, name: str, at: i64) : i64 {
+        found = -1
+        for self.scopes { if it.name == name && it.lo <= at && at <= it.hi { found = index } }
+        found
+    }
+
+    /// What `name` means in the whole file.
+    named(self, name: str, called: bool) : Sense {
+        scope = self.scope()
+        if called {
+            ids = functions_in(scope, name)
+            if len(ids) > 0 { return Sense.Functions(ids) }
+        }
+        found = sense_of(scope["type " + name] or scope[name])
+        if is_unknown(found) { found = sense_of(scope["trait " + name]) }
+        if is_unknown(found) { found = sense_of(self.program.units[self.unit].spaces[name]) }
+        found
+    }
+
+    /// What `name` of the module with the number `unit` means for others.
+    exported(self, unit: i64, name: str) : Sense {
+        if unit < 0 { return Sense.Unknown }
+        names = self.program.units[unit].exports
+        ids = functions_in(names, name)
+        if len(ids) > 0 { return Sense.Functions(ids) }
+        found = sense_of(names["type " + name] or names[name])
+        is_unknown(found) ? sense_of(names["#" + name]) : found
+    }
+
+    /// A word of an import: a module, or what the file takes from it.
+    -imported(self, word: Word) : Sense {
+        for self.module.items {
+            when it {
+                Item.Use { item } => { if item.lo <= word.lo && word.lo < item.hi { return self.in_import(item, word) } }
+                else => {}
+            }
+        }
+        Sense.Unknown
+    }
+
+    -in_import(self, import: Import, word: Word) : Sense {
+        pairs = self.program.units[self.unit].imports.keep(it[0].lo == import.lo)
+        if word.text == "use" && len(pairs) > 0 { return Sense.Unit(pairs[0][1]) }
+        for pairs { if path_stem(self.program.units[it[1]].path) == word.text && import.path.contains(word.text) { return Sense.Unit(it[1]) } }
+        for pair in pairs {
+            found = self.exported(pair[1], word.text)
+            if !is_unknown(found) { return found }
+            for pair[0].renames {
+                if it[1] == word.text { return self.exported(pair[1], it[0]) }
+            }
+        }
+        for pairs { if it[0].alias == word.text || path_stem(self.program.units[it[1]].path) == word.text { return Sense.Unit(it[1]) } }
+        Sense.Unknown
+    }
+
+    /// The place right behind what stands before the point at the word, or -1.
+    before_point(self, word: Word) : i64 {
+        at = word.lo - 1
+        while at >= 0 && is_blank_byte(byte_at(self.source, at)) { at -= 1 }
+        if at < 0 || byte_at(self.source, at) != 46 { return -1 }
+        at -= 1
+        while at >= 0 && is_blank_byte(byte_at(self.source, at)) { at -= 1 }
+        at + 1
+    }
+
+    /// `receiver.name`.
+    -member(self, at: i64) : Sense {
+        word = self.words[at]
+        end = self.before_point(word)
+        if end < 0 { return Sense.Unknown }
+        found = self.part_of_type(at - 1, end, word.text)
+        if !is_unknown(found) { return found }
+        type = self.sights.ends["{end}"] or return Sense.Unknown
+        self.part_of(type, word.text, word.called)
+    }
+
+    /// `name` behind the word with the number `at`, if that is a type or a module and ends at `end`.
+    part_of_type(self, at: i64, end: i64, name: str) : Sense {
+        if at < 0 || self.words[at].hi != end { return Sense.Unknown }
+        when self.sense(at) {
+            Sense.Unit { id } => self.exported(id, name)
+            Sense.Type { id } => self.in_type(id, name)
+            Sense.Trait { id } => self.promised(id, name)
+            else => Sense.Unknown
+        }
+    }
+
+    -promised(self, id: i64, name: str) : Sense {
+        for self.program.traits[id].item.methods { if it.name == name { return Sense.Promise(id, index) } }
+        Sense.Unknown
+    }
+
+    /// `Type.name`.
+    -in_type(self, id: i64, name: str) : Sense {
+        entry = self.program.types[id]
+        at = entry.is_sum ? entry.position(name) : -1
+        if at >= 0 { return Sense.Case(id, at) }
+        ids = self.program.methods_of(id, name)
+        if len(ids) > 0 { return Sense.Functions(ids) }
+        for entry.members { if it.name == name { return Sense.Member(id, index) } }
+        for entry.fields { if it.name == name { return Sense.Field(id, index) } }
+        Sense.Unknown
+    }
+
+    /// `value.name` for a value of that type.
+    part_of(self, type: Type, name: str, called: bool) : Sense {
+        found = when handled(type) {
+            Type.Own { id } => self.in_type(id, name)
+            Type.Trait { key } => trait_id(key) < 0 ? Sense.Unknown : self.promised(trait_id(key), name)
+            Type.Module { unit } => { return self.exported(unit, name) }
+            Type.List { of: _ } => self.in_lists(name, "__Array")
+            Type.Map { of: _ } => self.in_lists(name, "__Map")
+            Type.Record { fields: _ } => called ? self.in_lists(name, "__Map") : Sense.Unknown
+            Type.Any => called ? self.in_lists(name, "__Array") : Sense.Unknown
+            else => Sense.Unknown
+        }
+        if !is_unknown(found) { return found }
+        id = id_of(handled(type))
+        if id >= 0 && self.program.types[id].is_sum {
+            for case in self.program.types[id].cases {
+                at = index
+                for case.fields { if it[0] == name { return Sense.Payload(id, at, index) } }
+            }
+        }
+        // `price.add_tax()` calls a function.
+        ids = called ? functions_in(self.scope(), name) : []
+        len(ids) > 0 ? Sense.Functions(ids) : Sense.Unknown
+    }
+
+    /// A method of arrays or maps, or the other one if only that has it.
+    -in_lists(self, name: str, kind: str) : Sense {
+        lists = self.program.lists()
+        found = Sense.Unknown
+        for self.program.types {
+            if it.unit != lists { continue }
+            ids = self.program.methods_of(index, name)
+            if len(ids) > 0 && (it.name == kind || is_unknown(found)) { found = Sense.Functions(ids) }
+        }
+        found
+    }
+
+    /// `name: value` in a new value of a struct.
+    -field_named(self, word: Word) : Sense {
+        size, type = -1, -1
+        for self.sights.made {
+            if it.lo <= word.lo && word.hi <= it.hi && (size < 0 || it.hi - it.lo < size) { size, type = it.hi - it.lo, it.type }
+        }
+        if type < 0 { return Sense.Unknown }
+        for self.program.types[type].fields { if it.name == word.text { return Sense.Field(type, index) } }
+        Sense.Unknown
+    }
+
+    // --- where it is ---
+
+    /// Does the word stand for a field and a variable, as in `{host}`?
+    is_pun(self, at: i64) : bool {
+        word = self.words[at]
+        if self.sights.puns.has("{word.lo}") { return true }
+        if !word.alone { return false }
+        if self.stores["{word.lo}"] == true { return true }
+        when self.declared["{word.lo}"] {
+            Sense.Variable { key } => !self.sights.variables[key].is_param && place_in(self.sights.variables[key].at) < word.lo
+            else => false
+        }
+    }
+
+    /// Where that is declared, if anywhere.
+    spot(self, sense: Sense) : Spot? {
+        program = self.program
+        when sense {
+            Sense.Variable { key } => {
+                // `it` begins with what it is taken from.
+                from = place_in(self.sights.variables[key].at)
+                at = self.placed[key] or return Spot{unit: self.unit, lo: from, hi: from}
+                Spot{unit: self.unit, lo: at, hi: at + byte_len(self.sights.variables[key].name)}
+            }
+            Sense.Functions { ids } => {
+                first = ids[0]
+                for ids { if program.functions[it].unit == program.functions[first].unit && program.functions[it].item.lo < program.functions[first].item.lo { first = it } }
+                self.named_spot(program.functions[first].unit, program.functions[first].item)
+            }
+            Sense.Value { id } => self.named_spot(program.values[id].unit, program.values[id])
+            Sense.Type { id } => self.named_spot(program.types[id].unit, program.types[id])
+            Sense.Conditional { id } => self.named_spot(program.conditionals[id].unit, program.conditionals[id].item)
+            Sense.Trait { id } => self.named_spot(program.traits[id].unit, program.traits[id].item)
+            Sense.Macro { id } => self.named_spot(program.macros[id].unit, program.macros[id].item)
+            Sense.Unit { id } => Spot{unit: id, lo: 0, hi: 0}
+            Sense.Field { type, at } => self.named_spot(program.types[type].unit, program.types[type].fields[at])
+            Sense.Case { type, at } => self.named_spot(program.types[type].unit, program.types[type].cases[at])
+            Sense.Member { type, at } => self.named_spot(program.types[type].unit, program.types[type].members[at])
+            Sense.Payload { type, case, at } => {
+                field = program.types[type].cases[case].fields[at]
+                from = program.types[type].cases[case].lo + byte_len(program.types[type].cases[case].name)
+                self.named_spot(program.types[type].unit, {name: field[0], lo: from})
+            }
+            Sense.Promise { of, at } => self.named_spot(program.traits[of].unit, program.traits[of].item.methods[at])
+            Sense.Parameter { at } => {
+                scope = self.scopes[at]
+                Spot{unit: self.unit, lo: scope.declared, hi: scope.declared + byte_len(scope.name)}
+            }
+            Sense.Unknown => none
+        }
+    }
+
+    -named_spot(self, unit: i64, item: _) : Spot {
+        name = unmarked(item.name)
+        from = place_in(item.lo)
+        at = find_name(self.program.units[unit].source, name, from)
+        at < 0 ? Spot{unit, lo: from, hi: from} : Spot{unit, lo: at, hi: at + byte_len(name)}
+    }
+
+    /// The same text for the same thing, whatever file it is seen from.
+    identity(self, sense: Sense) : str {
+        spot = self.spot(sense) or return ""
+        "{self.program.units[spot.unit].path}:{spot.lo}"
+    }
+}
+
+/// The types of the language.
+TYPE_NAMES = {str: true, bool: true, i64: true, f64: true, i8: true, i16: true, i32: true, u8: true, u16: true, u32: true, u64: true, f32: true, void: true, type: true}
+
+/// So many names may stand in a pattern or before a `=`.
+MOST_BEHIND = 48
+
+/// The first `name` at `from` or behind it that is a whole word, or -1.
++find_name(source: str, name: str, from: i64) : i64 {
+    if name == "" { return -1 }
+    at = byte_find_from(source, name, from)
+    while at >= 0 {
+        if !is_name_byte(byte_at(source, at - 1)) && !is_name_byte(byte_at(source, at + byte_len(name))) { return at }
+        at = byte_find_from(source, name, at + 1)
+    }
+    -1
+}
+
+sense_of(meaning: _) : Sense {
+    if meaning == none { return Sense.Unknown }
+    when meaning {
+        Meaning.Functions { ids } => Sense.Functions(ids)
+        Meaning.Value { id } => Sense.Value(id)
+        Meaning.Type { id } => Sense.Type(id)
+        Meaning.Unit { id } => Sense.Unit(id)
+        Meaning.Trait { id } => Sense.Trait(id)
+        Meaning.Conditional { id } => Sense.Conditional(id)
+        Meaning.Macro { id } => Sense.Macro(id)
+        Meaning.Unclear => Sense.Unknown
+    }
+}
+
+/// Looks at the file `path` with the text `source`. `open` has the texts of other files that are not saved yet, by path.
++insight(path: str, source: str, open: _) : Insight {
+    texts = open
+    texts[path] = source
+    program = Program{library: library_root(), open: texts}
+    root = package_of(path_dirname(path))
+    if root != none { program.packages = packages_of(root, false) or [] }
+    _ = @program.load(subject_of(path))
+    _ = @program.load_laws(0)
+    _ = @program.load(path)
+    _ = @program.load(path_join(program.library, LISTS))
+    if program.has_cases() { _ = @program.load(path_join(program.library, CASES)) }
+    unit = program.known[path] or 0
+    troubles = program.troubles
+    @program.resolve()
+    if len(troubles) == 0 { troubles = program.troubles }
+    tested = program.units.map(it.home == 0 ? index : -1).keep(it >= 0)
+    program = with_routes(expanded(program, tested))
+    if len(program.troubles) == 0 { program = with_cases(with_replacements(program, tested), tested) }
+    if len(troubles) == 0 { troubles = program.troubles }
+    program = staged(program, tested)
+    if len(troubles) == 0 { troubles = program.troubles }
+    sights = sights_of(program, tested, unit)
+    if len(troubles) == 0 { troubles = sights.troubles + lost_changes(program, tested) }
+    // The program that the code is built into may have functions which are not known here.
+    troubles = troubles.keep(!starts_with(it.problem.message, "the host has no function"))
+    module = parse(source).module
+    view = Insight{
+        path, source, program, sights, types: Types{entries: program.types, traits: program.traits}, unit, module
+        words: names_used(source), scopes: scopes_in(module), troubles
+    }
+    @view.find_declared()
+    view
+}
+
+/// The type parameters of a file, those of methods after those of their types.
+scopes_in(module: Module) : [Scope] {
+    found: [Scope] = []
+    for entry in module.items {
+        when entry {
+            Item.Struct { item } => @found.extend(scopes_of_type(item, item.name))
+            Item.Extend { item } => @found.extend(scopes_of_type(item, item.name))
+            Item.Sum { item } => @found.extend(scopes_of_type(item, item.name))
+            Item.Trait { item } => @found.extend(scopes_of(item.generics + item.members.keep(it.is_type), item, item.name))
+            Item.Fn { item } => @found.extend(scopes_of(item.generics, item, item.name))
+            else => {}
+        }
+    }
+    found
+}
+
+scopes_of_type(item: _, name: str) : [Scope] {
+    found = scopes_of(item.generics + item.members.keep(it.is_type), item, name)
+    for method in item.methods { @found.extend(scopes_of(method.generics, method, "{name}.{method.name}")) }
+    found
+}
+
+scopes_of(params: _, item: _, of: str) : [Scope] {
+    found: [Scope] = []
+    for params { @found.push(Scope{text: with_bounds(it), name: it.name, declared: it.lo, lo: item.lo, hi: item.hi, of}) }
+    found
+}
+
+/// `T: Ord + Into[str]`.
++with_bounds(param: _) : str {
+    bounds = []
+    for bound in param.bounds {
+        at = index
+        types = param.bound_types.keep(it.at == at)
+        @bounds.push(len(types) == 0 ? unmarked(bound) : unmarked(bound) + "[" + types_text(types[0].types) + "]")
+    }
+    len(bounds) == 0 ? param.name : param.name + ": " + bounds.join(" + ")
+}
+
+/// Is it written in the file, and not by a macro or the compiler?
+is_written(at: i64) : bool => at >= 0 && mark_of(at) == 0
+
++is_type_sense(sense: Sense) : bool {
+    when sense {
+        Sense.Type { id: _ } => true
+        Sense.Conditional { id: _ } => true
+        Sense.Trait { id: _ } => true
+        Sense.Parameter { at: _ } => true
+        else => false
+    }
+}
+
+test "what names mean" {
+    source = [
+        "+User = \{", "    name: str", "", "    greet(self, other: str) : str => \"\{self.name} and \{other}\"", "}", "",
+        "twice(n: i64) => n * 2", "", "LIMIT = 3", "",
+        "+main() \{", "    user = User\{name: \"A\"}", "    total = 0", "    for x in 0..LIMIT \{ total += twice(x) }",
+        "    print(user.greet(\"\{total}\"))", "}", "",
+    ].join("\n")
+    view = insight("/nowhere/a.sr", source, {})
+    assert_eq(view.troubles.map(it.problem.message), [])
+    told = []
+    for word in view.words {
+        sense = view.sense(index)
+        spot = view.spot(sense) or continue
+        if spot.unit == view.unit && spot.lo != word.lo { @told.push("{word.text} {line_at(source, word.lo)}>{line_at(source, spot.lo)}") }
+    }
+    assert_eq(told, [
+        "self 4>4", "name 4>2", "other 4>4", "n 7>7", "User 12>1", "name 12>2", "LIMIT 14>9", "total 14>13", "twice 14>7", "x 14>14",
+        "user 15>12", "greet 15>4", "total 15>13",
+    ])
+}

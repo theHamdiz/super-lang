@@ -1,0 +1,307 @@
+//! Which rounds of a `par` loop can run at the same time. The loop gives the same result as one after the other: its code
+//! neither stops the program nor touches a value with a tag, and the rounds share only sums and different elements.
+
+use std.core.str.{byte_at, byte_find, byte_len, byte_slice, NL, split, starts_with}
+use checker
+use lexer.{is_name_byte}
+use tree
+use views
+use walk
+
+/// What the code of such a loop may call.
+HARMLESS = {
+    IS_ROW: true, add_i: true, atan2: true, ceil: true, cos: true, exp: true, fabs: true, floor: true, fmod: true, for: true
+    if: true, int64_t: true, log: true, mul_i: true, nearest_integer: true, pow: true, round: true, shl_i: true, shr_i: true
+    shr_u: true, sin: true, sqrt: true, sub_i: true, tan: true, trunc: true
+}
+
+/// Words that stand in code for values with tags, or that leave the loop.
+BARRED = {V: true, goto: true, return: true}
+
+/// Stands before the lines of a loop that threads may share, followed by the first number, the end and the sums.
+MARK = "#pragma sup_share|"
+
+/// The lines of the C loop with a mark before them, or none if its rounds cannot be shared. `outside` has the
+/// variables around the loop by name, `element` is the one that counts from `first` to `end`.
++in_threads(lines: _, body: Block, outside: _, element: str, first: str, end: str) : _ {
+    if !lines.all(starts_with(it, "#pragma") || is_harmless(it)) || leaves(body) { return none }
+    sums = sums_of(body, outside, element) or return none
+    // Loops inside of it stay with the thread of their round.
+    [MARK + ([first, end] + sums).join("|")] + lines.keep(!starts_with(it, "#pragma"))
+}
+
+is_harmless(code: str) : bool {
+    at = 0
+    size = byte_len(code)
+    while at < size {
+        from = at
+        while at < size && is_name_byte(byte_at(code, at)) { at += 1 }
+        if at == from {
+            at += 1
+            continue
+        }
+        word = byte_slice(code, from, at)
+        if BARRED.has(word) || at < size && byte_at(code, at) == 40 && !HARMLESS.has(word) { return false }
+    }
+    true
+}
+
+/// The C names of the variables that the rounds add to, or none if a round needs another in some other way.
+sums_of(body: Block, outside: _, element: str) : _ {
+    exprs = in_block(body)
+    uses = Uses{}
+    @uses.see_all(exprs)
+    if [element, "it", "index"].any(uses.changed.has(it)) { return none }
+    sums = []
+    for path in uses.changed {
+        name = first_name(path)
+        if !outside.has(name) { continue }
+        variable = outside[name]
+        if name != path || variable.kind != WHOLE || !variable.is_raw { return none }
+        mentioned = 0
+        for exprs { mentioned += mentions(it, path) }
+        if mentioned != added(exprs, path) || !is_word(variable.place) { return none }
+        @sums.push(variable.place)
+    }
+    for list in uses.written {
+        if !outside.has(first_name(list)) { continue }
+        // Loops inside have their own `it`.
+        if has_round(body, element) { return none }
+        if uses.whole.has(list) || uses.walked.has(list) || uses.counts[list] != own_places(exprs, list, element) { return none }
+    }
+    sums
+}
+
+is_word(code: str) : bool {
+    for 0..byte_len(code) { if !is_name_byte(byte_at(code, it)) { return false } }
+    true
+}
+
+first_name(path: str) : str {
+    for 0..byte_len(path) { if byte_at(path, it) == 46 { return byte_slice(path, 0, it) } }
+    path
+}
+
+/// How often is something added to the variable `name` in a statement of its own?
+added(exprs: _, name: str) : i64 {
+    count = 0
+    for expr in exprs {
+        when expr.kind {
+            ExprKind.Assign { op, place, value } => { if op == "+=" && variable(place) == name && mentions(value, name) == 0 { count += 1 } }
+            else => {}
+        }
+        count += added(parts(expr), name)
+    }
+    count
+}
+
+/// How often is the element of `list` that has the number of the round read or changed?
+own_places(exprs: _, list: str, element: str) : i64 {
+    count = 0
+    for expr in exprs {
+        when expr.kind {
+            ExprKind.Index { base, at } => { if path_of(base) == list && variable(at) == element { count += 1 } }
+            else => {}
+        }
+        count += own_places(parts(expr), list, element)
+    }
+    count
+}
+
+/// Is there a `break` for the loop itself?
+leaves(body: Block) : bool => body.stmts.any(leaves_by(it))
+
+leaves_by(stmt: Stmt) : bool {
+    when stmt.kind {
+        StmtKind.Break => true
+        StmtKind.Guarded { stmt: inner, cond: _ } => leaves_by(inner)
+        StmtKind.Scope { body: inner } => leaves(inner)
+        StmtKind.Ensure { cond: _, otherwise } => leaves(otherwise)
+        StmtKind.When { subjects: _, arms } => arms.any(leaves_in(it.body))
+        else => is_loop(stmt) ? false : in_stmt(stmt).any(leaves_in(it))
+    }
+}
+
+leaves_in(expr: Expr) : bool {
+    when expr.kind {
+        ExprKind.If { cond: _, yes, no } => leaves(yes) || no != none && leaves(no)
+        ExprKind.Block { block } => leaves(block)
+        ExprKind.OrErr { value: _, body } => leaves(body)
+        else => parts(expr).any(leaves_in(it))
+    }
+}
+
+/// A function with the statements `lines`. Before it stands one for each loop in it that has a mark: threads run that
+/// one with variables of their own.
++with_shared_loops(head: str, lines: _) : str {
+    before = ""
+    after = []
+    at = 0
+    while at < len(lines) {
+        if !starts_with(lines[at], MARK) {
+            @after.push(lines[at])
+            at += 1
+            continue
+        }
+        end = end_of_block(lines, at + 1)
+        name = function_name(head) + "_share{at}"
+        shared = shared_loop(name, [head] + lines.take(at), lines[at], lines.take(end).skip(at + 1))
+        if shared == none {
+            @after.extend(lines.take(end).skip(at + 1))
+        } else {
+            before += shared.function
+            @after.push(shared.call)
+        }
+        at = end
+    }
+    before + head + " \{\n" + after.join(NL) + "\n}\n"
+}
+
+Shared = {
+    function: str
+    call: str
+}
+
+/// The loop `lines` as the function `name`, and a call of it. None if it uses something whose type does not show.
+shared_loop(name: str, before: _, mark: str, lines: _) : Shared? {
+    told = split(mark, "|")
+    sums = told.skip(3)
+    fields, starts, given = [], [], []
+    for word in words_in(lines) {
+        if type_in(lines, word) != none { continue }
+        type = type_in(before, word) or return none
+        own = byte_find(type, "restrict") >= 0 ? byte_slice(type, 0, byte_find(type, "restrict")) : type
+        @fields.push("{own} {word};")
+        if sums.contains(word) {
+            @starts.push("{type} {word} = 0;")
+        } else {
+            @starts.push("{type} {word} = of->{word};")
+            @given.push(".{word} = {word}")
+        }
+    }
+    counter = split(byte_slice(lines[0], byte_len("for (int64_t "), byte_len(lines[0])), " ")[0]
+    code = ["struct {name} \{"] + fields + ["int64_t _;", "};", "static void {name}(void *with, SupShare *share) \{", "struct {name} *of = with;"]
+    @code.extend(starts + ["int64_t from, to;", "while (sup_rounds(share, &from, &to))"])
+    @code.extend(["for (int64_t {counter} = from; {counter} < to; {counter}++) \{"] + lines.skip(1))
+    listed = given.join(", ")
+    call = ["struct {name} of = \{{listed}};", "sup_share({name}, &of, {told[1]}, {told[2]});"]
+    if len(sums) > 0 {
+        @code.push("sup_share_lock();")
+        for sums {
+            @code.push("of->{it} = add_i(of->{it}, {it});")
+            @call.push("{it} = add_i({it}, of.{it});")
+        }
+        @code.push("sup_share_unlock();")
+    }
+    Shared{function: code.join(NL) + "\n}\n", call: "\{\n" + call.join(NL) + "\n}"}
+}
+
+/// Where the block ends that begins in the line `at`.
+end_of_block(lines: _, at: i64) : i64 {
+    depth = 0
+    for i in at..len(lines) {
+        for 0..byte_len(lines[i]) {
+            byte = byte_at(lines[i], it)
+            if byte == 123 { depth += 1 }
+            if byte == 125 { depth -= 1 }
+        }
+        if depth == 0 { return i + 1 }
+    }
+    len(lines)
+}
+
+/// The name in front of the parameters.
+function_name(head: str) : str {
+    end = byte_find(head, "(")
+    from = end
+    while from > 0 && is_name_byte(byte_at(head, from - 1)) { from -= 1 }
+    byte_slice(head, from, end)
+}
+
+/// Words of C that are no variables.
+PLAIN = {if: true, else: true, for: true, while: true, break: true, continue: true, true: true, false: true, nullptr: true, restrict: true, const: true}
+
+/// The variables that the harmless code `lines` mentions.
+words_in(lines: _) : _ {
+    found = {}
+    for code in lines {
+        at = 0
+        size = byte_len(code)
+        while at < size {
+            from = at
+            while at < size && is_name_byte(byte_at(code, at)) { at += 1 }
+            if at == from {
+                at += 1
+                continue
+            }
+            word = byte_slice(code, from, at)
+            first = byte_at(code, from)
+            is_field = from > 0 && (byte_at(code, from - 1) == 46 || from > 1 && byte_slice(code, from - 2, from) == "->")
+            is_called = at < size && byte_at(code, at) == 40
+            if first >= 48 && first <= 57 || is_field || is_called || PLAIN.has(word) || is_type(word) { continue }
+            found[word] = true
+        }
+    }
+    found.keys()
+}
+
+is_type(word: str) : bool {
+    if [
+        "int64_t", "double", "bool", "V", "uint8_t", "int8_t", "uint16_t", "int16_t", "uint32_t", "int32_t", "float", "int", "char"
+    ].contains(word) { return true }
+    byte_len(word) > 1 && byte_at(word, 0) == 83 && is_number(byte_slice(word, 1, byte_len(word)))
+}
+
+is_number(text: str) : bool {
+    for 0..byte_len(text) { if byte_at(text, it) < 48 || byte_at(text, it) > 57 { return false } }
+    true
+}
+
+/// The type of the variable `name` if one of `lines` declares it: `int64_t a = 1, *b = c;`, or a parameter.
+type_in(lines: _, name: str) : str? {
+    for lines { return declared_in(it, name) or continue }
+    none
+}
+
+declared_in(line: str, name: str) : str? {
+    // The type that a name behind a comma gets, for every pair of brackets around this place.
+    types = [""]
+    stars = ""
+    is_new = false
+    at = 0
+    size = byte_len(line)
+    while at < size {
+        byte = byte_at(line, at)
+        if !is_name_byte(byte) {
+            at += 1
+            if byte == 32 { continue }
+            if byte == 42 {
+                stars += "*"
+                continue
+            }
+            if [40, 91, 123].contains(byte) { @types.push("") }
+            if [41, 93, 125].contains(byte) && len(types) > 1 { _ = @types.pop() }
+            if byte == 59 { types[len(types) - 1] = "" }
+            stars = ""
+            is_new = byte == 44 && types[len(types) - 1] != ""
+            continue
+        }
+        from = at
+        while at < size && is_name_byte(byte_at(line, at)) { at += 1 }
+        word = byte_slice(line, from, at)
+        if is_type(word) {
+            types[len(types) - 1] = word
+            stars = ""
+            is_new = true
+        } else if word == "restrict" {
+            stars += "restrict"
+        } else {
+            if is_new && word == name {
+                row = at < size && byte_at(line, at) == 91 ? "*" : ""
+                return types[len(types) - 1] + " " + stars + row
+            }
+            is_new = false
+        }
+    }
+    none
+}

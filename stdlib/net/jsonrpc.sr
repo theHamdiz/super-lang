@@ -1,0 +1,795 @@
+//! std.net.jsonrpc — JSON-RPC 2.0 without a transport
+//!
+//! Import with:
+//!   use std.net.jsonrpc
+//!
+//! A server registers methods and hands every text it receives to `handle`, which gives the text to
+//! send back, if any. Parameters and results are JSON texts, so that each method decodes what it
+//! expects and nothing in between builds a tree:
+//!
+//!   methods = RpcMethods.new()
+//!   _ = @methods.on("add", |params| => {
+//!       pair = json_decode(Pair, params) or err { return RpcReply.Fail(RpcError.invalid_params("{err}")) }
+//!       RpcReply.ok(pair.a + pair.b)
+//!   })
+//!   answer = methods.handle(text) or return        // nothing to send for notifications
+//!
+//! A client numbers its calls with `RpcCalls` and finds the call of each answer. Both directions can
+//! share one connection: `rpc_parse` tells requests and answers apart.
+//!
+//! On a stream, `RpcDecoder` cuts the bytes into messages, however they arrive: one message a line,
+//! or with a `Content-Length` header before each, as language servers do.
+
+use std.core.collections
+use std.core.str
+use std.fmt.json
+
+/// The text was not JSON.
++RPC_PARSE_ERROR = -32700
+/// The JSON was not a request.
++RPC_INVALID_REQUEST = -32600
+/// No such method.
++RPC_METHOD_NOT_FOUND = -32601
+/// The parameters do not fit the method.
++RPC_INVALID_PARAMS = -32602
+/// The method failed for a reason inside of the server.
++RPC_INTERNAL_ERROR = -32603
+/// Codes from here to `RPC_SERVER_ERROR_LAST` are for errors that a server defines.
++RPC_SERVER_ERROR_FIRST = -32099
+/// See `RPC_SERVER_ERROR_FIRST`.
++RPC_SERVER_ERROR_LAST = -32000
+
+/// Longest message that a decoder takes unless it is told otherwise: 16 MiB.
++RPC_MAX_MESSAGE = 16777216
+
+/// Longest group of headers before a message.
+RPC_MAX_HEAD = 8192
+
+/// What tells calls apart. A number must be whole and fit an `i64`.
++RpcId = {
+    /// The usual kind.
+    Number(value: i64)
+    /// Any text, also an empty one.
+    Text(value: str)
+    /// The identity of an answer to something that could not be read. A client should not use it.
+    Null
+
+    /// The JSON text.
+    encode(self) : str {
+        when self {
+            RpcId.Number { value } => "{value}"
+            RpcId.Text { value } => json_quote(value)
+            RpcId.Null => "null"
+        }
+    }
+
+    /// The identity that the JSON text `raw` stands for, or `none` for a fraction, a number that is
+    /// too large, and everything that is neither number, text nor null.
+    parse(raw: str) : RpcId? {
+        when json_type(raw) {
+            "null" => RpcId.Null
+            "number" => {
+                value = json_parse_int(raw) or return none
+                RpcId.Number(value)
+            }
+            "string" => RpcId.Text(json_unescape(raw[1..(char_count(raw) - 1)]))
+            else => none
+        }
+    }
+}
+
+/// The error of an answer.
++RpcError = {
+    /// Codes from -32768 to -32000 belong to the protocol; a program uses others for its own errors.
+    code: i64
+    /// One short sentence.
+    message: str
+    /// More about it, as a JSON text, or "" for nothing.
+    data: str = ""
+
+    /// The text was not JSON.
+    parse_error() : RpcError => .{code: RPC_PARSE_ERROR, message: "Parse error"}
+
+    /// The JSON was not a request; `why` goes to `data`.
+    invalid_request(why: str) : RpcError {
+        RpcError{code: RPC_INVALID_REQUEST, message: "Invalid Request", data: rpc_reason(why)}
+    }
+
+    /// There is no method `method`.
+    method_not_found(method: str) : RpcError {
+        RpcError{code: RPC_METHOD_NOT_FOUND, message: "Method not found", data: rpc_reason(method)}
+    }
+
+    /// The parameters do not fit; `why` goes to `data`.
+    invalid_params(why: str) : RpcError {
+        RpcError{code: RPC_INVALID_PARAMS, message: "Invalid params", data: rpc_reason(why)}
+    }
+
+    /// The server is at fault; `why` goes to `data`, so do not put secrets there.
+    internal(why: str) : RpcError {
+        RpcError{code: RPC_INTERNAL_ERROR, message: "Internal error", data: rpc_reason(why)}
+    }
+
+    /// Does the code belong to the protocol?
+    reserved(self) : bool => self.code >= -32768 && self.code <= -32000
+
+    /// The JSON text. Fails if `data` is not JSON.
+    encode(self) : str! {
+        out = "\{\"code\":{self.code},\"message\":{json_quote(self.message)}"
+        if self.data != "" {
+            data = json_compact(self.data) or fail "jsonrpc: the data of an error is not JSON"
+            out += ",\"data\":{data}"
+        }
+        out + "}"
+    }
+}
+
+rpc_reason(why: str) : str => why == "" ? "" : json_quote(why)
+
+/// One message.
++RpcMessage = {
+    /// A call that wants an answer. `params` is the JSON text of a list or object, or "" for none.
+    Request(id: RpcId, method: str, params: str)
+    /// A call without an answer.
+    Notification(method: str, params: str)
+    /// The answer to a call that went well, as JSON text.
+    Response(id: RpcId, result: str)
+    /// The answer to a call that failed.
+    Failure(id: RpcId, error: RpcError)
+    /// Something that was received and is none of these. `error` says what to answer.
+    Invalid(error: RpcError)
+
+    /// The JSON text on one line. Fails for what must not be sent: parameters that are no list or
+    /// object, a result or data that is not JSON, and an `Invalid`.
+    encode(self) : str! {
+        when self {
+            RpcMessage.Request { id, method, params } => {
+                rest = rpc_call(method, params) or err { fail err }
+                "\{\"jsonrpc\":\"2.0\",\"id\":{id.encode()},{rest}}"
+            }
+            RpcMessage.Notification { method, params } => {
+                rest = rpc_call(method, params) or err { fail err }
+                "\{\"jsonrpc\":\"2.0\",{rest}}"
+            }
+            RpcMessage.Response { id, result } => {
+                value = json_compact(result) or fail "jsonrpc: the result is not JSON"
+                "\{\"jsonrpc\":\"2.0\",\"id\":{id.encode()},\"result\":{value}}"
+            }
+            RpcMessage.Failure { id, error } => {
+                value = error.encode() or err { fail err }
+                "\{\"jsonrpc\":\"2.0\",\"id\":{id.encode()},\"error\":{value}}"
+            }
+            RpcMessage.Invalid => fail "jsonrpc: an invalid message is not sent"
+        }
+    }
+}
+
+/// The members `method` and `params`.
+rpc_call(method: str, params: str) : str! {
+    if params == "" { return "\"method\":{json_quote(method)}" }
+    value = json_compact(params) or ""
+    kind = json_type(value)
+    ensure kind == "array" || kind == "object" else { fail "jsonrpc: parameters must be a JSON list or object" }
+    "\"method\":{json_quote(method)},\"params\":{value}"
+}
+
+/// What one text held.
++RpcPacket = {
+    /// Was it a list of messages? Then the answers go back as one list too.
+    batch: bool = false
+    /// The messages. What cannot be read at all, and an empty list, give one `Invalid`.
+    messages: [RpcMessage]
+}
+
+/// Read a text that was received. Every message is tested on its own, so that one `Invalid` in a
+/// batch does not affect the others: the version must be "2.0", no member of the protocol may
+/// appear twice, the method must be a text and the parameters a list or object, and an answer has an
+/// `id` and either a result or an error with a whole number and a text. Other members are ignored.
++rpc_parse(text: str) : RpcPacket {
+    if !json_valid(text) { return RpcPacket{messages: [RpcMessage.Invalid(RpcError.parse_error())]} }
+    if json_type(text) != "array" { return RpcPacket{messages: [rpc_message(text)]} }
+    messages: [RpcMessage] = []
+    for json_array_items(text) { @messages.push(rpc_message(it)) }
+    if len(messages) == 0 { return RpcPacket{messages: [rpc_invalid("an empty batch")]} }
+    RpcPacket{batch: true, messages}
+}
+
+rpc_invalid(why: str) : RpcMessage => RpcMessage.Invalid(RpcError.invalid_request(why))
+
+/// The message that the valid JSON text `raw` stands for.
+rpc_message(raw: str) : RpcMessage {
+    if json_type(raw) != "object" { return rpc_invalid("not an object") }
+    has: {str: i64} = {}
+    for json_object_keys(raw) { has[it] = (has[it] or 0) + 1 }
+    for ["jsonrpc", "id", "method", "params", "result", "error"] {
+        if (has[it] or 0) > 1 { return rpc_invalid("{it} appears twice") }
+    }
+    version = json_get_str(raw, "jsonrpc") or ""
+    if version != "2.0" { return rpc_invalid("jsonrpc must be \"2.0\"") }
+    id = RpcId.Null
+    if has.has("id") { id = RpcId.parse(json_get_raw_or(raw, "id", "")) or return rpc_invalid("id must be a text, a whole number or null") }
+    if has.has("method") {
+        if has.has("result") || has.has("error") { return rpc_invalid("both a call and an answer") }
+        method = json_get_str(raw, "method") or return rpc_invalid("method must be a text")
+        params = json_get_raw_or(raw, "params", "")
+        kind = json_type(params)
+        if params != "" && kind != "array" && kind != "object" { return rpc_invalid("params must be a list or an object") }
+        if has.has("id") { return RpcMessage.Request(id, method, params) }
+        return RpcMessage.Notification(method, params)
+    }
+    if has.has("result") == has.has("error") { return rpc_invalid("neither a call nor an answer") }
+    if !has.has("id") { return rpc_invalid("an answer without id") }
+    if has.has("result") { return RpcMessage.Response(id, json_get_raw_or(raw, "result", "null")) }
+    error = json_get_raw_or(raw, "error", "")
+    code = json_get_int(error, "code") or return rpc_invalid("the code of an error must be a whole number")
+    message = json_get_str(error, "message") or return rpc_invalid("the message of an error must be a text")
+    RpcMessage.Failure(id, RpcError{code, message, data: json_get_raw_or(error, "data", "")})
+}
+
+/// The text for several messages at once. Fails if there is none, or if one cannot be sent.
++rpc_batch(messages: [RpcMessage]) : str! {
+    ensure len(messages) > 0 else { fail "jsonrpc: an empty batch" }
+    parts: [str] = []
+    for m in messages {
+        text = m.encode() or err { fail err }
+        @parts.push(text)
+    }
+    json_array(parts)
+}
+
+// --- the side that answers ------------------------------------------------------
+
+/// What a method gives.
++RpcReply = {
+    /// The result as JSON text.
+    Done(result: str)
+    /// The method failed.
+    Fail(error: RpcError)
+
+    /// Any value as result: `RpcReply.ok(42)`. Use `none` when there is nothing to say.
+    ok(value: _) : RpcReply => RpcReply.Done(json_encode(value))
+}
+
+/// The methods of a server, by name.
+///
+/// A method is a function from the text of its parameters, "" if there were none, to a reply. What
+/// it changes must be a `state`, a `shared` cell or behind a channel, as for every function value.
++RpcMethods = {
+    -table: Dict[str, Fn[str, RpcReply]]
+
+    /// No methods.
+    new() : RpcMethods => .{table: Dict[str, Fn[str, RpcReply]].new()}
+
+    /// Register `handler` for `name`. Fails for a name that is taken, and for one that begins with
+    /// `rpc.`, which the protocol keeps for itself.
+    on(@self, name: str, handler: Fn[str, RpcReply]) : bool! {
+        ensure !starts_with(name, "rpc.") else { fail "jsonrpc: {name} is reserved" }
+        ensure !self.table.has(name) else { fail "jsonrpc: {name} is registered already" }
+        _ = @self.table.put(name, handler)
+        true
+    }
+
+    /// The names, in the order in which they were registered.
+    names(self) : [str] => self.table.keys()
+
+    /// Answer the text `text`: run the methods it calls, one after the other, and give the text to
+    /// send back. `none` if nothing is to be sent, as for notifications. Whatever comes in, the
+    /// answer is a valid message; answers to calls of this side get no answer, see `answer`.
+    handle(self, text: str) : str? => self.answer(rpc_parse(text))
+
+    /// `handle` for a packet that was read before. Responses in it are skipped: they belong to the
+    /// side that calls.
+    answer(self, packet: RpcPacket) : str? {
+        out: [str] = []
+        for packet.messages {
+            reply = self.reply_to(it) or continue
+            @out.push(reply)
+        }
+        if len(out) == 0 { return none }
+        packet.batch ? json_array(out) : out[0]
+    }
+
+    /// The answer to one message, or `none` if it gets none.
+    -reply_to(self, message: RpcMessage) : str? {
+        when message {
+            RpcMessage.Request { id, method, params } => rpc_answer(id, self.run(method, params))
+            RpcMessage.Notification { method, params } => {
+                // An error of a notification is lost, as the protocol wants it.
+                _ = self.run(method, params)
+                none
+            }
+            RpcMessage.Invalid { error } => rpc_answer(RpcId.Null, RpcReply.Fail(error))
+            else => none
+        }
+    }
+
+    -run(self, method: str, params: str) : RpcReply {
+        handler = self.table.get(method) or return RpcReply.Fail(RpcError.method_not_found(method))
+        handler(params)
+    }
+}
+
+/// The text of an answer. A reply that is not JSON is an error of the server.
+rpc_answer(id: RpcId, reply: RpcReply) : str {
+    message = when reply {
+        RpcReply.Done { result } => RpcMessage.Response(id, result)
+        RpcReply.Fail { error } => RpcMessage.Failure(id, error)
+    }
+    message.encode() or err {
+        broken = RpcMessage.Failure(id, RpcError.internal("{err}"))
+        broken.encode() or ""
+    }
+}
+
+// --- the side that calls --------------------------------------------------------
+
+/// Numbers calls, and finds the call that an answer belongs to.
++RpcCalls = {
+    -next_id: i64 = 1
+    -open: Dict[i64, str]
+
+    /// Nothing called yet. The first call has the number 1.
+    new() : RpcCalls => .{open: Dict[i64, str].new()}
+
+    /// A request for `method` with a new number; `params` is the JSON text of a list or object, or
+    /// "". The caller sends what `encode` gives. The number is `last_id`.
+    call(@self, method: str, params: str) : RpcMessage {
+        id = self.next_id
+        self.next_id += 1
+        _ = @self.open.put(id, method)
+        RpcMessage.Request(RpcId.Number(id), method, params)
+    }
+
+    /// The number of the latest call, 0 before the first.
+    last_id(self) : i64 => self.next_id - 1
+
+    /// How many calls have no answer yet.
+    waiting(self) : i64 => self.open.len()
+
+    /// The number of the call that `answer` belongs to, which is then settled. Fails for a message
+    /// that is no answer, or one to a call that was never made, was settled before or given up.
+    settle(@self, answer: RpcMessage) : i64! {
+        id = when answer {
+            RpcMessage.Response { id } => id
+            RpcMessage.Failure { id } => id
+            else => fail "jsonrpc: not an answer"
+        }
+        number = when id {
+            RpcId.Number { value } => value
+            else => fail "jsonrpc: an answer to no call: {id.encode()}"
+        }
+        ensure @self.open.remove(number) != none else { fail "jsonrpc: an answer to no call: {number}" }
+        number
+    }
+
+    /// Stop waiting for call `id`, for example after a timeout. Was it waiting?
+    give_up(@self, id: i64) : bool => @self.open.remove(id) != none
+}
+
+// --- messages on a stream -------------------------------------------------------
+
+/// How messages are told apart on a stream.
++RpcFraming = {
+    /// One message a line, ended by `\n` or `\r\n`.
+    Lines
+    /// `Content-Length: 42`, an empty line, and 42 bytes, with `\r\n` after each header.
+    Headers
+
+    /// `text` as it goes on the stream. With `Lines` it must not have a line break, which what
+    /// `encode` gives never has.
+    wrap(self, text: str) : str! {
+        when self {
+            RpcFraming.Lines => {
+                ensure !contains(text, "\n") else { fail "jsonrpc: a message with a line break" }
+                "{text}\n"
+            }
+            RpcFraming.Headers => "Content-Length: {byte_len(text)}\r\n\r\n{text}"
+        }
+    }
+}
+
+/// What a decoder found.
++RpcFrame = {
+    /// One whole message, not yet tested to be JSON.
+    Message(text: str)
+    /// The next message has not arrived completely.
+    More
+    /// The stream breaks the rules. With `Lines` the bad line is skipped and the next call goes on;
+    /// with `Headers` nobody knows where the next message begins, and every further call says so.
+    Bad(reason: str)
+}
+
+/// Cuts a stream into messages:
+///
+///   @decoder.push(data)
+///   loop {
+///       when @decoder.take() {
+///           RpcFrame.Message { text } => use(text)
+///           RpcFrame.More => break
+///           RpcFrame.Bad { reason } => return
+///       }
+///   }
++RpcDecoder = {
+    -framing: RpcFraming
+    -max_len: i64
+    -data: _
+    /// Where the next message begins in `data`.
+    -at: i64 = 0
+    /// What arrived after `data`, in pieces of which each is longer than all that follow together,
+    /// or about so. A long message in many pieces is put together without copying it each time.
+    -pieces: _ = []
+    -held: i64 = 0
+    /// Nothing can be finished before this many bytes are there, or before `pieces` has a line end.
+    -need: i64 = 0
+    -line_end: bool = false
+    /// The rest of a line that is too long is thrown away.
+    -skip: bool = false
+    /// Why the stream cannot go on.
+    -broken: str = ""
+
+    /// A decoder for messages of at most `max_len` bytes.
+    new(framing: RpcFraming, max_len: i64) : RpcDecoder => .{framing, max_len, data: host.sys_bytes_concat("", "")}
+
+    /// Add what arrived, as bytes or text. It may end anywhere, also inside of a character.
+    push(@self, data: _) {
+        if self.broken != "" { return }
+        piece = host.sys_bytes_concat(data, "")
+        self.held += len(piece)
+        if !self.line_end { self.line_end = host.sys_bytes_find(piece, "\n", 0) >= 0 }
+        while len(self.pieces) > 0 && len(self.pieces[len(self.pieces) - 1]) <= len(piece) {
+            piece = host.sys_bytes_concat(@self.pieces.pop() or "", piece)
+        }
+        @self.pieces.push(piece)
+    }
+
+    /// Bytes that belong to no finished message. At the end of the stream, more than 0 means that
+    /// it was cut off.
+    unfinished(self) : i64 => len(self.data) - self.at + self.held
+
+    /// Put the pieces behind the rest of `data`.
+    -gather(@self) {
+        joined = host.sys_bytes_concat("", "")
+        while len(self.pieces) > 0 { joined = host.sys_bytes_concat(@self.pieces.pop() or "", joined) }
+        self.data = host.sys_bytes_concat(host.sys_bytes_slice(self.data, self.at, len(self.data)), joined)
+        self.at, self.held, self.line_end = 0, 0, false
+    }
+
+    /// The next message.
+    take(@self) : RpcFrame {
+        if self.broken != "" { return RpcFrame.Bad(self.broken) }
+        when self.framing {
+            RpcFraming.Lines => @self.next_line()
+            RpcFraming.Headers => @self.next_block()
+        }
+    }
+
+    -next_line(@self) : RpcFrame {
+        loop {
+            end = host.sys_bytes_find(self.data, "\n", self.at)
+            if end < 0 && self.line_end {
+                @self.gather()
+                continue
+            }
+            if end < 0 {
+                // One more, since a `\r` that may belong to the line end is no part of the message.
+                too_long = self.unfinished() > self.max_len + 1
+                if !self.skip && !too_long { return RpcFrame.More }
+                @self.gather()
+                self.at = len(self.data)
+                if self.skip { return RpcFrame.More }
+                self.skip = true
+                return RpcFrame.Bad("a line of more than {self.max_len} bytes")
+            }
+            from = self.at
+            self.at = end + 1
+            if self.skip {
+                self.skip = false
+                continue
+            }
+            if end > from && self.data[end - 1] == 13 { end -= 1 }
+            continue if end == from
+            if end - from > self.max_len { return RpcFrame.Bad("a line of more than {self.max_len} bytes") }
+            text = rpc_text(self.data, from, end) or return RpcFrame.Bad("a line that is not UTF-8")
+            return RpcFrame.Message(text)
+        }
+        RpcFrame.More
+    }
+
+    -next_block(@self) : RpcFrame {
+        if self.unfinished() < self.need { return RpcFrame.More }
+        head = host.sys_bytes_find(self.data, "\r\n\r\n", self.at)
+        if head < 0 && self.held > 0 {
+            @self.gather()
+            head = host.sys_bytes_find(self.data, "\r\n\r\n", 0)
+        }
+        if (head < 0 ? len(self.data) : head) - self.at > RPC_MAX_HEAD { return @self.break_off("headers of more than {RPC_MAX_HEAD} bytes") }
+        if head < 0 { return RpcFrame.More }
+        size = rpc_length(rpc_text(self.data, self.at, head) or "") or err { return @self.break_off("{err}") }
+        if size > self.max_len { return @self.break_off("a message of more than {self.max_len} bytes") }
+        whole = head + 4 - self.at + size
+        if self.unfinished() < whole {
+            self.need = whole
+            return RpcFrame.More
+        }
+        if len(self.data) - self.at < whole { @self.gather() }
+        self.need = 0
+        end = self.at + whole
+        text = rpc_text(self.data, end - size, end) or return @self.break_off("a message that is not UTF-8")
+        self.at = end
+        RpcFrame.Message(text)
+    }
+
+    -break_off(@self, reason: str) : RpcFrame {
+        self.broken = reason
+        self.data = host.sys_bytes_concat("", "")
+        self.pieces = []
+        self.at, self.held, self.need = 0, 0, 0
+        RpcFrame.Bad(reason)
+    }
+}
+
+/// The bytes from `lo` to `hi` as text, or `none` if they are not UTF-8.
+rpc_text(data: _, lo: i64, hi: i64) : str? {
+    part = host.sys_bytes_slice(data, lo, hi)
+    text = host.sys_bytes_to_str(part)
+    // Bytes that are no UTF-8 were replaced, which makes the text a different one.
+    host.sys_bytes_concat(text, "") == part ? text : none
+}
+
+/// The length that the headers in `head` give.
+rpc_length(head: str) : i64! {
+    size = -1
+    for line in split(head, "\r\n") {
+        parts = str_cut(line, ":")
+        name = to_lower(parts.head)
+        ensure parts.found && name != "" && trim(name) == name else { fail "a header without a name" }
+        value = trim(parts.tail)
+        if name == "content-length" {
+            ensure size < 0 else { fail "two lengths" }
+            ensure value != "" && byte_len(value) <= 15 else { fail "a length that is no number" }
+            size = 0
+            for host.sys_str_to_bytes(value) {
+                ensure it >= 48 && it <= 57 else { fail "a length that is no number" }
+                size = size * 10 + it - 48
+            }
+        }
+        if name == "content-type" {
+            charset = to_lower(trim(str_cut(to_lower(value), "charset=").tail))
+            ensure charset == "" || charset == "utf-8" || charset == "utf8" || charset == "\"utf-8\"" else { fail "a character set other than UTF-8" }
+        }
+    }
+    ensure size >= 0 else { fail "no length" }
+    size
+}
+
+// --- tests ----------------------------------------------------------------------
+
+rpc_numbers(params: str) : [i64]! {
+    out: [i64] = []
+    for json_array_items(params) {
+        n = json_parse_int(it) or fail "{it} is no whole number"
+        @out.push(n)
+    }
+    out
+}
+
+/// The server of the examples in the specification.
+rpc_example() : RpcMethods {
+    methods = RpcMethods.new()
+    _ = @methods.on("subtract", |params| => {
+        if json_type(params) == "object" {
+            from = json_get_int(params, "minuend") or return RpcReply.Fail(RpcError.invalid_params("minuend"))
+            less = json_get_int(params, "subtrahend") or return RpcReply.Fail(RpcError.invalid_params("subtrahend"))
+            return RpcReply.ok(from - less)
+        }
+        xs = rpc_numbers(params) or err { return RpcReply.Fail(RpcError.invalid_params("{err}")) }
+        if len(xs) != 2 { return RpcReply.Fail(RpcError.invalid_params("two numbers")) }
+        RpcReply.ok(xs[0] - xs[1])
+    })
+    _ = @methods.on("sum", |params| => RpcReply.ok((rpc_numbers(params) or []).sum()))
+    _ = @methods.on("get_data", |_params| => RpcReply.ok(["hello", 5]))
+    _ = @methods.on("update", |_params| => RpcReply.ok(none))
+    _ = @methods.on("broken", |_params| => RpcReply.Done("\{"))
+    _ = @methods.on("own", |_params| => RpcReply.Fail(RpcError{code: 7, message: "no \"luck\"", data: "[1, 2]"}))
+    methods
+}
+
+test "calls with parameters by position and by name" {
+    server = rpc_example()
+    assert_eq(server.handle(r#"{"jsonrpc": "2.0", "method": "subtract", "params": [42, 23], "id": 1}"#), r#"{"jsonrpc":"2.0","id":1,"result":19}"#)
+    assert_eq(server.handle(r#"{"jsonrpc": "2.0", "method": "subtract", "params": {"subtrahend": 23, "minuend": 42}, "id": "a\n"}"#), r#"{"jsonrpc":"2.0","id":"a\n","result":19}"#)
+    assert_eq(server.handle(r#"{"jsonrpc": "2.0", "method": "update", "id": null}"#), r#"{"jsonrpc":"2.0","id":null,"result":null}"#)
+}
+
+test "notifications get no answer, not even for errors" {
+    server = rpc_example()
+    assert_eq(server.handle(r#"{"jsonrpc": "2.0", "method": "update", "params": [1,2,3,4,5]}"#), none)
+    assert_eq(server.handle(r#"{"jsonrpc": "2.0", "method": "foobar"}"#), none)
+    assert_eq(server.handle(r#"[{"jsonrpc": "2.0", "method": "update"}, {"jsonrpc": "2.0", "method": "foobar"}]"#), none)
+}
+
+/// The error code that comes back for `text`, or 0.
+rpc_code(text: str) : i64 {
+    answer = rpc_example().handle(text) or ""
+    json_get_int(json_get_raw_or(answer, "error", "\{}"), "code") or 0
+}
+
+test "every error has its code" {
+    assert_eq(rpc_code(r#"{"jsonrpc": "2.0", "method": "foobar", "id": "1"}"#), RPC_METHOD_NOT_FOUND)
+    assert_eq(rpc_code(r#"{"jsonrpc": "2.0", "method": "foobar, "params": "bar", "baz]"#), RPC_PARSE_ERROR)
+    assert_eq(rpc_code(""), RPC_PARSE_ERROR)
+    assert_eq(rpc_code("[]"), RPC_INVALID_REQUEST)
+    assert_eq(rpc_code(r#"{"jsonrpc": "2.0", "method": "subtract", "params": [1], "id": 1}"#), RPC_INVALID_PARAMS)
+    assert_eq(rpc_code(r#"{"jsonrpc": "2.0", "method": "subtract", "id": 1}"#), RPC_INVALID_PARAMS)
+    assert_eq(rpc_code(r#"{"jsonrpc": "2.0", "method": "broken", "id": 1}"#), RPC_INTERNAL_ERROR)
+    assert_eq(rpc_code(r#"{"jsonrpc": "2.0", "method": "own", "id": 1}"#), 7)
+    assert_eq(rpc_example().handle(r#"{"jsonrpc": "2.0", "method": "own", "id": 1}"#), r#"{"jsonrpc":"2.0","id":1,"error":{"code":7,"message":"no \"luck\"","data":[1,2]}}"#)
+    #assert(RpcError.internal("x").reserved() && !RpcError{code: 7, message: ""}.reserved())
+}
+
+test "messages that break a rule are invalid" {
+    bad = [
+        "1", "\"x\"", "null", "\{}", r#"{"foo": "boo"}"#,
+        r#"{"method": "a", "id": 1}"#,
+        r#"{"jsonrpc": "1.0", "method": "a", "id": 1}"#,
+        r#"{"jsonrpc": 2.0, "method": "a", "id": 1}"#,
+        r#"{"jsonrpc": "2.0", "method": 1, "params": "bar"}"#,
+        r#"{"jsonrpc": "2.0", "method": "a", "params": "bar"}"#,
+        r#"{"jsonrpc": "2.0", "method": "a", "params": null}"#,
+        r#"{"jsonrpc": "2.0", "method": "a", "id": 1.5}"#,
+        r#"{"jsonrpc": "2.0", "method": "a", "id": 99999999999999999999}"#,
+        r#"{"jsonrpc": "2.0", "method": "a", "id": [1]}"#,
+        r#"{"jsonrpc": "2.0", "method": "a", "id": true}"#,
+        r#"{"jsonrpc": "2.0", "method": "a", "id": 1, "id": 2}"#,
+        r#"{"jsonrpc": "2.0", "method": "a", "\u0069d": 1, "id": 2}"#,
+        r#"{"jsonrpc": "2.0", "method": "a", "id": 1, "result": 1}"#,
+        r#"{"jsonrpc": "2.0", "id": 1}"#,
+        r#"{"jsonrpc": "2.0", "result": 1}"#,
+        r#"{"jsonrpc": "2.0", "id": 1, "result": 1, "error": {"code": 1, "message": ""}}"#,
+        r#"{"jsonrpc": "2.0", "id": 1, "error": {"code": "1", "message": ""}}"#,
+        r#"{"jsonrpc": "2.0", "id": 1, "error": {"code": 1}}"#,
+        r#"{"jsonrpc": "2.0", "id": 1, "error": null}"#
+    ]
+    for bad {
+        assert_eq(rpc_code(it), RPC_INVALID_REQUEST)
+        packet = rpc_parse(it)
+        #assert(len(packet.messages) == 1 && !packet.batch)
+        #assert_err(packet.messages[0].encode())
+    }
+}
+
+test "a batch is answered as a batch, without the notifications" {
+    server = rpc_example()
+    text = r#"[
+        {"jsonrpc": "2.0", "method": "sum", "params": [1,2,4], "id": "1"},
+        {"jsonrpc": "2.0", "method": "update", "params": [7]},
+        {"foo": "boo"},
+        {"jsonrpc": "2.0", "method": "get_data", "id": "9"},
+        {"jsonrpc": "2.0", "id": 5, "result": 1}
+    ]"#
+    answer = server.handle(text) or ""
+    assert_eq(json_array_len(answer), 3)
+    assert_eq(json_array_at(answer, 0) or "", r#"{"jsonrpc":"2.0","id":"1","result":7}"#)
+    assert_eq(json_array_at(answer, 2) or "", r#"{"jsonrpc":"2.0","id":"9","result":["hello",5]}"#)
+    assert_eq(json_array_len(server.handle("[1,2,3]") or ""), 3)
+    // One answer in a batch is still a list.
+    assert_eq(json_array_len(server.handle(r#"[{"jsonrpc":"2.0","method":"sum","id":1}]"#) or ""), 1)
+}
+
+test "methods are registered once and not under a reserved name" {
+    methods = rpc_example()
+    #assert_err(@methods.on("sum", |_p| => RpcReply.ok(1)), "jsonrpc: sum is registered already")
+    #assert_err(@methods.on("rpc.list", |_p| => RpcReply.ok(1)), "jsonrpc: rpc.list is reserved")
+    #assert(@methods.on("rpc", |_p| => RpcReply.ok(1)) or false)
+    assert_eq(methods.names(), ["subtract", "sum", "get_data", "update", "broken", "own", "rpc"])
+}
+
+test "messages that must not be sent are refused" {
+    for ["1", "\"x\"", "null", "[1", "\{}\{}"] {
+        #assert_err(RpcMessage.Request(RpcId.Number(1), "a", it).encode())
+        #assert_err(RpcMessage.Notification("a", it).encode())
+    }
+    #assert_err(RpcMessage.Response(RpcId.Number(1), "").encode())
+    #assert_err(RpcMessage.Failure(RpcId.Number(1), RpcError{code: 1, message: "", data: "x"}).encode())
+    #assert_err(rpc_batch([]))
+    #assert_err(rpc_batch([RpcMessage.Notification("a", ""), RpcMessage.Notification("a", "x")]))
+    // White space between the parts would end a line too early.
+    assert_eq(RpcMessage.Notification("a", "[1,\n2]").encode() or "", r#"{"jsonrpc":"2.0","method":"a","params":[1,2]}"#)
+}
+
+test "a client finds the call of each answer, once" {
+    calls = RpcCalls.new()
+    one, two = @calls.call("a", ""), @calls.call("b", "[1]")
+    assert_eq(rpc_batch([one, two]) or "", r#"[{"jsonrpc":"2.0","id":1,"method":"a"},{"jsonrpc":"2.0","id":2,"method":"b","params":[1]}]"#)
+    assert_eq(calls.waiting(), 2)
+    assert_eq(calls.last_id(), 2)
+    answers = rpc_parse(r#"[{"jsonrpc":"2.0","id":2,"error":{"code":-32601,"message":"x"}},{"jsonrpc":"2.0","id":1,"result":[]}]"#)
+    assert_eq(@calls.settle(answers.messages[0]) or -1, 2)
+    #assert_err(@calls.settle(answers.messages[0]), "jsonrpc: an answer to no call: 2")
+    #assert(@calls.give_up(1) && !@calls.give_up(1))
+    #assert_err(@calls.settle(answers.messages[1]))
+    #assert_err(@calls.settle(one), "jsonrpc: not an answer")
+    #assert_err(@calls.settle(RpcMessage.Response(RpcId.Text("1"), "1")))
+    assert_eq(calls.waiting(), 0)
+}
+
+/// Everything that a decoder finds in `parts`, with `!` for what is bad.
+rpc_frames(framing: RpcFraming, max_len: i64, parts: _) : [str] {
+    decoder = RpcDecoder.new(framing, max_len)
+    out: [str] = []
+    for parts {
+        @decoder.push(it)
+        while true {
+            when @decoder.take() {
+                RpcFrame.Message { text } => { @out.push(text) }
+                RpcFrame.More => break
+                RpcFrame.Bad => {
+                    @out.push("!")
+                    if framing == RpcFraming.Headers { return out }
+                }
+            }
+        }
+    }
+    if decoder.unfinished() > 0 { @out.push("…") }
+    out
+}
+
+/// The bytes of `text`, each on its own.
+rpc_single_bytes(text: str) : _ => host.sys_str_to_bytes(text).map([it])
+
+test "messages behind a length come whole, however they are cut" {
+    long = "\"" + repeat("é日", 40) + "\""
+    text = (RpcFraming.Headers.wrap(long) or "") + (RpcFraming.Headers.wrap("") or "") +
+    "content-LENGTH:  2 \r\nContent-Type: application/json; charset=utf-8\r\n\r\n\{}"
+    for [[text], rpc_single_bytes(text)] { assert_eq(rpc_frames(RpcFraming.Headers, 1000, it), [long, "", "\{}"]) }
+    assert_eq(rpc_frames(RpcFraming.Headers, 1000, ["Content-Length: 5\r\n\r\nabc"]), ["…"])
+}
+
+test "headers that say nothing certain end the stream" {
+    heads = [
+        "Content-Length: 2", "X: 1", "Content-Length: -2", "Content-Length: 0x2", "Content-Length:", "Content-Length: 2\r\nContent-Length: 2",
+        "Content-Length : 2", "Content-Length: 1001", "Content-Length: 99999999999999999999", "Content-Length: 2\r\nContent-Type: a; charset=latin1", "",
+        "Content-Length: 2\nX: 1"
+    ]
+    for heads {
+        want = index == 0 ? ["\{}"] : ["!"]
+        assert_eq(rpc_frames(RpcFraming.Headers, 1000, [it + "\r\n\r\n\{}"]), want)
+    }
+    assert_eq(rpc_frames(RpcFraming.Headers, 1000, [repeat("x", 9000)]), ["!"])
+    assert_eq(rpc_frames(RpcFraming.Headers, 1000, ["Content-Length: 2\r\n\r\n", host.sys_hex_decode("c328")]), ["!"])
+    decoder = RpcDecoder.new(RpcFraming.Headers, 1000)
+    @decoder.push("\r\n\r\n")
+    first = @decoder.take()
+    @decoder.push(RpcFraming.Headers.wrap("1") or "")
+    assert_eq(@decoder.take(), first)
+}
+
+test "messages on lines, with long and broken ones skipped" {
+    text = "\{}\r\n\n[1]\n  \r\nlast"
+    for [[text], rpc_single_bytes(text)] { assert_eq(rpc_frames(RpcFraming.Lines, 5, it), ["\{}", "[1]", "  ", "…"]) }
+    text = "12345\n123456\n1234567890\r\n12345\r\nok\n"
+    for [[text], rpc_single_bytes(text)] { assert_eq(rpc_frames(RpcFraming.Lines, 5, it), ["12345", "!", "!", "12345", "ok"]) }
+    assert_eq(rpc_frames(RpcFraming.Lines, 5, [host.sys_hex_decode("c3280a"), "ok\n"]), ["!", "ok"])
+    #assert_err(RpcFraming.Lines.wrap("a\nb"))
+    assert_eq(rpc_frames(RpcFraming.Lines, 5, [RpcFraming.Lines.wrap("a") or ""]), ["a"])
+}
+
+test "many small messages in one piece, and a large one in many" {
+    text = ""
+    for 0..5000 { text += "{it}\n" }
+    found = rpc_frames(RpcFraming.Lines, 10, [text, text])
+    #assert(len(found) == 10000 && found[9999] == "4999")
+    decoder = RpcDecoder.new(RpcFraming.Headers, RPC_MAX_MESSAGE)
+    piece = repeat("x", 1000)
+    @decoder.push("Content-Length: 2000000\r\n\r\n")
+    for 0..2000 {
+        #assert(@decoder.take() == RpcFrame.More)
+        @decoder.push(piece)
+    }
+    assert_eq(decoder.unfinished(), 2000027)
+    when @decoder.take() {
+        RpcFrame.Message { text: whole } => assert_eq(byte_len(whole), 2000000)
+        else => assert_eq("no message", "")
+    }
+    assert_eq(decoder.unfinished(), 0)
+}

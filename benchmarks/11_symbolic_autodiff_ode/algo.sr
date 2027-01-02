@@ -1,0 +1,197 @@
+// 11_symbolic_autodiff_ode - 20k random expressions: simplify, then value and derivative (dual numbers) at 7 points;
+// then RK4 sensitivities dy/dlam of a stiff-ish ODE for 1024 values of lam
+use std.math.core
+use std.core.collections
+
+EXPRS = 20000
+POINTS = 7
+LANES = 8 // the points, filled up to a full vector
+TRAJ = 1024
+STEPS = 1000
+MAXN = 64
+
+OP_CONST, OP_VAR, OP_ADD, OP_SUB, OP_MUL, OP_NEG, OP_SIN = 0, 1, 2, 3, 4, 5, 6
+KINDS = [OP_ADD, OP_ADD, OP_ADD, OP_ADD, OP_SUB, OP_MUL, OP_MUL, OP_MUL, OP_NEG, OP_SIN]
+LEAF = [0.0, 1.0, 2.0, 0.5, -1.0]
+
+// An expression is a list of nodes, children before their parent. The code of a node holds its operation and the
+// places of its children; a constant has its number in a second list.
+#inline
+node(op: i64, l: i64, r: i64) : i64 => op | (l << 3) | (r << 9)
+
+#inline
+left(code: i64) : i64 => (code >> 3) & 63
+
+#inline
+right(code: i64) : i64 => code >> 9
+
+// Adds a random expression from place `at` on. Returns the next free place; the root is the one before it.
+gen(@code: [i64], @num: [f64], @rng: LcgGlibc, at: i64, depth: i64) : i64 {
+    k = (@rng.roll() >> 8) % 10
+    if k < 2 || depth == 0 {
+        m = (@rng.roll() >> 8) & 7
+        code[at] = if m < 3 { OP_VAR } else { OP_CONST }
+        num[at] = if m < 3 { 0.0 } else { LEAF[m - 3] }
+        return at + 1
+    }
+    l = gen(@code, @num, @rng, at, depth - 1)
+    r = if k < 8 { gen(@code, @num, @rng, l, depth - 1) } else { l }
+    code[r] = node(KINDS[k], l - 1, r - 1)
+    r + 1
+}
+
+// One pass from the leaves up: `image[i]` is the place of node i in the simplified expression. Returns its length.
+simplify(code: [i64], num: [f64], n: i64, @out: [i64], @out_num: [f64], @image: [i64]) : i64 {
+    m = 0
+    for i in 0..n {
+        op, l, r = code[i] & 7, image[left(code[i])], image[right(code[i])]
+        lnum, rnum = out[l] == OP_CONST, out[r] == OP_CONST
+        a, b = out_num[l], out_num[r]
+        same, value, is_num = -1, 0.0, op == OP_CONST
+        when op {
+            OP_CONST => value = num[i]
+            OP_VAR => value = 0.0
+            OP_ADD => {
+                if lnum && a == 0.0 { same = r } else if rnum && b == 0.0 { same = l }
+                is_num, value = lnum && rnum, a + b
+            }
+            OP_SUB => {
+                if rnum && b == 0.0 { same = l }
+                is_num, value = (lnum && rnum) || l == r, if l == r { 0.0 } else { a - b }
+            }
+            OP_MUL => {
+                zero = (lnum && a == 0.0) || (rnum && b == 0.0)
+                if !zero { if lnum && a == 1.0 { same = r } else if rnum && b == 1.0 { same = l } }
+                is_num, value = zero || (lnum && rnum), if zero { 0.0 } else { a * b }
+            }
+            OP_NEG => {
+                if (out[l] & 7) == (OP_NEG) { same = left(out[l]) }
+                is_num, value = lnum, -a
+            }
+            else => is_num = lnum && a == 0.0
+        }
+        // The node is written in any case, but stays only if no other one stands for it.
+        out[m] = if is_num { OP_CONST } else { node(op, l, r) }
+        out_num[m] = if is_num { value } else { 0.0 }
+        image[i] = if same >= 0 { same } else { m }
+        if same < 0 { m += 1 }
+    }
+    m
+}
+
+// Sine and cosine without a branch, so that all points go through it side by side: the quarter turns are taken off
+// (pi/2 in two parts), then polynomials on [-pi/4, pi/4].
+#inline
+sin_poly(r: f64, z: f64) : f64 => r + r * z * (-1.66666666666666324348e-01 + z * (8.33333333332248946124e-03 +
+    z * (-1.98412698298579493134e-04 + z * (2.75573137070700676789e-06 +
+        z * (-2.50507602534068634195e-08 + z * 1.58969099521155010221e-10)))))
+
+#inline
+cos_poly(z: f64) : f64 => 1.0 - 0.5 * z + z * z * (4.16666666666666019037e-02 + z * (-1.38888888888741095749e-03 +
+    z * (2.48015872894767294178e-05 + z * (-2.75573143513906633035e-07 +
+        z * (2.08757232129817482790e-09 - z * 1.13596475577881948265e-11)))))
+
+// Value and derivative of every node at all points: node i has the places i * LANES .. in `v` and `d`.
+eval_duals(code: [i64], num: [f64], n: i64, x: [f64], @v: [f64], @d: [f64]) {
+    rv, rd = [0.0; LANES], [0.0; LANES]
+    for i in 0..n {
+        a, b, c = left(code[i]) * LANES, right(code[i]) * LANES, num[i]
+        when code[i] & 7 {
+            OP_CONST => {
+                for p in 0..LANES { rv[p], rd[p] = c, 0.0 }
+            }
+            OP_VAR => {
+                for p in 0..LANES { rv[p], rd[p] = x[p], 1.0 }
+            }
+            OP_ADD => {
+                for p in 0..LANES { rv[p], rd[p] = v[a + p] + v[b + p], d[a + p] + d[b + p] }
+            }
+            OP_SUB => {
+                for p in 0..LANES { rv[p], rd[p] = v[a + p] - v[b + p], d[a + p] - d[b + p] }
+            }
+            OP_MUL => {
+                for p in 0..LANES {
+                    rv[p] = v[a + p] * v[b + p]
+                    rd[p] = v[a + p] * d[b + p] + d[a + p] * v[b + p]
+                }
+            }
+            OP_NEG => {
+                for p in 0..LANES { rv[p], rd[p] = -v[a + p], -d[a + p] }
+            }
+            else => {
+                for p in 0..LANES {
+                    turns = floor(v[a + p] * 0.6366197723675814 + 0.5)
+                    r = v[a + p] - turns * 1.5707963267948966 - turns * 6.123233995736766e-17
+                    z = r * r
+                    s, k, turn = sin_poly(r, z), cos_poly(z), to_int(turns)
+                    odd = (turn & 1) == 1
+                    sine, cosine = if odd { k } else { s }, if odd { s } else { k }
+                    rv[p] = if (turn & 2) == 2 { -sine } else { sine }
+                    rd[p] = d[a + p] * (if ((turn + 1) & 2) == 2 { -cosine } else { cosine })
+                }
+            }
+        }
+        at = i * LANES
+        for p in 0..LANES { v[at + p], d[at + p] = rv[p], rd[p] }
+    }
+}
+
+drifted(a: f64, b: f64) : i64 => if abs(a - b) > 0.000000001 * (1.0 + abs(a)) { 1 } else { 0 }
+
++main() {
+    rng = LcgGlibc.{s: 20240611}
+    code, num, simple, simple_num = [0; MAXN], [0.0; MAXN], [0; MAXN], [0.0; MAXN]
+    image = [0; MAXN]
+    x, v, d = [0.0; LANES], [0.0; MAXN * LANES], [0.0; MAXN * LANES]
+    sv, sd = [0.0; MAXN * LANES], [0.0; MAXN * LANES]
+    for p in 0..LANES { x[p] = (p - 3) / 4.0 }
+    orig_nodes, simp_nodes, mismatch = 0, 0, 0
+    acc_v, acc_d = 0.0, 0.0
+    for 0..EXPRS {
+        n = gen(@code, @num, @rng, 0, 4)
+        m = simplify(code, num, n, @simple, @simple_num, @image)
+        orig_nodes += n
+        simp_nodes += m
+        eval_duals(code, num, n, x, @v, @d)
+        eval_duals(simple, simple_num, m, x, @sv, @sd)
+        o, q = (n - 1) * LANES, image[n - 1] * LANES
+        for p in 0..POINTS {
+            mismatch += drifted(v[o + p], sv[q + p]) + drifted(d[o + p], sd[q + p])
+            acc_v += sv[q + p]
+            acc_d += sd[q + p]
+        }
+    }
+
+    // y' = -lam (y - sin t) + cos(t) / 2 and its derivative by lam. All trajectories take a step at once, as they
+    // share the time.
+    h = 0.002
+    hh, h6 = 0.5 * h, h / 6.0
+    y, dy = [1.0; TRAJ], [0.0; TRAJ]
+    for step in 0..STEPS {
+        time = step * h
+        s1, s2, s4 = sin(time), sin(time + hh), sin(time + h)
+        c1, c2, c4 = 0.5 * cos(time), 0.5 * cos(time + hh), 0.5 * cos(time + h)
+        for j in 0..TRAJ {
+            lam, yj, dj = 10.0 + j * 0.25, y[j], dy[j]
+            k1, l1 = c1 - lam * (yj - s1), -(lam * dj + yj - s1)
+            y2, d2 = yj + k1 * hh, dj + l1 * hh
+            k2, l2 = c2 - lam * (y2 - s2), -(lam * d2 + y2 - s2)
+            y3, d3 = yj + k2 * hh, dj + l2 * hh
+            k3, l3 = c2 - lam * (y3 - s2), -(lam * d3 + y3 - s2)
+            y4, d4 = yj + k3 * h, dj + l3 * h
+            k4, l4 = c4 - lam * (y4 - s4), -(lam * d4 + y4 - s4)
+            y[j] = yj + (k1 + k2 * 2.0 + k3 * 2.0 + k4) * h6
+            dy[j] = dj + (l1 + l2 * 2.0 + l3 * 2.0 + l4) * h6
+        }
+    }
+    sum_y, sum_dy = 0.0, 0.0
+    for j in 0..TRAJ {
+        sum_y += y[j]
+        sum_dy += dy[j]
+    }
+
+    q, qd = to_int(floor(acc_v * 10000.0)), to_int(floor(acc_d * 10000.0))
+    y1, y2 = to_int(floor(sum_y * 1000000.0)), to_int(floor(sum_dy * 1000000000.0))
+    cs = orig_nodes + simp_nodes * 7 + mismatch * 13 + q * 3 + qd * 5 + y1 * 11 + y2 * 17
+    print("CHECKSUM={cs}")
+}

@@ -1,0 +1,189 @@
+// `drop` with tasks and channels. A task has its own copy of module-level values, so these values
+// say through a channel that they went away.
+
++Res: Drop = {
+    name: str
+    out: chan[str]
+
+    drop(@self) { self.out.send(self.name) }
+}
+
+make(name: str, out: chan[str]) : Res => .{name, out}
+
+// What went away so far, in order.
+gone(out: chan[str]) : str {
+    all = ""
+    for 0..1000 {
+        select {
+            name = out.recv() => { all = if all == "" { name or "" } else { "{all} {name or \"\"}" } }
+            else => { break }
+        }
+    }
+    all
+}
+
+test "a task drops its own values before it ends" {
+    out = chan[str](50)
+    n = await spawn {
+        a = make("a", out)
+        b = make("b", out)
+        a.name.len() + b.name.len()
+    }
+    assert_eq(n, 2)
+    assert_eq(gone(out), "b a")
+}
+
+test "a task shares what it captures" {
+    out = chan[str](50)
+    a = make("a", out)
+    n = await spawn { a.name.len() }
+    assert_eq(n, 1)
+    assert_eq(gone(out), "")
+    a = make("b", out)
+    assert_eq(gone(out), "a")
+    assert_eq(a.name, "b")
+}
+
+start(out: chan[str]) : _ {
+    a = make("a", out)
+    spawn {
+        select { after 20.ms => {} }
+        out.send("in-{a.name}")
+        1
+    }
+}
+
+test "the task keeps it when the starter lets go first" {
+    out = chan[str](50)
+    task = start(out)
+    assert_eq(gone(out), "")
+    assert_eq(await task, 1)
+    assert_eq(gone(out), "in-a a")
+}
+
+test "the result of a task" {
+    out = chan[str](50)
+    r = await spawn { make("r", out) }
+    assert_eq(gone(out), "")
+    assert_eq(r.name, "r")
+    r = make("s", out)
+    assert_eq(gone(out), "r")
+    _ = r
+}
+
+test "a scope waits until its tasks let go" {
+    out = chan[str](50)
+    scope {
+        spawn {
+            a = make("a", out)
+            select { after 5.ms => {} }
+            a.name.len()
+        }
+    }
+    assert_eq(gone(out), "a")
+}
+
+test "a value moves through a channel" {
+    out = chan[str](50)
+    ch = chan[Res](4)
+    ch.send(make("a", out))
+    ch.send(make("b", out))
+    assert_eq(gone(out), "")
+    a = ch.recv() or make("none", out)
+    assert_eq(a.name, "a")
+    assert_eq(gone(out), "")
+    a = make("c", out)
+    assert_eq(gone(out), "a")
+    ch.close()
+    for r in ch { out.send("got-{r.name}") }
+    assert_eq(gone(out), "got-b b")
+    assert_eq(a.name, "c")
+}
+
+leave_in_channel(out: chan[str]) {
+    ch = chan[Res](4)
+    ch.send(make("a", out))
+    ch.send(make("b", out))
+}
+
+test "what is left in a channel goes away with it" {
+    out = chan[str](50)
+    leave_in_channel(out)
+    assert_eq(gone(out), "a b")
+}
+
+produce(ch: chan[Res], out: chan[str], n: i64) {
+    for 0..n { ch.send(make("{it}", out)) }
+    ch.close()
+}
+
+test "a loop over a channel lets go each round" {
+    out = chan[str](50)
+    ch = chan[Res](1)
+    scope {
+        spawn { produce(ch, out, 3) }
+        for r in ch { out.send("got-{r.name}") }
+    }
+    assert_eq(gone(out), "got-0 0 got-1 1 got-2 2")
+}
+
+test "a sent value that nobody can receive goes away" {
+    out = chan[str](50)
+    ch = chan[Res](1)
+    ch.close()
+    assert_eq(ch.send(make("a", out)), false)
+    assert_eq(gone(out), "a")
+}
+
+test "select" {
+    out = chan[str](50)
+    ch = chan[Res](2)
+    ch.send(make("a", out))
+    select {
+        r = ch.recv() => {
+            got = r or make("none", out)
+            out.send("got-{got.name}")
+        }
+        after 5.s => { out.send("late") }
+    }
+    assert_eq(gone(out), "got-a a")
+}
+
+test "many tasks drop everything exactly once" {
+    count = shared 0
+    scope {
+        for 0..50 {
+            spawn {
+                for 0..20 {
+                    a = Counted{count, n: it}
+                    b = a
+                    b.n = 7
+                    c = [a, b]
+                    assert_eq(c.len(), 2)
+                }
+            }
+        }
+    }
+    assert_eq(count.load(), 1000)
+}
+
+Counted: Drop = {
+    count: _
+    n: i64
+
+    drop(@self) {
+        cell = self.count
+        @cell += 1
+    }
+}
+
+test "values shared by several tasks go away with the last one" {
+    count = shared 0
+    for 0..50 {
+        scope {
+            a = Counted{count, n: it}
+            for 0..4 { spawn { assert_eq(a.n < 50, true) } }
+        }
+    }
+    assert_eq(count.load(), 50)
+}

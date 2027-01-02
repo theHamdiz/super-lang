@@ -1,0 +1,1058 @@
+//! std.fmt.diff — differences between texts: edits, unified patches, and three-way merges
+//!
+//! Import with:
+//!   use std.fmt.diff
+//!
+//!   d = Diff.lines(old_text, new_text)
+//!   print(d.unified("a/notes.txt", "b/notes.txt", 3))     // --- a/notes.txt …
+//!   patch = Patch.parse(patch_text) or err { … }
+//!   new_text = patch.apply(old_text) or err { … }         // names the hunk that does not fit
+//!   old_text = patch.reverse().apply(new_text) or err { … }
+//!   for Diff.words("a red fox", "a blue fox").pieces() { … }   // what to highlight in a line
+//!   m = Merge.of(base, ours, theirs)                      // m.text, m.conflicts
+//!
+//! The comparison is the one of Myers, which finds the least number of insertions and deletions in
+//! linear space. When more than `DIFF_MAX_EFFORT` changes lie on both halves of a stretch, that
+//! stretch is divided at the place that looks best instead; the result is still right, but may be
+//! longer than necessary. So long texts with little in common take time in proportion to their length.
+//!
+//! A line keeps its line feed. The last line of a text without one differs from the same line with
+//! one, and patches mark it with `\ No newline at end of file`.
+
+/// Changes on each side after which the search for the shortest result is given up.
++DIFF_MAX_EFFORT = 256
+/// How far `Patch.apply` looks for a hunk around the place that it names, in lines.
++DIFF_MAX_OFFSET = 100
+
+NO_NEWLINE = "\\ No newline at end of file"
+
+/// What happens to an element on the way from the old list to the new one.
++Change = {
+    Same
+    Removed
+    Added
+}
+
+/// Neighbouring elements with the same `Change`.
++Edit = {
+    /// What happens to them.
+    change: Change
+    /// Index of the first one in the old list, or the place in it where they are added.
+    old_at: i64
+    /// Index of the first one in the new list, or the place in it where they are missing.
+    new_at: i64
+    /// How many there are.
+    count: i64
+}
+
+/// A text with what happens to it.
++Piece = {
+    /// What happens to the text.
+    change: Change
+    /// The text. Lines keep their line feed.
+    text: str
+}
+
+// --- pieces of a text ---------------------------------------------------------------------
+
+/// The lines of `text`, each with its line feed; the last one may have none.
+split_lines(text: str) : [str] {
+    out: [str] = []
+    n = len(text)
+    at = 0
+    while at < n {
+        end = host.sys_byte_find(text, "\n", at)
+        next = end < 0 ? n : end + 1
+        @out.push(host.sys_byte_slice(text, at, next))
+        at = next
+    }
+    out
+}
+
+/// 1 for the characters of words, 2 for spaces, and 0 for those that stand alone.
+char_class(c: str) : i64 {
+    code = host.sys_ord(c)
+    if c == " " || c == "\t" { return 2 }
+    code > 127 || c == "_" || (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) ? 1 : 0
+}
+
+split_words(text: str) : [str] {
+    out: [str] = []
+    word = ""
+    before = 0
+    for text {
+        class = char_class(it)
+        if word != "" && (class != before || class == 0) {
+            @out.push(word)
+            word = ""
+        }
+        word += it
+        before = class
+    }
+    if word != "" { @out.push(word) }
+    out
+}
+
+split_chars(text: str) : [str] {
+    out: [str] = []
+    for text { @out.push(it) }
+    out
+}
+
+joined(parts: [str]) : str {
+    out = ""
+    for parts { out += it }
+    out
+}
+
+// --- comparison ---------------------------------------------------------------------------
+
+/// Two lists as numbers, equal for equal texts, and which of them are changed.
+Marks = {
+    a: [i64]
+    b: [i64]
+    /// 1 for each element that has no partner in the other list.
+    gone: [i64]
+    fresh: [i64]
+}
+
+/// A place between elements of both lists.
+Place = {
+    x: i64
+    y: i64
+}
+
+/// One round of the search from one end of `a[..n]` and `b[..m]`: `reach[k + m + 1]` is how many
+/// elements of `a` the best way with at most `round` changes covers on diagonal `k` (elements of
+/// `a` minus elements of `b`), or -1. `a0` and `b0` are the first elements to look at, and `step`
+/// is -1 to look backwards. `other` is the search from the other end, which has done
+/// `other_rounds`. The result is the length covered when both meet, or none.
+advance(@reach: [i64], other: [i64], a: [i64], b: [i64], a0: i64, b0: i64, step: i64, n: i64, m: i64, round: i64, other_rounds: i64) : Place? {
+    zero = m + 1
+    // Diagonals that this round reaches first, and their neighbours, hold what older searches left.
+    if round <= m { reach[zero - round - 1] = -1 }
+    if round <= n { reach[zero + round + 1] = -1 }
+    k = round <= m ? -round : -m + ((round - m) & 1)
+    last = round <= n ? round : n
+    while k <= last {
+        x = reach[zero + k]
+        if round > 0 {
+            down = reach[zero + k + 1]
+            if down > x && down - k <= m { x = down }
+            right = reach[zero + k - 1] + 1
+            if right > x && right > 0 && right <= n { x = right }
+        }
+        if x >= 0 {
+            while x < n && x - k < m && a[a0 + step * x] == b[b0 + step * (x - k)] { x += 1 }
+            reach[zero + k] = x
+            facing = n - m - k
+            if facing >= -other_rounds && facing <= other_rounds && x + other[zero + facing] >= n {
+                return Place.{x, y: x - k}
+            }
+        }
+        k += 2
+    }
+    none
+}
+
+/// A place on a shortest way through `a[alo..ahi]` and `b[blo..bhi]`, neither of which is empty nor
+/// begins or ends with a common element; after `DIFF_MAX_EFFORT` rounds, a place on a good one.
+middle(a: [i64], b: [i64], alo: i64, ahi: i64, blo: i64, bhi: i64, @from_start: [i64], @from_end: [i64]) : Place {
+    n = ahi - alo
+    m = bhi - blo
+    zero = m + 1
+    from_start[zero] = 0
+    from_end[zero] = 0
+    round = 0
+    while round <= DIFF_MAX_EFFORT {
+        met = advance(@from_start, from_end, a, b, alo, blo, 1, n, m, round, round - 1)
+        if met != none { return Place.{x: alo + met.x, y: blo + met.y} }
+        met = advance(@from_end, from_start, a, b, ahi - 1, bhi - 1, -1, n, m, round, round)
+        if met != none { return Place.{x: ahi - met.x, y: bhi - met.y} }
+        round += 1
+    }
+    // The diagonal on which the most is covered.
+    round = DIFF_MAX_EFFORT
+    best = Place.{x: 0, y: 0}
+    lowest = round <= m ? -round : -m
+    highest = round <= n ? round : n
+    for k in lowest..(highest + 1) {
+        x = from_start[zero + k]
+        if x >= 0 && x + x - k > best.x + best.y { best = Place.{x, y: x - k} }
+    }
+    Place.{x: alo + best.x, y: blo + best.y}
+}
+
+/// Marks the elements of `a` and `b` that a shortest way between them changes.
+mark_changes(a: [i64], b: [i64], @gone: [i64], @fresh: [i64]) {
+    from_start = [-1; len(a) + len(b) + 3]
+    from_end = from_start
+    // Stretches still to be compared, four numbers each.
+    todo = [0, len(a), 0, len(b)]
+    while len(todo) > 0 {
+        bhi = @todo.pop() or 0
+        blo = @todo.pop() or 0
+        ahi = @todo.pop() or 0
+        alo = @todo.pop() or 0
+        while alo < ahi && blo < bhi && a[alo] == b[blo] {
+            alo += 1
+            blo += 1
+        }
+        while alo < ahi && blo < bhi && a[ahi - 1] == b[bhi - 1] {
+            ahi -= 1
+            bhi -= 1
+        }
+        if alo == ahi || blo == bhi {
+            for alo..ahi { gone[it] = 1 }
+            for blo..bhi { fresh[it] = 1 }
+            continue
+        }
+        split = middle(a, b, alo, ahi, blo, bhi, @from_start, @from_end)
+        for [alo, split.x, blo, split.y, split.x, ahi, split.y, bhi] { @todo.push(it) }
+    }
+}
+
+/// Numbers for the elements of both lists. What occurs in one of them alone is changed in any case,
+/// and leaving it out makes the search much shorter without changing its result.
+compare(old: [str], new: [str]) : Marks {
+    ids: {str: i64} = {}
+    a: [i64] = []
+    for old {
+        id = ids[it] or -1
+        if id < 0 {
+            id = len(ids)
+            ids[it] = id
+        }
+        @a.push(id)
+    }
+    known = len(ids)
+    in_new = [0; known]
+    b: [i64] = []
+    for new {
+        id = ids[it] or -1
+        if id < 0 {
+            id = len(ids)
+            ids[it] = id
+        }
+        if id < known { in_new[id] = 1 }
+        @b.push(id)
+    }
+    gone = [1; len(a)]
+    fresh = [1; len(b)]
+    a_places: [i64] = []
+    a_short: [i64] = []
+    for a {
+        if in_new[it] == 1 {
+            @a_places.push(index)
+            @a_short.push(it)
+        }
+    }
+    b_places: [i64] = []
+    b_short: [i64] = []
+    for b {
+        if it < known {
+            @b_places.push(index)
+            @b_short.push(it)
+        }
+    }
+    a_marks = [0; len(a_short)]
+    b_marks = [0; len(b_short)]
+    mark_changes(a_short, b_short, @a_marks, @b_marks)
+    for a_places { gone[it] = a_marks[index] }
+    for b_places { fresh[it] = b_marks[index] }
+    settle(a, @gone, fresh)
+    settle(b, @fresh, gone)
+    Marks.{a, b, gone, fresh}
+}
+
+/// Moves each stretch that only one side changes as far down as it goes: of `x [y x] y` and
+/// `x y [x y]`, which mean the same, the second one is chosen. This makes neighbouring changes meet
+/// and lets an added block begin with its own first line.
+settle(a: [i64], @marks: [i64], others: [i64]) {
+    n = len(a)
+    i = 0
+    j = 0
+    while i < n {
+        if marks[i] == 0 {
+            if j < len(others) && others[j] == 1 {
+                j += 1
+            } else {
+                i += 1
+                j += 1
+            }
+            continue
+        }
+        from = i
+        while i < n && marks[i] == 1 { i += 1 }
+        if (j < len(others) && others[j] == 1) || (j > 0 && others[j - 1] == 1) { continue }
+        while i < n && a[from] == a[i] && others[j] == 0 {
+            marks[from] = 0
+            marks[i] = 1
+            from += 1
+            i += 1
+            j += 1
+            while i < n && marks[i] == 1 { i += 1 }
+        }
+    }
+}
+
+edits_of(marks: Marks) : [Edit] {
+    edits: [Edit] = []
+    n = len(marks.a)
+    m = len(marks.b)
+    i = 0
+    j = 0
+    while i < n || j < m {
+        from = i
+        while i < n && marks.gone[i] == 1 { i += 1 }
+        if i > from { @edits.push(Edit.{change: Change.Removed, old_at: from, new_at: j, count: i - from}) }
+        from = j
+        while j < m && marks.fresh[j] == 1 { j += 1 }
+        if j > from { @edits.push(Edit.{change: Change.Added, old_at: i, new_at: from, count: j - from}) }
+        from = i
+        while i < n && j < m && marks.gone[i] == 0 && marks.fresh[j] == 0 {
+            i += 1
+            j += 1
+        }
+        if i > from { @edits.push(Edit.{change: Change.Same, old_at: from, new_at: j - (i - from), count: i - from}) }
+    }
+    edits
+}
+
+/// `Diff` says how one list of texts becomes another.
++Diff = {
+    /// The old list.
+    old: [str]
+    /// The new list.
+    new: [str]
+    /// All elements in order. What is removed at a place stands before what is added there.
+    edits: [Edit]
+
+    /// Compares two lists of texts, element by element.
+    of(old: [str], new: [str]) : Diff => Diff.{old, new, edits: edits_of(compare(old, new))}
+
+    /// Compares two texts line by line.
+    lines(old: str, new: str) : Diff => Diff.of(split_lines(old), split_lines(new))
+
+    /// Compares two texts, usually lines, word by word. Spaces between words are elements of their
+    /// own, and so is every other character.
+    words(old: str, new: str) : Diff => Diff.of(split_words(old), split_words(new))
+
+    /// Compares two texts character by character.
+    chars(old: str, new: str) : Diff => Diff.of(split_chars(old), split_chars(new))
+
+    /// Are both lists equal?
+    is_same(self) : bool => self.edits.all(it.change == Change.Same)
+
+    /// How many elements are added.
+    added(self) : i64 => self.total(Change.Added)
+
+    /// How many elements are removed.
+    removed(self) : i64 => self.total(Change.Removed)
+
+    -total(self, change: Change) : i64 {
+        n = 0
+        for self.edits {
+            if it.change == change { n += it.count }
+        }
+        n
+    }
+
+    /// How much is common, from 0 for nothing to 1 for equal lists.
+    ratio(self) : f64 {
+        all = len(self.old) + len(self.new)
+        if all == 0 { return 1.0 }
+        host.sys_to_float(2 * self.total(Change.Same)) / host.sys_to_float(all)
+    }
+
+    /// The edits as text, for example to show what changed inside a line. The pieces that are not
+    /// added give the old text, those that are not removed the new one.
+    pieces(self) : [Piece] {
+        out: [Piece] = []
+        for e in self.edits {
+            source = e.change == Change.Added ? self.new[e.new_at..(e.new_at + e.count)] : self.old[e.old_at..(e.old_at + e.count)]
+            @out.push(Piece.{change: e.change, text: joined(source)})
+        }
+        out
+    }
+
+    /// The changes with `context` unchanged elements around them. Changes whose surroundings touch
+    /// share a hunk. Meant for a comparison by lines.
+    patch(self, old_name: str, new_name: str, context: i64) : Patch {
+        // No more than there are lines, so that twice as many is still a number.
+        around = context < 0 ? 0 : (context > len(self.old) ? len(self.old) : context)
+        hunks: [Hunk] = []
+        lines: [Piece] = []
+        old_at = 0
+        new_at = 0
+        for e in self.edits {
+            if e.change != Change.Same {
+                if len(lines) == 0 {
+                    old_at = e.old_at
+                    new_at = e.new_at
+                }
+                add_pieces(@lines, e.change, e.change == Change.Added ? self.new : self.old, e.change == Change.Added ? e.new_at : e.old_at, e.count)
+                continue
+            }
+            last = index == len(self.edits) - 1
+            if len(lines) > 0 {
+                if !last && e.count <= 2 * around {
+                    add_pieces(@lines, Change.Same, self.old, e.old_at, e.count)
+                    continue
+                }
+                add_pieces(@lines, Change.Same, self.old, e.old_at, e.count < around ? e.count : around)
+                @hunks.push(Hunk.over(old_at, new_at, lines))
+                lines = []
+            }
+            if last || around == 0 { continue }
+            // The surroundings above the next change.
+            above = e.count < around ? e.count : around
+            old_at = e.old_at + e.count - above
+            new_at = e.new_at + e.count - above
+            add_pieces(@lines, Change.Same, self.old, old_at, above)
+        }
+        if len(lines) > 0 { @hunks.push(Hunk.over(old_at, new_at, lines)) }
+        Patch.{old_name, new_name, hunks}
+    }
+
+    /// `patch` as text, "" when nothing differs.
+    unified(self, old_name: str, new_name: str, context: i64) : str => "{self.patch(old_name, new_name, context)}"
+}
+
+add_pieces(@out: [Piece], change: Change, from: [str], at: i64, count: i64) {
+    for at..(at + count) { @out.push(Piece.{change, text: from[it]}) }
+}
+
+// --- patches ------------------------------------------------------------------------------
+
+/// Neighbouring changes with the lines around them.
++Hunk: Display = {
+    /// Number of the first old line, counted from 1; with no old lines, of the line before.
+    old_at: i64
+    /// How many old lines the hunk covers.
+    old_len: i64
+    /// Number of the first new line, counted from 1; with no new lines, of the line before.
+    new_at: i64
+    /// How many new lines the hunk covers.
+    new_len: i64
+    /// What stands behind the second `@@`, often the name of a function. Defaults to `""`.
+    heading: str = ""
+    /// The lines, each with its line feed, unless it is the last one of a text without.
+    lines: [Piece]
+
+    /// The hunk with these lines, which begin at the given indexes, counted from 0.
+    -over(old_index: i64, new_index: i64, lines: [Piece]) : Hunk {
+        old_len = 0
+        new_len = 0
+        for lines {
+            if it.change != Change.Added { old_len += 1 }
+            if it.change != Change.Removed { new_len += 1 }
+        }
+        Hunk.{old_at: old_len > 0 ? old_index + 1 : old_index, old_len, new_at: new_len > 0 ? new_index + 1 : new_index, new_len, lines}
+    }
+
+    /// The line `@@ -a,b +c,d @@` without its line feed.
+    head(self) : str {
+        out = "@@ -" + range_text(self.old_at, self.old_len) + " +" + range_text(self.new_at, self.new_len) + " @@"
+        self.heading == "" ? out : out + " " + self.heading
+    }
+
+    /// The hunk as it stands in a patch.
+    display(self) : str {
+        out = self.head() + "\n"
+        for self.lines {
+            out += it.change == Change.Same ? " " : (it.change == Change.Added ? "+" : "-")
+            out += it.text
+            if !ends_line(it.text) { out += "\n" + NO_NEWLINE + "\n" }
+        }
+        out
+    }
+
+    /// The hunk that takes the changes back.
+    reverse(self) : Hunk {
+        lines: [Piece] = []
+        removed: [Piece] = []
+        added: [Piece] = []
+        for line in self.lines {
+            when line.change {
+                Change.Added => @removed.push(Piece.{change: Change.Removed, text: line.text})
+                Change.Removed => @added.push(Piece.{change: Change.Added, text: line.text})
+                Change.Same => {
+                    lines += removed + added
+                    removed = []
+                    added = []
+                    @lines.push(line)
+                }
+            }
+        }
+        Hunk.{old_at: self.new_at, old_len: self.new_len, new_at: self.old_at, new_len: self.old_len, heading: self.heading, lines: lines + removed + added}
+    }
+
+    /// The lines of one side.
+    -side(self, without: Change) : [str] {
+        out: [str] = []
+        for self.lines {
+            if it.change != without { @out.push(it.text) }
+        }
+        out
+    }
+}
+
+ends_line(text: str) : bool => text != "" && host.sys_byte_at(text, len(text) - 1) == 10
+
+range_text(at: i64, count: i64) : str => count == 1 ? "{at}" : "{at},{count}"
+
+/// A name that fits in one line.
+name_text(name: str) : str {
+    out = ""
+    for name { out += it == "\n" || it == "\r" || it == "\t" ? " " : it }
+    out
+}
+
+/// Does `part` stand in `lines` at `at`?
+stands_at(lines: [str], part: [str], at: i64) : bool {
+    if at < 0 || at + len(part) > len(lines) { return false }
+    for part {
+        if lines[at + index] != it { return false }
+    }
+    true
+}
+
+/// `Patch` is what a unified patch says about one file.
++Patch: Display = {
+    /// Name of the old file, or "" when the patch has none. Defaults to `""`.
+    old_name: str = ""
+    /// Name of the new file, or "" when the patch has none. Defaults to `""`.
+    new_name: str = ""
+    /// The changes, from the first line to the last. Defaults to `[]`.
+    hunks: [Hunk] = []
+
+    /// Reads a patch for one file. Other lines may stand before its names. The empty text is the
+    /// patch that changes nothing. Fails with the number of the line where the text is malformed,
+    /// when a hunk has not the lines that it announces, and when there are several files.
+    parse(text: str) : Patch! {
+        all = Patch.parse_all(text) or err { fail err }
+        ensure len(all) < 2 else { fail "diff: the patch is for {len(all)} files" }
+        if len(all) == 1 { return all[0] }
+        for text {
+            ensure it == " " || it == "\t" || it == "\r" || it == "\n" else { fail "diff: the text holds no patch" }
+        }
+        Patch.{}
+    }
+
+    /// Reads a patch for any number of files. Lines that belong to no file are passed over. Fails
+    /// as `parse` does.
+    parse_all(text: str) : [Patch]! {
+        r = PatchReader.{lines: split_lines(text)}
+        found: [Patch] = []
+        patch = Patch.{}
+        open = false
+        while r.at < len(r.lines) {
+            line = r.lines[r.at]
+            if starts(line, "--- ") && r.at + 1 < len(r.lines) && starts(r.lines[r.at + 1], "+++ ") {
+                if open { @found.push(patch) }
+                open = true
+                patch = Patch.{old_name: name_in(line), new_name: name_in(r.lines[r.at + 1])}
+                r.at += 2
+                continue
+            }
+            if starts(line, "@@ -") {
+                @patch.hunks.push(@r.hunk() or err { fail err })
+                open = true
+                continue
+            }
+            r.at += 1
+        }
+        if open { @found.push(patch) }
+        found
+    }
+
+    /// The patch as text; "" without hunks.
+    display(self) : str {
+        if len(self.hunks) == 0 { return "" }
+        out = ""
+        if self.old_name != "" || self.new_name != "" {
+            out = "--- {name_text(self.old_name)}\n+++ {name_text(self.new_name)}\n"
+        }
+        for self.hunks { out += "{it}" }
+        out
+    }
+
+    /// The patch that takes the changes back.
+    reverse(self) : Patch => Patch.{old_name: self.new_name, new_name: self.old_name, hunks: self.hunks.map(it.reverse())}
+
+    /// The new text for the old one. Every line of a hunk that is not added has to stand there
+    /// exactly; a hunk may have moved by up to `DIFF_MAX_OFFSET` lines. Fails with the number and
+    /// the first line of the hunk that does not fit.
+    apply(self, text: str) : str! => self.apply_within(text, DIFF_MAX_OFFSET)
+
+    /// Like `apply`, with hunks that have moved by at most `most` lines more than the one before.
+    apply_within(self, text: str, most: i64) : str! {
+        lines = split_lines(text)
+        out: [str] = []
+        done = 0
+        moved = 0
+        for hunk in self.hunks {
+            before = hunk.side(Change.Added)
+            named = (len(before) == 0 ? hunk.old_at : hunk.old_at - 1) + moved
+            // The last place where the old lines could stand.
+            last = len(lines) - len(before)
+            at = -1
+            // The first distance at which there is a place at all.
+            distance = named < done ? done - named : (named > last ? named - last : 0)
+            // Without old lines every place would do.
+            reach = len(before) == 0 ? 0 : most
+            while at < 0 && distance <= reach && (named - distance >= done || named + distance <= last) {
+                if named - distance >= done && stands_at(lines, before, named - distance) { at = named - distance }
+                if at < 0 && named + distance >= done && stands_at(lines, before, named + distance) { at = named + distance }
+                distance += 1
+            }
+            wrong = "diff: hunk {index + 1} ({hunk.head()}) does not fit"
+            ensure at >= 0 else { fail wrong }
+            moved += at - named
+            for done..at { @out.push(lines[it]) }
+            for hunk.side(Change.Removed) {
+                // A line without a line feed can only be the last one.
+                ensure len(out) == 0 || ends_line(out[len(out) - 1]) else { fail wrong }
+                @out.push(it)
+            }
+            done = at + len(before)
+            ensure done == len(lines) || len(out) == 0 || ends_line(out[len(out) - 1]) else { fail wrong }
+        }
+        for done..len(lines) { @out.push(lines[it]) }
+        joined(out)
+    }
+}
+
+starts(line: str, with: str) : bool => host.sys_byte_match_at(line, with, 0)
+
+/// The name behind `--- ` or `+++ `, without the time that may follow a tab.
+name_in(line: str) : str {
+    end = host.sys_byte_find(line, "\t", 0)
+    if end < 0 {
+        end = len(line)
+        while end > 4 && (host.sys_byte_at(line, end - 1) == 10 || host.sys_byte_at(line, end - 1) == 13) { end -= 1 }
+    }
+    host.sys_byte_slice(line, 4, end)
+}
+
+PatchReader = {
+    lines: [str]
+    at: i64 = 0
+
+    wrong(self, why: str) : str => "diff: {why} in line {self.at + 1}"
+
+    /// A hunk, whose first line begins with `@@ -`.
+    hunk(@self) : Hunk! {
+        r = HeadReader.{line: self.lines[self.at], at: 4}
+        old_at = @r.number()
+        old_len = @r.length()
+        @r.expect(" +")
+        new_at = @r.number()
+        new_len = @r.length()
+        @r.expect(" @@")
+        ensure r.good else { fail self.wrong("malformed hunk") }
+        heading = r.rest()
+        begin = self.at + 1
+        self.at += 1
+        old_left = old_len
+        new_left = new_len
+        lines: [Piece] = []
+        while old_left > 0 || new_left > 0 {
+            ensure self.at < len(self.lines) else { fail "diff: the hunk in line {begin} is cut off" }
+            line = self.lines[self.at]
+            if !ends_line(line) { line += "\n" }
+            // Programs that remove spaces at the end of lines leave nothing of an empty line.
+            blank = line == "\n" || line == "\r\n"
+            first = host.sys_byte_at(line, 0)
+            ensure blank || first == 32 || first == 43 || first == 45 else { fail self.wrong("unexpected text") }
+            change = first == 43 ? Change.Added : (first == 45 ? Change.Removed : Change.Same)
+            text = blank ? line : host.sys_byte_slice(line, 1, len(line))
+            if change != Change.Added { old_left -= 1 }
+            if change != Change.Removed { new_left -= 1 }
+            ensure old_left >= 0 && new_left >= 0 else { fail self.wrong("more lines than the hunk announces") }
+            self.at += 1
+            if self.at < len(self.lines) && starts(self.lines[self.at], "\\") {
+                text = host.sys_byte_slice(text, 0, len(text) - 1)
+                self.at += 1
+            }
+            @lines.push(Piece.{change, text})
+        }
+        Hunk.{old_at, old_len, new_at, new_len, heading, lines}
+    }
+}
+
+/// Reads `@@ -a,b +c,d @@`. After a mistake, `good` is false and nothing else matters.
+HeadReader = {
+    line: str
+    at: i64
+    good: bool = true
+
+    peek(self) : i64 => self.at < len(self.line) ? host.sys_byte_at(self.line, self.at) : -1
+
+    number(@self) : i64 {
+        value = 0
+        from = self.at
+        while self.peek() >= 48 && self.peek() <= 57 && self.at - from < 16 {
+            value = value * 10 + self.peek() - 48
+            self.at += 1
+        }
+        if self.at == from { self.good = false }
+        value
+    }
+
+    /// `,n`, or 1 when it is left out.
+    length(@self) : i64 {
+        if self.peek() != 44 { return 1 }
+        self.at += 1
+        @self.number()
+    }
+
+    expect(@self, what: str) {
+        if !host.sys_byte_match_at(self.line, what, self.at) { self.good = false }
+        self.at += len(what)
+    }
+
+    /// What follows, without a space before it and the end of the line.
+    rest(self) : str {
+        from = self.peek() == 32 ? self.at + 1 : self.at
+        end = len(self.line)
+        while end > from && (host.sys_byte_at(self.line, end - 1) == 10 || host.sys_byte_at(self.line, end - 1) == 13) { end -= 1 }
+        host.sys_byte_slice(self.line, from, end)
+    }
+}
+
+// --- merge --------------------------------------------------------------------------------
+
+/// The names behind the marks of a conflict.
++MergeNames = {
+    /// Stands behind `<<<<<<<`. Defaults to `"ours"`.
+    ours: str = "ours"
+    /// Stands behind `>>>>>>>`. Defaults to `"theirs"`.
+    theirs: str = "theirs"
+    /// Stands behind `|||||||`, above the old lines, which are left out when it is "". Defaults to `""`.
+    base: str = ""
+}
+
+/// `Merge` is a text into which two others were joined.
++Merge = {
+    /// The joined text, with marks where both sides changed the same lines.
+    text: str
+    /// How many conflicts it holds.
+    conflicts: i64
+
+    /// Joins the changes from `base` to `ours` with those from `base` to `theirs`.
+    of(base: str, ours: str, theirs: str) : Merge => Merge.named(base, ours, theirs, MergeNames.{})
+
+    /// Like `of`, with other names behind the marks. Lines that only one side changed are taken from
+    /// it, and what both changed in the same way is taken once. Anything else is a conflict, and
+    /// changes that touch each other are one, too.
+    named(base: str, ours: str, theirs: str, names: MergeNames) : Merge {
+        o = split_lines(base)
+        a = split_lines(ours)
+        b = split_lines(theirs)
+        in_a = partners(o, a)
+        in_b = partners(o, b)
+        out: [str] = []
+        conflicts = 0
+        i = 0
+        x = 0
+        y = 0
+        while i < len(o) || x < len(a) || y < len(b) {
+            if i < len(o) && in_a[i] == x && in_b[i] == y {
+                @out.push(o[i])
+                i += 1
+                x += 1
+                y += 1
+                continue
+            }
+            // Up to the next line that all three have.
+            next = i
+            while next < len(o) && (in_a[next] < 0 || in_b[next] < 0) { next += 1 }
+            x_next = next < len(o) ? in_a[next] : len(a)
+            y_next = next < len(o) ? in_b[next] : len(b)
+            old = o[i..next]
+            mine = a[x..x_next]
+            other = b[y..y_next]
+            i = next
+            x = x_next
+            y = y_next
+            if mine == old || mine == other {
+                out += other
+                continue
+            }
+            if other == old {
+                out += mine
+                continue
+            }
+            conflicts += 1
+            put_conflict(@out, old, mine, other, names)
+        }
+        Merge.{text: joined(out), conflicts}
+    }
+}
+
+/// For each line of `old` the index of the same line in `new`, or -1.
+partners(old: [str], new: [str]) : [i64] {
+    out = [-1; len(old)]
+    for e in Diff.of(old, new).edits {
+        if e.change == Change.Same {
+            for 0..e.count { out[e.old_at + it] = e.new_at + it }
+        }
+    }
+    out
+}
+
+put_conflict(@out: [str], old: [str], mine: [str], other: [str], names: MergeNames) {
+    // What both begin or end with is no matter of dispute, unless the old lines are to be seen.
+    head = 0
+    tail = 0
+    if names.base == "" {
+        shorter = len(mine) < len(other) ? len(mine) : len(other)
+        while head < shorter && mine[head] == other[head] { head += 1 }
+        while tail < shorter - head && mine[len(mine) - 1 - tail] == other[len(other) - 1 - tail] { tail += 1 }
+    }
+    for 0..head { @out.push(mine[it]) }
+    @out.push("<<<<<<< {name_text(names.ours)}\n")
+    put_side(@out, mine[head..(len(mine) - tail)])
+    if names.base != "" {
+        @out.push("||||||| {name_text(names.base)}\n")
+        put_side(@out, old)
+    }
+    @out.push("=======\n")
+    put_side(@out, other[head..(len(other) - tail)])
+    @out.push(">>>>>>> {name_text(names.theirs)}\n")
+    for (len(mine) - tail)..len(mine) { @out.push(mine[it]) }
+}
+
+/// Adds lines above a mark, which has to begin a line of its own.
+put_side(@out: [str], lines: [str]) {
+    for lines { @out.push(ends_line(it) ? it : it + "\n") }
+}
+
+// --- tests --------------------------------------------------------------------------------
+
+/// The pieces as text, with `[-…-]` and `[+…+]` around what is removed and added.
+marked(d: Diff) : str {
+    out = ""
+    for p in d.pieces() {
+        when p.change {
+            Change.Same => { out += p.text }
+            Change.Removed => { out += "[-" + p.text + "-]" }
+            Change.Added => { out += "[+" + p.text + "+]" }
+        }
+    }
+    out
+}
+
+/// The new text, or the message of the failure.
+applied(patch: str, text: str) : str {
+    p = Patch.parse(patch) or err { return "{err}" }
+    p.apply(text) or err { return "{err}" }
+}
+
+parse_failure(patch: str) : str {
+    _ = Patch.parse(patch) or err { return "{err}" }
+    ""
+}
+
+/// The numbers `from` to `to` in lines.
+counted(from: i64, to: i64) : str => joined((from..(to + 1)).map("{it}\n"))
+
+/// Compares two texts, writes and reads the patch, and applies it in both directions.
+check_patch(old: str, new: str, context: i64) {
+    d = Diff.lines(old, new)
+    assert_eq(joined(d.pieces().keep(it.change != Change.Added).map(it.text)), old)
+    assert_eq(joined(d.pieces().keep(it.change != Change.Removed).map(it.text)), new)
+    text = d.unified("old", "new", context)
+    patch = Patch.parse(text) or err { return assert_eq("{err}", "") }
+    assert_eq("{patch}", text)
+    assert_eq(patch.apply_within(old, 0) or "refused", new)
+    assert_eq(patch.reverse().apply_within(new, 0) or "refused", old)
+}
+
+/// Test edits of lists, and what is counted.
+test "lists" {
+    d = Diff.of(["a", "b", "c", "a", "b", "b", "a"], ["c", "b", "a", "b", "a", "c"])
+    assert_eq(d.added() + d.removed(), 5)
+    #assert(!d.is_same())
+    assert_eq(d.ratio(), 8.0 / 13.0)
+    same = Diff.of(["x"], ["x"])
+    #assert(same.edits == [Edit.{change: Change.Same, old_at: 0, new_at: 0, count: 1}])
+    #assert(same.is_same() && same.ratio() == 1.0)
+    empty = Diff.of([], [])
+    #assert(empty.is_same() && empty.ratio() == 1.0 && len(empty.edits) == 0)
+    #assert(Diff.of(["a"], ["b"]).edits.map(it.change) == [Change.Removed, Change.Added])
+}
+
+/// Test what changed inside a line.
+test "words and characters" {
+    assert_eq(marked(Diff.words("a red fox", "a blue fox")), "a [-red-][+blue+] fox")
+    assert_eq(marked(Diff.words("f(x, y)", "f(x, y, z)")), "f(x, y[+, z+])")
+    assert_eq(marked(Diff.words("", "a  b")), "[+a  b+]")
+    assert_eq(marked(Diff.words("snake_case1", "snake_case2")), "[-snake_case1-][+snake_case2+]")
+    assert_eq(marked(Diff.chars("kitten", "sitting")), "[-k-][+s+]itt[-e-][+i+]n[+g+]")
+    assert_eq(marked(Diff.chars("gr\u{fc}n", "gr\u{f6}n")), "gr[-\u{fc}-][+\u{f6}+]n")
+}
+
+/// Test that an added block begins with its own first line, and takes in the next change.
+test "changes move down" {
+    d = Diff.of(["a", "x", "y", "b"], ["a", "x", "y", "x", "y", "b"])
+    assert_eq(d.edits.map(it.count), [3, 2, 1])
+    #assert(d.edits[1].change == Change.Added)
+    r = Diff.of(["a", "x", "y", "x", "y", "b"], ["a", "x", "y", "b"])
+    assert_eq(r.edits.map(it.count), [3, 2, 1])
+    assert_eq(marked(Diff.chars("aa", "aaaa")), "aa[+aa+]")
+}
+
+/// Test the text of a patch with several hunks.
+test "unified patches" {
+    old = counted(1, 20)
+    new = "0\n" + counted(1, 9) + "ten\n" + counted(11, 17) + counted(19, 20)
+    text = Diff.lines(old, new).unified("a/n.txt", "b/n.txt", 2)
+    assert_eq(text, "--- a/n.txt\n+++ b/n.txt\n@@ -1,2 +1,3 @@\n+0\n 1\n 2\n@@ -8,5 +9,5 @@\n 8\n 9\n-10\n+ten\n 11\n 12\n@@ -16,5 +17,4 @@\n 16\n 17\n-18\n 19\n 20\n")
+    // Surroundings that touch are one hunk.
+    assert_eq(len(Diff.lines(old, new).patch("", "", 3).hunks), 3)
+    assert_eq(len(Diff.lines(old, new).patch("", "", 4).hunks), 2)
+    assert_eq(len(Diff.lines(old, new).patch("", "", 5).hunks), 1)
+    assert_eq(Diff.lines(old, new).unified("a", "b", 0), "--- a\n+++ b\n@@ -0,0 +1 @@\n+0\n@@ -10 +11 @@\n-10\n+ten\n@@ -18 +18,0 @@\n-18\n")
+    assert_eq(Diff.lines(old, old).unified("a", "b", 3), "")
+    assert_eq(Diff.lines("a\n", "b\n").unified("a\tb\nc", "", 3), "--- a b c\n+++ \n@@ -1 +1 @@\n-a\n+b\n")
+    for 0..6 { check_patch(old, new, it) }
+    // As many lines around the changes as there are, however large the number.
+    whole = Diff.lines(old, new).unified("a", "b", 20)
+    for [21, 0x3FFF_FFFF_FFFF_FFFF, 0x7FFF_FFFF_FFFF_FFFF] { assert_eq(Diff.lines(old, new).unified("a", "b", it), whole) }
+}
+
+/// Test texts that are empty or do not end with a line feed.
+test "ends of texts" {
+    assert_eq(Diff.lines("a\nb", "a\nb\n").unified("o", "n", 3), "--- o\n+++ n\n@@ -1,2 +1,2 @@\n a\n-b\n\\ No newline at end of file\n+b\n")
+    assert_eq(Diff.lines("", "a").unified("o", "n", 3), "--- o\n+++ n\n@@ -0,0 +1 @@\n+a\n\\ No newline at end of file\n")
+    assert_eq(Diff.lines("a\n", "").unified("o", "n", 3), "--- o\n+++ n\n@@ -1 +0,0 @@\n-a\n")
+    texts = ["", "\n", "\n\n", "a", "a\n", "a\nb", "a\nb\n", "b", "a\r\nb\r\n", "\r\n", "-a\n", "+a\n--- b\n+++ c\n", "\\ x\n", "@@ -1 +1 @@\n"]
+    for old in texts {
+        for new in texts {
+            for 0..3 { check_patch(old, new, it) }
+        }
+    }
+}
+
+/// Test that a hunk is found when it has moved, and only then.
+test "moved hunks" {
+    old = counted(1, 30)
+    patch = Diff.lines(old, counted(1, 14) + "x\n" + counted(16, 30)).patch("a", "b", 2)
+    assert_eq(patch.apply("new\n" + old) or "", "new\n" + counted(1, 14) + "x\n" + counted(16, 30))
+    assert_eq(patch.apply(counted(4, 30)) or "", counted(4, 14) + "x\n" + counted(16, 30))
+    assert_eq(patch.apply_within(counted(4, 30), 3) or "", counted(4, 14) + "x\n" + counted(16, 30))
+    #assert_err(patch.apply_within(counted(4, 30), 2))
+    #assert_err(patch.apply(counted(201, 400) + old))
+    // The second hunk moves along with the first one.
+    two = Diff.lines(old, counted(1, 4) + counted(6, 24) + counted(26, 30)).patch("a", "b", 1)
+    moved = joined((1..51).map("n\n"))
+    assert_eq(two.apply_within(moved + old, 50) or "", moved + counted(1, 4) + counted(6, 24) + counted(26, 30))
+    // The nearest place is taken.
+    near = Patch.parse("@@ -3 +3 @@\n-x\n+y\n") or Patch.{}
+    assert_eq(near.apply("x\n1\n2\nx\n") or "", "x\n1\n2\ny\n")
+    // The search ends with the text, however far it may go.
+    far = Patch.parse("@@ -9000000000000000 +1 @@\n-x\n+y\n") or Patch.{}
+    assert_eq(far.apply_within("a\nx\nb\n", 0x7FFF_FFFF_FFFF_FFFF) or "", "a\ny\nb\n")
+    #assert_err(far.apply_within("a\nb\n", 0x7FFF_FFFF_FFFF_FFFF))
+    #assert_err(near.apply_within("a\nb\n", 0x7FFF_FFFF_FFFF_FFFF))
+}
+
+/// Test that the hunk that does not fit is named.
+test "hunks that do not fit" {
+    patch = "--- a\n+++ b\n@@ -1,2 +1,2 @@\n 1\n-2\n+two\n@@ -5,2 +5,2 @@ here\n 5\n-6\n+six\n"
+    assert_eq(applied(patch, counted(1, 7)), "1\ntwo\n3\n4\n5\nsix\n7\n")
+    assert_eq(applied(patch, counted(1, 5)), "diff: hunk 2 (@@ -5,2 +5,2 @@ here) does not fit")
+    assert_eq(applied(patch, ""), "diff: hunk 1 (@@ -1,2 +1,2 @@) does not fit")
+    // The same change twice, hunks in the wrong order, and a line that must end the text.
+    assert_eq(applied(patch, "1\ntwo\n3\n4\n5\n6\n"), "diff: hunk 1 (@@ -1,2 +1,2 @@) does not fit")
+    assert_eq(applied("@@ -3 +3 @@\n-3\n+c\n@@ -1 +1 @@\n-1\n+a\n", counted(1, 3)), "diff: hunk 2 (@@ -1 +1 @@) does not fit")
+    assert_eq(applied("@@ -1 +1 @@\n-1\n+a\n\\ No newline at end of file\n", counted(1, 2)), "diff: hunk 1 (@@ -1 +1 @@) does not fit")
+    assert_eq(applied("@@ -9,0 +10 @@\n+x\n", counted(1, 2)), "diff: hunk 1 (@@ -9,0 +10 @@) does not fit")
+    assert_eq(applied("@@ -1,0 +2 @@\n+x\n", counted(1, 2)), "1\nx\n2\n")
+    assert_eq(applied("@@ -1,0 +2 @@\n+x\n", "1"), "diff: hunk 1 (@@ -1,0 +2 @@) does not fit")
+}
+
+/// Test patches as other programs write them.
+test "foreign patches" {
+    text = "diff --git a/x b/x\nindex 1..2 100644\n--- a/x\t2026-01-02 10:00\r\n+++ b/x\t2026-01-03\r\n@@ -1,3 +1,3 @@ f() \{\n a\n\n-b\n+c\ndiff --git a/y b/y\n--- a/y\n+++ /dev/null\n@@ -1 +0,0 @@\n-y"
+    all = Patch.parse_all(text) or []
+    assert_eq(all.map(it.old_name + " " + it.new_name), ["a/x b/x", "a/y /dev/null"])
+    assert_eq(all[0].hunks[0].heading, "f() \{")
+    assert_eq(all[0].apply("a\n\nb\n") or "", "a\n\nc\n")
+    assert_eq(all[1].apply("y\n") or "?", "")
+    assert_eq(parse_failure(text), "diff: the patch is for 2 files")
+    assert_eq(len(Patch.parse_all("no patch at all\n") or [Patch.{}]), 0)
+    #assert(len((Patch.parse(" \n") or Patch.{old_name: "?"}).old_name) == 0)
+}
+
+/// Test that malformed patches are refused, with the line.
+test "malformed patches" {
+    assert_eq(parse_failure("hello"), "diff: the text holds no patch")
+    for ["@@ -1 +1", "@@ -1 1 @@", "@@ -a +1 @@", "@@ -1, +1 @@", "@@ -1,2, +1 @@", "@@ -1 +1@@", "@@ -11111111111111111111 +1 @@", "@@ --1 +1 @@"] {
+        assert_eq(parse_failure("--- a\n+++ b\n" + it + "\n-a\n+b\n"), "diff: malformed hunk in line 3")
+    }
+    assert_eq(parse_failure("@@ -1 +1 @@\n-a\n"), "diff: the hunk in line 1 is cut off")
+    assert_eq(parse_failure("@@ -1 +1 @@"), "diff: the hunk in line 1 is cut off")
+    assert_eq(parse_failure("@@ -1 +1 @@\n-a\n-b\n"), "diff: more lines than the hunk announces in line 3")
+    assert_eq(parse_failure("@@ -1 +1 @@\n-a\n*b\n"), "diff: unexpected text in line 3")
+    assert_eq(parse_failure("@@ -1 +1 @@\n\\ No newline at end of file\n"), "diff: unexpected text in line 2")
+}
+
+/// Test long texts: a comparison that is given up in part, and one of texts without common lines.
+test "long texts" {
+    old = mixed(3000, 7)
+    new = mixed(3000, 11)
+    d = Diff.of(old, new)
+    assert_eq(joined(d.pieces().keep(it.change != Change.Added).map(it.text)), joined(old))
+    assert_eq(joined(d.pieces().keep(it.change != Change.Removed).map(it.text)), joined(new))
+    // The best result keeps 47 of 100 lines.
+    #assert(d.ratio() > 0.45)
+    apart = Diff.lines(counted(1, 20000), counted(20001, 40000))
+    assert_eq(apart.added() + apart.removed(), 40000)
+}
+
+/// `n` lines, each one of ten.
+mixed(n: i64, seed: i64) : [str] {
+    out: [str] = []
+    x = seed
+    for 0..n {
+        x = (x * 1103515245 + 12345) & 0x7FFF_FFFF
+        @out.push("{(x >> 16) % 10}\n")
+    }
+    out
+}
+
+/// Test merges without a conflict.
+test "merges" {
+    base = counted(1, 9)
+    ours = "0\n" + base
+    theirs = counted(1, 7) + "eight\n9\n"
+    m = Merge.of(base, ours, theirs)
+    assert_eq(m.text, "0\n" + theirs)
+    assert_eq(m.conflicts, 0)
+    assert_eq(Merge.of(base, base, theirs).text, theirs)
+    assert_eq(Merge.of(base, ours, base).text, ours)
+    assert_eq(Merge.of(base, theirs, theirs).text, theirs)
+    assert_eq(Merge.of("", "a\n", "a\n").text, "a\n")
+    assert_eq(Merge.of("a\nb", "a\n", "a\nb").text, "a\n")
+    assert_eq(Merge.of(base, "", base).text, "")
+}
+
+/// Test the marks of a conflict.
+test "conflicts" {
+    base = "a\nb\nc\n"
+    m = Merge.of(base, "a\nx\nq\nc\n", "a\ny\nq\nc\n")
+    assert_eq(m.conflicts, 1)
+    assert_eq(m.text, "a\n<<<<<<< ours\nx\n=======\ny\n>>>>>>> theirs\nq\nc\n")
+    names = MergeNames.{ours: "main", theirs: "topic", base: "v1"}
+    assert_eq(Merge.named(base, "a\nx\nq\nc\n", "a\ny\nq\nc\n", names).text, "a\n<<<<<<< main\nx\nq\n||||||| v1\nb\n=======\ny\nq\n>>>>>>> topic\nc\n")
+    // One side deletes what the other one changes.
+    assert_eq(Merge.of(base, "a\nc\n", "a\nB\nc\n").text, "a\n<<<<<<< ours\n=======\nB\n>>>>>>> theirs\nc\n")
+    // A mark always begins a line.
+    assert_eq(Merge.of("", "x", "y").text, "<<<<<<< ours\nx\n=======\ny\n>>>>>>> theirs\n")
+    two = Merge.of(counted(1, 9), "one\n" + counted(2, 8) + "nine\n", "1st\n" + counted(2, 8) + "9th\n")
+    assert_eq(two.conflicts, 2)
+}

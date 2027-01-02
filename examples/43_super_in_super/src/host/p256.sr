@@ -1,0 +1,325 @@
+//! The curve P-256 (FIPS 186) with formulas made for it: most connections of the web rest on it.
+//!
+//! A number modulo the prime has five parts of 52 bits and is less than twice the prime. A number x stands here as
+//! x * 2^260, so products need no division (Montgomery). Nothing here branches on a number or uses one as a place:
+//! they may be secret.
+
+use big.{digits, from_bytes, mask_for, size_of, to_bytes}
+
+PART = 0xF_FFFF_FFFF_FFFF
+/// The bits of the highest part.
+TOP = 0xFFFF_FFFF_FFFF
+
+/// The lowest 52 bits of a product of two parts, and those above them.
+low(a: i64, b: i64) : i64 => a * b & PART
+high(a: i64, b: i64) : i64 => a * b >>> 52 | host.__high(a, b) << 12
+
+Number = {
+    a: i64
+    b: i64
+    c: i64
+    d: i64
+    e: i64
+
+    plus(self, n: Number) : Number => settled(self.a + n.a, self.b + n.b, self.c + n.c, self.d + n.d, self.e + n.e)
+
+    /// Twice the prime keeps every part above zero.
+    minus(self, n: Number) : Number {
+        settled(
+            self.a + 0x2FFFFFFFFFFFFE - n.a, self.b + 0x201FFFFFFFFFFD - n.b, self.c + 0x1FFFFFFFFFFFFE - n.c,
+            self.d + 0x20001FFFFFFFFE - n.d, self.e + 0x1FFFFFFFDFFFE - n.e,
+        )
+    }
+
+    thrice(self) : Number => settled(3 * self.a, 3 * self.b, 3 * self.c, 3 * self.d, 3 * self.e)
+
+    times(self, n: Number) : Number {
+        a, b, c, d, e = self.a, self.b, self.c, self.d, self.e
+        v, w, x, y, z = n.a, n.b, n.c, n.d, n.e
+        reduced(
+            low(a, v),
+            high(a, v) + low(a, w) + low(b, v),
+            high(a, w) + low(a, x) + high(b, v) + low(b, w) + low(c, v),
+            high(a, x) + low(a, y) + high(b, w) + low(b, x) + high(c, v) +
+            low(c, w) + low(d, v),
+            high(a, y) + low(a, z) + high(b, x) + low(b, y) + high(c, w) +
+            low(c, x) + high(d, v) + low(d, w) + low(e, v),
+            high(a, z) + high(b, y) + low(b, z) + high(c, x) + low(c, y) +
+            high(d, w) + low(d, x) + high(e, v) + low(e, w),
+            high(b, z) + high(c, y) + low(c, z) + high(d, x) + low(d, y) +
+            high(e, w) + low(e, x),
+            high(c, z) + high(d, y) + low(d, z) + high(e, x) + low(e, y),
+            high(d, z) + high(e, y) + low(e, z),
+            high(e, z),
+        )
+    }
+
+    squared(self) : Number {
+        a, b, c, d, e = self.a, self.b, self.c, self.d, self.e
+        a2, b2, c2, d2 = 2 * a, 2 * b, 2 * c, 2 * d
+        reduced(
+            low(a, a),
+            high(a, a) + low(a2, b),
+            high(a2, b) + low(a2, c) + low(b, b),
+            high(a2, c) + low(a2, d) + high(b, b) + low(b2, c),
+            high(a2, d) + low(a2, e) + high(b2, c) + low(b2, d) + low(c, c),
+            high(a2, e) + high(b2, d) + low(b2, e) + high(c, c) + low(c2, d),
+            high(b2, e) + high(c2, d) + low(c2, e) + low(d, d),
+            high(c2, e) + high(d, d) + low(d2, e),
+            high(d2, e) + low(e, e),
+            high(e, e),
+        )
+    }
+
+    /// Squared so many times.
+    raised(self, count: i64) : Number {
+        n = self
+        for 0..count { n = n.squared() }
+        n
+    }
+
+    /// `1 / n`, and 0 for 0: the power of the prime less two.
+    inverted(self) : Number {
+        n2 = self.squared().times(self)
+        n3 = n2.squared().times(self)
+        n6 = n3.raised(3).times(n3)
+        n12 = n6.raised(6).times(n6)
+        n15 = n12.raised(3).times(n3)
+        n30 = n15.raised(15).times(n15)
+        n32 = n30.raised(2).times(n2)
+        n = n32.raised(32).times(self).raised(128).times(n32).raised(32).times(n32)
+        n.raised(30).times(n30).raised(2).times(self)
+    }
+
+    /// The number itself below the prime, in 32 bytes.
+    bytes(self) : _ {
+        n = self.times(Number{a: 1, b: 0, c: 0, d: 0, e: 0})
+        // Without the prime, if that is not below zero.
+        a = n.a - 0xFFFFFFFFFFFFF
+        b = n.b - 0xFFFFFFFFFFF + (a >> 52)
+        c = n.c + (b >> 52)
+        d = n.d - 0x1000000000 + (c >> 52)
+        e = n.e - 0xFFFFFFFF0000 + (d >> 52)
+        keeps = e >> 63
+        to_bytes([
+            n.a & keeps | a & PART & ~keeps, n.b & keeps | b & PART & ~keeps, n.c & keeps | c & PART & ~keeps,
+            n.d & keeps | d & PART & ~keeps, n.e & keeps | e & ~keeps
+        ], 32)
+    }
+}
+
+/// The number in 32 bytes, the highest first.
+number_in(data: _, from: i64) : Number {
+    n = from_bytes(data, from, from + 32, 5)
+    // This gives the form of this module.
+    square = Number{a: 0x300, b: 0xFFFFFFFF00000, c: 0xFFFFEFFFFFFFB, d: 0xFDFFFFFFFFFFF, e: 0x4FFFFFF}
+    Number{a: n[0], b: n[1], c: n[2], d: n[3], e: n[4]}.times(square)
+}
+
+one() : Number => Number{a: 0x10, b: 0xF000000000000, c: 0xFFFFFFFFFFFFF, d: 0xFFEFFFFFFFFFF, e: 0xFFFFF}
+zero() : Number => Number{a: 0, b: 0, c: 0, d: 0, e: 0}
+
+/// The number with these parts, none of them below zero. What is above 2^256 is brought down: 2^256 is
+/// 2^224 - 2^192 - 2^96 + 1.
+settled(a: i64, b: i64, c: i64, d: i64, e: i64) : Number {
+    over = e >>> 48
+    a += over
+    b += (a >> 52) - (over << 44)
+    c += b >> 52
+    d += (c >> 52) - (over << 36)
+    e = (e & TOP) + (over << 16) + (d >> 52)
+    Number{a: a & PART, b: b & PART, c: c & PART, d: d & PART, e}
+}
+
+/// The sum of these parts divided by 2^260. Adding the prime as often as the lowest part says makes that zero.
+reduced(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64, i: i64, j: i64) : Number {
+    m1 = a & PART
+    b += (a >> 52) + (m1 << 44 & PART)
+    c += m1 >>> 8
+    d += m1 << 36 & PART
+    e += (m1 >>> 16) + (m1 << 48 & PART) - (m1 << 16 & PART)
+    f += (m1 >>> 4) - (m1 >>> 36)
+    m2 = b & PART
+    c += (b >> 52) + (m2 << 44 & PART)
+    d += m2 >>> 8
+    e += m2 << 36 & PART
+    f += (m2 >>> 16) + (m2 << 48 & PART) - (m2 << 16 & PART)
+    g += (m2 >>> 4) - (m2 >>> 36)
+    m3 = c & PART
+    d += (c >> 52) + (m3 << 44 & PART)
+    e += m3 >>> 8
+    f += m3 << 36 & PART
+    g += (m3 >>> 16) + (m3 << 48 & PART) - (m3 << 16 & PART)
+    h += (m3 >>> 4) - (m3 >>> 36)
+    m4 = d & PART
+    e += (d >> 52) + (m4 << 44 & PART)
+    f += m4 >>> 8
+    g += m4 << 36 & PART
+    h += (m4 >>> 16) + (m4 << 48 & PART) - (m4 << 16 & PART)
+    i += (m4 >>> 4) - (m4 >>> 36)
+    m5 = e & PART
+    f += (e >> 52) + (m5 << 44 & PART)
+    g += m5 >>> 8
+    h += m5 << 36 & PART
+    i += (m5 >>> 16) + (m5 << 48 & PART) - (m5 << 16 & PART)
+    j += (m5 >>> 4) - (m5 >>> 36)
+    g += f >> 52
+    h += g >> 52
+    i += h >> 52
+    j += i >> 52
+    Number{a: f & PART, b: g & PART, c: h & PART, d: i & PART, e: j}
+}
+
+/// x and y are X / Z and Y / Z. The formulas hold for all points (Renes, Costello and Batina 2015).
+Point = {
+    x: Number
+    y: Number
+    z: Number
+
+    plus(self, p: Point) : Point {
+        xx, yy, zz = self.x.times(p.x), self.y.times(p.y), self.z.times(p.z)
+        xy = self.x.plus(self.y).times(p.x.plus(p.y)).minus(xx.plus(yy))
+        yz = self.y.plus(self.z).times(p.y.plus(p.z)).minus(yy.plus(zz))
+        xz = self.x.plus(self.z).times(p.x.plus(p.z)).minus(xx.plus(zz))
+        joined(xx, yy, zz, xy, yz, xz)
+    }
+
+    twice(self) : Point {
+        xy, yz, xz = self.x.times(self.y), self.y.times(self.z), self.x.times(self.z)
+        joined(self.x.squared(), self.y.squared(), self.z.squared(), xy.plus(xy), yz.plus(yz), xz.plus(xz))
+    }
+
+    /// The same with a point whose z is 1.
+    plus_spot(self, p: Spot) : Point {
+        xx, yy = self.x.times(p.x), self.y.times(p.y)
+        xy = self.x.plus(self.y).times(p.x.plus(p.y)).minus(xx.plus(yy))
+        joined(xx, yy, self.z, xy, self.z.times(p.y).plus(self.y), self.z.times(p.x).plus(self.x))
+    }
+
+    /// x and y in 64 bytes.
+    bytes(self) : _ {
+        by = self.z.inverted()
+        host.sys_bytes_concat(self.x.times(by).bytes(), self.y.times(by).bytes())
+    }
+}
+
+joined(xx: Number, yy: Number, zz: Number, xy: Number, yz: Number, xz: Number) : Point {
+    // `b` of y^2 = x^3 - 3x + b
+    k = Number{a: 0xDF6229C4BDDFD, b: 0xCA8843090D89C, c: 0x212ED6ACF005C, d: 0x83415A220ABF7, e: 0xC30061DD4874}
+    zz3 = zz.thrice()
+    w = xz.minus(k.times(zz)).thrice()
+    u = k.times(xz).minus(zz3).minus(xx).thrice()
+    v = xx.thrice().minus(zz3)
+    less, more = yy.minus(w), yy.plus(w)
+    Point{
+        x: xy.times(more).minus(yz.times(u)), y: more.times(less).plus(v.times(u)), z: yz.times(less).plus(xy.times(v))
+    }
+}
+
+/// A point as x and y.
+Spot = {
+    x: Number
+    y: Number
+}
+
+/// `a` if `mask` is 0, else `b` for a mask of ones.
+chosen(a: Number, b: Number, mask: i64) : Number {
+    Number{
+        a: a.a ^ mask & (a.a ^ b.a), b: a.b ^ mask & (a.b ^ b.b), c: a.c ^ mask & (a.c ^ b.c)
+        d: a.d ^ mask & (a.d ^ b.d), e: a.e ^ mask & (a.e ^ b.e)
+    }
+}
+
+base() : Point {
+    x = Number{a: 0x30D418A9143C1, b: 0xC4FEDB60179E7, c: 0x62251075BA95F, d: 0x5C669FB732B77, e: 0x8905F76B5375}
+    y = Number{a: 0x5357CE95560A8, b: 0x43A19E45CDDF2, c: 0x21F3258B4AB8E, d: 0xD8552E88688DD, e: 0x571FF18A5885}
+    Point{x, y, z: one()}
+}
+
+/// The base times 1 to 8, 16 times that, and so on: eight points for each digit.
+base_table() : [Spot] {
+    known = host.__kept("P-256")
+    if known != none { return known }
+    points: [Point] = []
+    start = base()
+    for 0..65 {
+        next_ = start
+        for 0..8 {
+            @points.push(next_)
+            if it < 7 { next_ = next_.plus(start) }
+        }
+        start = next_.twice()
+    }
+    // One division for all of them: `before` are the products of all z that come before.
+    before: [Number] = []
+    all = one()
+    for points {
+        @before.push(all)
+        all = all.times(it.z)
+    }
+    by = all.inverted()
+    spots = [Spot{x: zero(), y: zero()}; len(points)]
+    for 0..len(points) {
+        at = len(points) - 1 - it
+        p = points[at]
+        z = by.times(before[at])
+        by = by.times(p.z)
+        spots[at] = Spot{x: p.x.times(z), y: p.y.times(z)}
+    }
+    host.__keep("P-256", spots)
+    spots
+}
+
+/// The base as often as the 32 bytes say.
+times_base(count: _) : Point {
+    table = base_table()
+    out = Point{x: zero(), y: one(), z: zero()}
+    for digit in digits(count) {
+        row = 8 * index
+        size = size_of(digit)
+        spot = Spot{x: zero(), y: zero()}
+        for 0..8 {
+            mask = mask_for(size, it + 1)
+            one_ = table[row + it]
+            spot = Spot{x: chosen(spot.x, one_.x, mask), y: chosen(spot.y, one_.y, mask)}
+        }
+        spot = Spot{x: spot.x, y: chosen(spot.y, zero().minus(spot.y), digit >> 63)}
+        sum = out.plus_spot(spot)
+        // Nothing is added for 0.
+        same = mask_for(size, 0)
+        out = Point{x: chosen(sum.x, out.x, same), y: chosen(sum.y, out.y, same), z: chosen(sum.z, out.z, same)}
+    }
+    out
+}
+
+times(p: Point, count: _) : Point {
+    points = [p]
+    for 0..7 { @points.push(points[it].plus(p)) }
+    all = digits(count)
+    out = Point{x: zero(), y: one(), z: zero()}
+    for 0..65 {
+        if it > 0 { out = out.twice().twice().twice().twice() }
+        digit = all[64 - it]
+        size = size_of(digit)
+        next_ = Point{x: zero(), y: one(), z: zero()}
+        for 0..8 {
+            mask = mask_for(size, it + 1)
+            one_ = points[it]
+            next_ = Point{x: chosen(next_.x, one_.x, mask), y: chosen(next_.y, one_.y, mask), z: chosen(next_.z, one_.z, mask)}
+        }
+        out = out.plus(Point{x: next_.x, y: chosen(next_.y, zero().minus(next_.y), digit >> 63), z: next_.z})
+    }
+    out
+}
+
+/// The point with x and y in `data` from `at` on, which has to be one of the curve.
+point_in(data: _, at: i64) : Point => Point{x: number_in(data, at), y: number_in(data, at + 32), z: one()}
+
+/// x and y of the base, as often as the 32 bytes say, in 64 bytes. The number must be from 1 to below the order.
++base_multiple(count: _) : _ => times_base(count).bytes()
+
+/// The same for the point whose x and y stand in `data` from `at` on.
++multiple(data: _, at: i64, count: _) : _ => times(point_in(data, at), count).bytes()
+
+/// x and y of the base `u` times and the point in `data` `v` times; 64 zeros if that is no point.
++sum_of_multiples(u: _, data: _, at: i64, v: _) : _ => times_base(u).plus(times(point_in(data, at), v)).bytes()

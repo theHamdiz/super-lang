@@ -1,0 +1,693 @@
+//! Types as arguments: `json_decode(Order, text)`, `req.json(Order)`. What is passed is a function that is
+//! written here, `__as_T_7(value, at) : T_7!`, where 7 is the number of the type. It checks untyped data
+//! against the type and builds it. `at` is the path of the value inside of the data, for errors like
+//! `address.city: expected str, found i64`.
+
+use std.core.str.{ends_with, replace, split, starts_with, to_i64}
+use lexer
+use parser
+use program
+use rewrite
+use token
+use tree
+use walk
+
+HELPERS = r#"
+__as_fail(v, at: str, want: str) : str {
+    k = host.__kind(v)
+    where = if at == "" { "value" } else { at }
+    if k == "none" { return "{where}: missing, expected {want}" }
+    "{where}: expected {want}, found {k}"
+}
+__as_i64(v, at: str) : i64! {
+    ensure host.__kind(v) == "i64" else { fail __as_fail(v, at, "i64") }
+    v
+}
+__as_int(v, at: str, want: str, lo: i64, hi: i64) : i64! {
+    ensure host.__kind(v) == "i64" else { fail __as_fail(v, at, want) }
+    ensure v >= lo && v <= hi else { fail "{at}: {v} does not fit in {want}" }
+    v
+}
+__as_f64(v, at: str) : f64! {
+    k = host.__kind(v)
+    ensure k == "f64" || k == "i64" else { fail __as_fail(v, at, "f64") }
+    v * 1.0
+}
+__as_bool(v, at: str) : bool! {
+    ensure host.__kind(v) == "bool" else { fail __as_fail(v, at, "bool") }
+    v
+}
+__as_str(v, at: str) : str! {
+    ensure host.__kind(v) == "str" else { fail __as_fail(v, at, "str") }
+    v
+}
+__as_private(at: str) : bool! {
+    fail "{at}: a private field without a default cannot be read from data"
+}
+__as_never(at: str) : _! {
+    fail "{at}: this field's type cannot be read from data"
+}
+"#
+
+/// What the whole numbers of a type go from and to.
++RANGES = {
+    i8: [-128, 127], i16: [-32768, 32767], i32: [-2147483648, 2147483647]
+    u8: [0, 255], u16: [0, 65535], u32: [0, 4294967295]
+    u64: [0, 9223372036854775807], usize: [0, 9223372036854775807]
+    isize: [-9223372036854775807, 9223372036854775807]
+}
+
+/// The program with a function for every type that it passes to a call, and for the types in those.
++with_decoders(program: Program) : Program {
+    search = Arguments{program}
+    @search.whole()
+    if len(search.wanted) == 0 { return program }
+    writer = Writer{program: search.program, home: program.lists(), todo: search.wanted.keys(), out: HELPERS, json: search.json}
+    @writer.whole()
+    ready = writer.program
+    for search.calls {
+        reader = ready.units[ready.lists()].scope[it.reader]
+        if reader != none { ready.units[it.unit].scope[it.reader] = reader }
+    }
+    ready
+}
+
+/// The file with `json_decode`, or -1 if the program has none.
+json_unit(program: Program) : i64 {
+    for program.units {
+        if ends_with(it.path, "/fmt/json.sr") && program.is_library(index) && it.own.has("json_decode") { return index }
+    }
+    -1
+}
+
+/// Can JSON text be read straight into `type`, as the file `unit` names it? `seen` are the types that contain it.
+is_direct(program: Program, unit: i64, type: TypeExpr, seen: _) : bool {
+    when type.kind {
+        TypeKind.Optional { inner } => { return without_optional(inner) == none && is_direct(program, unit, inner, seen) }
+        TypeKind.List { item } => { return is_direct(program, unit, item, seen) }
+        TypeKind.Map { key: _, value } => { return is_direct(program, unit, value, seen) }
+        TypeKind.Named { name } => {
+            word = word_of(program.named(unit, name))
+            if word != "" { return is_direct_word(program, word, seen) }
+            RANGES.has(name) || ["i64", "bool", "str", "f64", "f32"].contains(name)
+        }
+        TypeKind.Path { names } => {
+            word = word_of(program.named(unit, names.join(".")))
+            word != "" && is_direct_word(program, word, seen)
+        }
+        else => false
+    }
+}
+
+is_direct_word(program: Program, word: str, seen: _) : bool {
+    if seen.contains(word) { return true }
+    inside = seen + [word]
+    id = number_in(word)
+    if starts_with(word, "C") {
+        entry = program.conditionals[id]
+        return is_direct(program, entry.unit, entry.item.base, inside)
+    }
+    entry = program.types[id]
+    for entry.fields {
+        if it.private {
+            if it.default == none && without_optional(it.type) == none { return false }
+        } else if !is_direct(program, entry.unit, it.type, inside) {
+            return false
+        }
+    }
+    for case in entry.cases {
+        for case.fields { if !is_direct(program, entry.unit, it[1], inside) { return false } }
+    }
+    true
+}
+
+/// A call of the reader `reader` in the file `unit`.
+DirectCall = {
+    unit: i64
+    reader: str
+}
+
+/// `T_7` for the type that `expr` names in the file `unit`, `C_7` for one with a condition, or nothing.
++type_word(program: Program, unit: i64, expr: Expr) : str {
+    path = type_path(expr)
+    path == "" ? "" : word_of(program.named(unit, path))
+}
+
+word_of(meaning: _) : str {
+    when meaning {
+        Meaning.Type { id } => "T_{id}"
+        Meaning.Conditional { id } => "C_{id}"
+        else => ""
+    }
+}
+
+/// Looks for types that are arguments. `json_decode(Order, text)` calls the reader of the type then.
+Arguments: Rewrite = {
+    program: Program
+    unit: i64 = 0
+    /// Words for types.
+    wanted: _ = {}
+    json: i64 = -1
+    calls: [DirectCall] = []
+
+    whole(@self) {
+        self.json = json_unit(self.program)
+        for 0..len(self.program.functions) {
+            entry = self.program.functions[it]
+            if entry.pattern { continue }
+            self.unit = entry.unit
+            before = len(self.calls)
+            body = @self.body(entry.item.body)
+            if len(self.calls) > before { self.program.functions[it].item.body = body }
+        }
+        for 0..len(self.program.values) {
+            self.unit = self.program.values[it].unit
+            before = len(self.calls)
+            value = @self.expr(self.program.values[it].value)
+            if len(self.calls) > before { self.program.values[it].value = value }
+        }
+        for entry in self.program.types {
+            self.unit = entry.unit
+            for entry.fields { @self.maybe(it.default) }
+        }
+    }
+
+    expr(@self, expr: Expr) : Expr {
+        when expr.kind {
+            ExprKind.Call { callee, args, fill } => {
+                @self.look(args)
+                reader = self.reader(callee, args)
+                if reader != "" {
+                    @self.calls.push(DirectCall{unit: self.unit, reader})
+                    direct = expr
+                    name = callee
+                    name.kind = ExprKind.Name(reader)
+                    direct.kind = ExprKind.Call(name, [args[1]], fill)
+                    return @self.inside(direct)
+                }
+            }
+            ExprKind.Method { base: _, name: _, args } => { @self.look(args) }
+            else => {}
+        }
+        @self.inside(expr)
+    }
+
+    /// The function that reads JSON straight into the type that `callee` is called with, or nothing.
+    reader(self, callee: Expr, args: _) : str {
+        if self.json < 0 || len(args) != 2 { return "" }
+        name = when callee.kind {
+            ExprKind.Name { name } => name
+            else => ""
+        }
+        if name == "" || word_of(self.program.named(self.unit, name)) != "" { return "" }
+        when self.program.named(self.unit, name) {
+            Meaning.Functions { ids } => {
+                if len(ids) == 0 || self.program.functions[ids[0]].unit != self.json { return "" }
+                if unmarked(self.program.functions[ids[0]].item.name) != "json_decode" { return "" }
+                word = type_word(self.program, self.unit, args[0])
+                word != "" && is_direct_word(self.program, word, []) ? "__json_of_{word}" : ""
+            }
+            else => ""
+        }
+    }
+
+    look(@self, args: _) {
+        for args {
+            word = type_word(self.program, self.unit, it)
+            if word != "" { self.wanted[word] = true }
+        }
+    }
+}
+
+Writer = {
+    program: Program
+    /// The file that gets the functions.
+    home: i64
+    todo: _
+    done: _ = {}
+    out: str
+    /// The function for each list and map type, by the text of the type.
+    parts: _ = {}
+    /// The file with `json_decode`, or -1.
+    json: i64
+    /// The same as `parts` for what reads JSON text straight into the type.
+    lists: _ = {}
+    direct_out: str = ""
+
+    whole(@self) {
+        if self.json >= 0 {
+            for PIECES {
+                piece = self.program.units[self.json].own[it]
+                if piece == none { self.json = -1 } else { self.program.units[self.home].scope[it] = piece }
+            }
+        }
+        while len(self.todo) > 0 {
+            word = @self.todo.pop() or break
+            if self.done.has(word) { continue }
+            self.done[word] = true
+            @self.decoder(word)
+        }
+        self.out += self.direct_out
+        @self.add()
+    }
+
+    /// Adds the functions that `out` has to the program.
+    add(@self) {
+        for word in self.done {
+            id = number_in(word)
+            self.program.units[self.home].scope[word] = starts_with(word, "T") ? Meaning.Type(id) : Meaning.Conditional(id)
+        }
+        self.program.marks += 1
+        mark = self.program.marks
+        tokens = scan(self.out).tokens
+        for 0..len(tokens) {
+            tokens[it].lo = marked_place(tokens[it].lo, mark)
+            tokens[it].hi = marked_place(tokens[it].hi, mark)
+        }
+        read = functions_from(self.out, tokens, mark)
+        self.program.marks = read.marks
+        for item in read.found {
+            id = @self.function(self.home, item)
+            word = replace(item.name, "__as_", "")
+            if self.done.has(word) { self.program.decoders[word] = id }
+        }
+    }
+
+    function(@self, unit: i64, item: Function) : i64 {
+        id = len(self.program.functions)
+        @self.program.functions.push(FunctionEntry{unit, owner: -1, item})
+        self.program.units[self.home].scope[item.name] = Meaning.Functions([id])
+        id
+    }
+
+    line(@self, text: str) { self.out += text + NL }
+
+    decoder(@self, word: str) {
+        id = number_in(word)
+        if starts_with(word, "C") {
+            entry = self.program.conditionals[id]
+            value = @self.checked(entry.unit, entry.item.base, "v", "\{at}")
+            @self.line("__as_{word}(v, at: str) : {word}! \{")
+            @self.direct_reader(word)
+            @self.line("  a = {value}")
+            @self.line(r#"  {word}.of(a) or err { fail at == "" ? "{err}" : "{at}: {err}" }"#.replace("\{word}", word))
+            @self.line("}")
+        } else if self.program.types[id].is_sum {
+            @self.sum(id, word)
+        } else {
+            @self.structure(id, word)
+        }
+    }
+
+    header(@self, word: str) {
+        @self.line("__as_{word}(v, at: str) : {word}! \{")
+        @self.line(PATH)
+        @self.direct_reader(word)
+    }
+
+    /// `__as_T` reads JSON text when the path says so; see `json_decode`.
+    direct_reader(@self, word: str) {
+        if self.json < 0 { return }
+        if !is_direct_word(self.program, word, []) {
+            @self.line("  if at == {DIRECT} \{ fail {NOTHING} }")
+            return
+        }
+        @self.line("  if at == {DIRECT} \{ return __json_whole_{word}(v) {OR_FAIL} }")
+        self.direct_out += DIRECT_CALLS.replace("WORD", word)
+        id = number_in(word)
+        if starts_with(word, "C") {
+            entry = self.program.conditionals[id]
+            value = @self.direct(entry.unit, entry.item.base)
+            self.direct_out += "__json_{word}(s: str, @i: i64, depth: i64) : {word}! \{\n  a = {value}\n  {word}.of(a) {OR_FAIL}\n}\n"
+        } else if self.program.types[id].is_sum {
+            @self.direct_sum(id, word)
+        } else {
+            entry = self.program.types[id]
+            slots = []
+            given = []
+            for entry.fields {
+                if it.private { continue }
+                start = it.default == none ? "" : @self.default(id, index) + "()"
+                @given.push("{it.name}: a{len(slots)}")
+                @slots.push([it.name, it.type, start])
+            }
+            fields = given.join(", ")
+            @self.direct_object(entry.unit, "__json_{word}", word, slots, "{word}.\{{fields}}")
+        }
+    }
+
+    /// The expression that reads a `type` at `i` in `s`, inside `depth` brackets.
+    direct(@self, unit: i64, type: TypeExpr) : str {
+        word = self.own_word(unit, type)
+        if word != "" {
+            @self.todo.push(word)
+            return "__json_{word}(s, @i, depth) {OR_FAIL}"
+        }
+        when type.kind {
+            TypeKind.Named { name } => {
+                range = RANGES[name]
+                if range != none { return "json_int_at(s, @i, {range[0]}, {range[1]}) {OR_FAIL}" }
+                if name == "i64" { return "json_int_at(s, @i, -9223372036854775807 - 1, 9223372036854775807) {OR_FAIL}" }
+                if name == "bool" { return "json_bool_at(s, @i) {OR_FAIL}" }
+                name == "str" ? "json_text_at(s, @i) {OR_FAIL}" : "json_float_at(s, @i) {OR_FAIL}"
+            }
+            TypeKind.List { item } => {
+                part = @self.direct_collection(unit, type, item, false)
+                "{part}(s, @i, depth) {OR_FAIL}"
+            }
+            TypeKind.Map { key: _, value } => {
+                part = @self.direct_collection(unit, type, value, true)
+                "{part}(s, @i, depth) {OR_FAIL}"
+            }
+            else => ""
+        }
+    }
+
+    direct_collection(@self, unit: i64, type: TypeExpr, item: TypeExpr, is_map: bool) : str {
+        spelled = self.spelled(unit, type)
+        known = self.lists[spelled]
+        if known != none { return known }
+        name = "__json_part_{len(self.lists)}"
+        self.lists[spelled] = name
+        inner = without_optional(item)
+        value = @self.direct(unit, inner or item)
+        read = "a = {value}"
+        if inner != none {
+            of = self.spelled(unit, item)
+            read = "a: {of} = none\n    if !json_null_at(s, @i) \{ a = {value} }"
+        }
+        start = is_map ? "\{}" : "[]"
+        from = is_map ? 123 : 91
+        key = is_map ? "k = json_key_at(s, @i) {OR_FAIL}\n    " : ""
+        put = is_map ? "out[k] = a" : "@out.push(a)"
+        self.direct_out += "{name}(s: str, @i: i64, outer: i64) : {spelled}! \{\n  depth = outer + 1\n  out: {spelled} = {start}\n"
+        self.direct_out += "  more = json_open_at(s, @i, {from}, {from + 2}, outer) {OR_FAIL}\n  while more \{\n    {key}{read}\n    {put}\n"
+        self.direct_out += "    more = json_more_at(s, @i, {from + 2}) {OR_FAIL}\n  }\n  out\n}\n"
+        name
+    }
+
+    /// The function `name`, which reads an object and makes `made` of it. `slots` has the name, the type and the
+    /// default, if there is one, of every field.
+    direct_object(@self, unit: i64, name: str, word: str, slots: _, made: str) {
+        start, cases, last, names, found = "", "", "", "", ""
+        for slot in slots {
+            i = index
+            optional = without_optional(slot[1])
+            inner = optional or slot[1]
+            spelled = self.spelled(unit, inner)
+            value = @self.direct(unit, inner)
+            zero = self.zero(unit, inner)
+            names += "{slot[0]}\\\""
+            found += "if host.sys_byte_match_at(s, \"\\\"{slot[0]}\\\"\", i) \{\n      k = {i}\n      i += {host.sys_byte_len(slot[0]) + 2}\n    } else "
+            cases += "    if k == {i} \{\n"
+            if slot[2] != "" {
+                sign = optional == none ? "" : "?"
+                start += "  a{i}: {spelled}{sign} = {slot[2]}\n  h{i} = false\n"
+                // The last of several fields with one name counts, and `null` is the default.
+                cases += "      if json_null_at(s, @i) \{ ensure !h{i} else \{ fail {NOTHING} } } else \{ a{i} = {value} }\n      h{i} = true\n"
+            } else if optional != none {
+                start += "  a{i}: {spelled}? = none\n"
+                cases += "      if json_null_at(s, @i) \{ a{i} = none } else \{ a{i} = {value} }\n"
+            } else if zero != "" {
+                start += "  a{i}: {spelled} = {zero}\n  h{i} = false\n"
+                cases += "      a{i} = {value}\n      h{i} = true\n"
+                last += "  ensure h{i} else \{ fail {NOTHING} }\n"
+            } else {
+                start += "  o{i}: {spelled}? = none\n"
+                cases += "      o{i} = {value}\n"
+                last += "  a{i} = o{i} or \{ fail {NOTHING} }\n"
+            }
+            cases += "    }\n"
+        }
+        if found == "" { found = "if true " }
+        self.direct_out += "{name}(s: str, @i: i64, outer: i64) : {word}! \{\n  depth = outer + 1\n{start}"
+        self.direct_out += "  more = json_open_at(s, @i, 123, 125, outer) {OR_FAIL}\n  while more \{\n    k = -1\n"
+        self.direct_out += "    {found}\{ k = json_field_at(s, @i, \"{names}\") {OR_FAIL} }\n    i = json_colon_end(s, i) {OR_FAIL}\n"
+        self.direct_out += "{cases}    if k < 0 \{ json_skip_at(s, @i, depth) {OR_FAIL} }\n"
+        self.direct_out += "    more = json_more_at(s, @i, 125) {OR_FAIL}\n  }\n{last}  {made}\n}\n"
+    }
+
+    /// A value that is there until the real one is read, or nothing.
+    zero(self, unit: i64, type: TypeExpr) : str {
+        if self.own_word(unit, type) != "" { return "" }
+        when type.kind {
+            TypeKind.List { item: _ } => "[]"
+            TypeKind.Map { key: _, value: _ } => "\{}"
+            TypeKind.Named { name } => {
+                if name == "bool" { return "false" }
+                if name == "str" { return NOTHING }
+                name == "f64" || name == "f32" ? "0.0" : "0"
+            }
+            else => ""
+        }
+    }
+
+    direct_sum(@self, id: i64, word: str) {
+        entry = self.program.types[id]
+        words, objects = "", ""
+        for case in entry.cases {
+            if len(case.fields) == 0 {
+                words += "    if k == \"{case.name}\" \{ return {word}.{case.name} }\n"
+                continue
+            }
+            name = "__json_{word}_{case.name}"
+            args = (0..len(case.fields)).map("a{it}").join(", ")
+            @self.direct_object(entry.unit, name, word, case.fields.map([it[0], it[1], ""]), "{word}.{case.name}({args})")
+            objects += "  if k == \"{case.name}\" \{\n    a = {name}(s, @i, depth) {OR_FAIL}\n    more = json_more_at(s, @i, 125) {OR_FAIL}\n"
+            objects += "    ensure !more else \{ fail {NOTHING} }\n    return a\n  }\n"
+        }
+        // `"Pending"` or `{"Paid": {…}}`. An object with more keys is not worth to be fast.
+        if words != "" {
+            words = "  if host.sys_byte_at(s, i) == 34 \{\n    k = json_text_at(s, @i) {OR_FAIL}\n{words}    fail {NOTHING}\n  }\n"
+        }
+        if objects != "" {
+            before = "  depth = outer + 1\n  is_filled = json_open_at(s, @i, 123, 125, outer) {OR_FAIL}\n"
+            objects = before + "  ensure is_filled else \{ fail {NOTHING} }\n  k = json_key_at(s, @i) {OR_FAIL}\n{objects}"
+        }
+        self.direct_out += "__json_{word}(s: str, @i: i64, outer: i64) : {word}! \{\n{words}{objects}  fail {NOTHING}\n}\n"
+    }
+
+    structure(@self, id: i64, word: str) {
+        entry = self.program.types[id]
+        @self.header(word)
+        @self.line("  ensure host.__kind(v) == \"map\" else \{ fail __as_fail(v, at, {quoted(entry.name)}) }")
+        fields = []
+        for field in entry.fields {
+            name = field.name
+            inner = without_optional(field.type)
+            // Data from outside never sets a field that is private to the file: it keeps its default.
+            if field.private {
+                if field.default == none && inner == none {
+                    @self.line("  __as_private(\"\{p}{name}\") or err \{ fail \"\{err}\" }")
+                }
+                continue
+            }
+            @fields.push("{name}: a{index}")
+            source = "v[\"{name}\"]"
+            value = @self.checked(entry.unit, inner or field.type, source, "\{p}{name}")
+            start = inner == none ? "" : "none"
+            if field.default != none { start = @self.default(id, index) + "()" }
+            if start == "" {
+                @self.line("  a{index} = {value}")
+                continue
+            }
+            // `[]` alone does not say what the list is of.
+            spelled = self.spelled(entry.unit, field.type)
+            type = spelled == "" ? "" : ": " + spelled
+            @self.line("  a{index}{type} = {start}")
+            @self.line("  if host.__kind({source}) != \"none\" \{ a{index} = {value} }")
+        }
+        given = fields.join(", ")
+        @self.line("  {word}.\{{given}}\n}")
+    }
+
+    /// The name of a function that gives the default of a field. It stands in the file of the type, whose
+    /// names it uses.
+    default(@self, id: i64, at: i64) : str {
+        entry = self.program.types[id]
+        field = entry.fields[at]
+        value = field.default or nowhere()
+        moved = Moved{offset: self.program.marks + 1, highest: self.program.marks}
+        body = Body.Value(@moved.expr(value))
+        self.program.marks = moved.highest
+        name = "__default_{id}_{at}"
+        item = Function{
+            exported: false, name, owner: none, params: [], result: field.type, body, lo: value.lo, hi: value.hi
+        }
+        @self.function(entry.unit, item)
+        name
+    }
+
+    /// `"Pending"` or `{"Paid": {"amount": 2.5}}`, as `json_encode` writes them.
+    sum(@self, id: i64, word: str) {
+        entry = self.program.types[id]
+        @self.header(word)
+        @self.line("  k = host.__kind(v)")
+        for case in entry.cases {
+            if len(case.fields) == 0 {
+                @self.line("  if k == \"str\" \{ if v == \"{case.name}\" \{ return {word}.{case.name} } }")
+                continue
+            }
+            @self.line("  if k == \"map\" \{\n    f = v[\"{case.name}\"]\n    if host.__kind(f) == \"map\" \{")
+            for field in case.fields {
+                value = @self.checked(entry.unit, field[1], "f[\"{field[0]}\"]", "\{p}{case.name}.{field[0]}")
+                @self.line("      a{index} = {value}")
+            }
+            args = (0..len(case.fields)).map("a{it}").join(", ")
+            @self.line("      return {word}.{case.name}({args})\n    }\n  }")
+        }
+        @self.line("  fail __as_fail(v, at, {quoted(entry.name)})\n}")
+    }
+
+    /// The word for a type of the program that `type` names in the file `unit`, or nothing.
+    own_word(self, unit: i64, type: TypeExpr) : str {
+        when type.kind {
+            TypeKind.Named { name } => word_of(self.program.named(unit, name))
+            TypeKind.Path { names } => word_of(self.program.named(unit, names.join(".")))
+            else => ""
+        }
+    }
+
+    /// `type` as the text of the functions has it, or nothing for what has no form in outside data.
+    spelled(self, unit: i64, type: TypeExpr) : str {
+        word = self.own_word(unit, type)
+        if word != "" { return word }
+        when type.kind {
+            TypeKind.Named { name } => name
+            TypeKind.Optional { inner } => between(self.spelled(unit, inner), "", "?")
+            TypeKind.List { item } => between(self.spelled(unit, item), "[", "]")
+            TypeKind.Map { key: _, value } => between(self.spelled(unit, value), "\{str: ", "}")
+            else => ""
+        }
+    }
+
+    /// The function for a list or a map, which checks every part.
+    collection(@self, unit: i64, type: TypeExpr) : str {
+        spelled = self.spelled(unit, type)
+        if spelled == "" { return "" }
+        known = self.parts[spelled]
+        if known != none { return known }
+        name = "part_{len(self.parts)}"
+        self.parts[spelled] = name
+        shown = quoted(unmarked_text(type.text()))
+        lines = ["__as_{name}(v, at: str) : {spelled}! \{"]
+        when type.kind {
+            TypeKind.List { item } => {
+                value = @self.checked(unit, item, "it", "\{at}[\{index}]")
+                @lines.push("  ensure host.__kind(v) == \"array\" else \{ fail __as_fail(v, at, {shown}) }\n  out: {spelled} = []")
+                @lines.push("  for v \{\n    a = {value}\n    @out.push(a)\n  }")
+            }
+            TypeKind.Map { key: _, value: of } => {
+                value = @self.checked(unit, of, "v[key]", "\{p}\{key}")
+                @lines.push("  ensure host.__kind(v) == \"map\" else \{ fail __as_fail(v, at, {shown}) }\n" + PATH)
+                @lines.push("  out: {spelled} = \{}\n  for key in v \{\n    a = {value}\n    out[key] = a\n  }")
+            }
+            else => {}
+        }
+        @lines.push("  out\n}\n")
+        // The function that needs it is not finished yet.
+        self.out = lines.join(NL) + self.out
+        name
+    }
+
+    /// An expression that reads `source` as `type`, or fails with the path `at`.
+    checked(@self, unit: i64, type: TypeExpr, source: str, at: str) : str {
+        word = self.own_word(unit, type)
+        if word != "" {
+            @self.todo.push(word)
+            return reading(word, source, at)
+        }
+        when type.kind {
+            TypeKind.Named { name } => {
+                range = RANGES[name]
+                if range != none {
+                    return "__as_int({source}, \"{at}\", \"{name}\", {range[0]}, {range[1]}) or err \{ fail \"\{err}\" }"
+                }
+                if name == "_" { return source }
+                if name == "i64" || name == "bool" || name == "str" { return reading(name, source, at) }
+                if name == "f64" || name == "f32" { return reading("f64", source, at) }
+            }
+            TypeKind.Optional { inner } => {
+                value = @self.checked(unit, inner, source, at)
+                return "if host.__kind({source}) == \"none\" \{ none } else \{ {value} }"
+            }
+            TypeKind.List { item: _ } => {
+                part = @self.collection(unit, type)
+                if part != "" { return reading(part, source, at) }
+            }
+            TypeKind.Map { key: _, value: _ } => {
+                part = @self.collection(unit, type)
+                if part != "" { return reading(part, source, at) }
+            }
+            else => {}
+        }
+        // Functions, channels and shared cells have no form in outside data.
+        "__as_never(\"{at}\") or err \{ fail \"\{err}\" }"
+    }
+}
+
+/// Gives code numbers for its places that no other code has.
++Moved: Rewrite = {
+    offset: i64
+    highest: i64
+
+    at(@self, place: i64) : i64 {
+        mark = self.offset + mark_of(place)
+        if mark > self.highest { self.highest = mark }
+        marked_place(place, mark)
+    }
+}
+
+/// The path that says that `value` is a JSON text, to be read straight into the type.
+DIRECT = "\"\\u\{0}json\""
+NOTHING = "\"\""
+OR_FAIL = "or err \{ fail err }"
+/// The functions of `std.fmt.json` that a direct reader calls.
++PIECES = [
+    "json_plain", "json_space_end", "json_open_at", "json_more_at", "json_text_at", "json_key_at", "json_field_at", "json_colon_end",
+    "json_int_at", "json_float_at", "json_bool_at", "json_null_at", "json_skip_at",
+]
+DIRECT_CALLS = r#"__json_whole_WORD(s: str) : WORD! {
+  i = json_space_end(s, 0)
+  a = __json_WORD(s, @i, 0) or err { fail err }
+  ensure json_space_end(s, i) == host.sys_byte_len(s) else { fail "" }
+  a
+}
+__json_text_WORD(@s: str) : bool {
+  s = json_plain(__as_WORD, s) or err {
+    s = "{err}"
+    return false
+  }
+  true
+}
+__json_of_WORD(s: str) : WORD! {
+  a = __json_whole_WORD(s) or err {
+    text = s
+    ensure __json_text_WORD(@text) else { fail text }
+    return __json_whole_WORD(text) or err { fail err }
+  }
+  a
+}
+"#
+
+PATH = r#"  p = if at == "" { "" } else { "{at}." }"#
+
+reading(name: str, source: str, at: str) : str => "__as_{name}({source}, \"{at}\") or err \{ fail \"\{err}\" }"
+
++number_in(word: str) : i64 => to_i64(split(word, "_")[1]) or 0
+
+nowhere() : Expr => Expr{kind: ExprKind.Absent, lo: 0, hi: 0}
+
+/// `text` between `open` and `end`, or nothing if it is nothing.
+between(text: str, open: str, end: str) : str => text == "" ? "" : open + text + end
+
+/// `text` as a string in the source.
+quoted(text: str) : str => "\"" + text.replace("\{", "\\\{").replace("}", "\\}") + "\""
+
+/// `i64` for `i64?`, and none for all others.
+without_optional(type: TypeExpr) : TypeExpr? {
+    when type.kind {
+        TypeKind.Optional { inner } => inner
+        else => none
+    }
+}

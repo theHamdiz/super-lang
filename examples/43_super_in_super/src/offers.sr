@@ -1,0 +1,324 @@
+//! What may be written at a place: completion, and the parameters of the call around it.
+
+use std.core.str.{byte_at, byte_len, byte_slice, find_last, split, starts_with, strip_prefix, trim, trim_start}
+use std.sys.path.{path_stem}
+use agents.{modules}
+use cards
+use insight
+use lexer
+use token
+use tree
+use types
+use words
+
+/// The numbers of the protocol for what a name is.
+METHOD = 2
+FUNCTION = 3
+FIELD = 5
+VARIABLE = 6
+CLASS = 7
+MODULE = 9
+ENUM = 13
+CASE = 20
+CONSTANT = 21
+STRUCT = 22
+TYPE = 25
+
+/// The name that stands for one that is not written yet, so that the code around it can be read.
+STAND_IN = "not_written_yet"
+
+/// What may stand at `at`. `look` reads a text as the file.
++offers(source: str, at: i64, look: _) : _ {
+    path = library_path(source, at)
+    if path != none { return modules_below(path) }
+    start = at
+    while start > 0 && is_name_byte(byte_at(source, start - 1)) { start -= 1 }
+    if follows_point(source, start) {
+        text = start == at ? byte_slice(source, 0, at) + STAND_IN + byte_slice(source, at, byte_len(source)) : source
+        return parts_offered(look(text), start)
+    }
+    view: Insight = look(source)
+    found = WORDS["offers"]
+    @found.extend(names_offered(view, at))
+    found
+}
+
+/// `user.`, but not `1.5` or `0..n`.
+follows_point(source: str, start: i64) : bool {
+    if byte_at(source, start - 1) != 46 || byte_at(source, start - 2) == 46 { return false }
+    at = start - 1
+    while is_name_byte(byte_at(source, at - 1)) { at -= 1 }
+    at == start - 1 || !is_digit_byte(byte_at(source, at))
+}
+
+/// What stands behind `std.` in an import around `at`, or none.
+library_path(source: str, at: i64) : str? {
+    row = trim_start(byte_slice(source, line_start(source, at), at))
+    if !starts_with(row, "use ") { return none }
+    rest = trim(strip_prefix(row, "use "))
+    if rest != "std" && !starts_with(rest, "std.") { return none }
+    rest == "std" ? "" : split(split(byte_slice(rest, 4, byte_len(rest)), "\{")[0], " ")[0]
+}
+
+/// The modules whose path begins with `written`, and the next part of their paths.
+modules_below(written: str) : _ {
+    dot = find_last(written, ".")
+    parent = dot < 0 ? "" : byte_slice(written, 0, dot)
+    begins = parent == "" ? "" : parent + "."
+    seen = {}
+    parts = []
+    found = []
+    for module in modules() {
+        path = module.path
+        if !starts_with(path, begins) { continue }
+        next = split(strip_prefix(path, begins), ".")[0]
+        if !seen.has(next) && starts_with(begins + next, written) {
+            seen[next] = true
+            @parts.push({label: next, kind: MODULE, detail: "use std.{begins}{next}", insertText: next, filterText: "{next} std.{begins}{next}", sortText: "0{next}"})
+        }
+        if starts_with(path, written) {
+            @found.push({label: "use std.{path}", kind: MODULE, detail: module.summary, insertText: strip_prefix(path, begins), filterText: path, sortText: "1{path}"})
+        }
+    }
+    parts + found
+}
+
+offer(label: str, kind: i64, detail: str, docs: str) : _ {
+    made = {label, kind, detail}
+    if trim(docs) != "" { made["documentation"] = {kind: "markdown", value: trim(docs)} }
+    made
+}
+
+/// What may stand behind the point right before `start`.
+parts_offered(view: Insight, start: i64) : _ {
+    number = word_at(view.words, start + 1)
+    if number < 0 { return [] }
+    word = view.words[number]
+    end = view.before_point(word)
+    if number > 0 && view.words[number - 1].hi == end {
+        when view.sense(number - 1) {
+            Sense.Unit { id } => { return exports_offered(view, id) }
+            Sense.Type { id } => { return of_type_offered(view, id, true) }
+            Sense.Conditional { id } => {
+                item = view.program.conditionals[id].item
+                base = item.base.text()
+                return [offer("of", METHOD, "{item.name}.of(value: {base}) : {base}!", "The value, or an error when it does not meet the condition of the type.")]
+            }
+            else => {}
+        }
+    }
+    type = view.sights.ends["{end}"] or return []
+    when handled(type) {
+        Type.Module { unit } => exports_offered(view, unit)
+        Type.Own { id } => of_type_offered(view, id, false)
+        Type.List { of: _ } => of_lists_offered(view, "__Array")
+        Type.Map { of: _ } => of_lists_offered(view, "__Map")
+        Type.Record { fields } => fields.keys().map(offer(it, FIELD, view.types.name(fields[it]), "")) + of_lists_offered(view, "__Map")
+        Type.Trait { key } => {
+            id = trait_id(key)
+            if id < 0 { return [] }
+            view.program.traits[id].item.methods.map(offer(it.name, METHOD, signature_text(it.name, [], it.params, it.result, none), it.docs))
+        }
+        Type.Chan { of: _ } => ["send", "recv", "try_send", "try_recv", "close"].map(offer(it, METHOD, "method of a channel", ""))
+        Type.Shared { of: _ } => ["load", "store"].map(offer(it, METHOD, "method of a shared value", ""))
+        else => []
+    }
+}
+
+/// The parts of a type: of the type itself if `of_name`, else of its values.
+of_type_offered(view: Insight, id: i64, of_name: bool) : _ {
+    entry = view.program.types[id]
+    is_own = entry.unit == view.unit || view.program.units[entry.unit].home == view.program.units[view.unit].home
+    found = []
+    for entry.cases {
+        case = it
+        fields = case.fields.map("{it[0]}: {unmarked_text(it[1].text())}").join(", ")
+        if of_name { @found.push(offer(case.name, CASE, entry.name + "." + case.name + (fields == "" ? "" : "({fields})"), case.docs)) }
+    }
+    if of_name {
+        for entry.members { @found.push(offer(it.name, it.is_type ? CLASS : CONSTANT, "{entry.name}.{it.name}", it.docs)) }
+    } else {
+        for entry.fields { if is_own || !it.private { @found.push(offer(it.name, FIELD, unmarked_text(it.type.text()), it.docs)) } }
+    }
+    found + methods_offered(view, id, is_own, of_name)
+}
+
+methods_offered(view: Insight, id: i64, is_own: bool, of_name: bool) : _ {
+    entry = view.program.types[id]
+    found = []
+    for name in entry.methods {
+        item = view.program.functions[entry.methods[name]].item
+        has_self = len(item.params) > 0 && item.params[0].name == "self"
+        if item.private && !is_own || !of_name && !has_self { continue }
+        @found.push(offer(name, METHOD, function_text(view, entry.methods[name], owner_text(view, entry.methods[name])), item.docs))
+    }
+    found
+}
+
+/// The methods of arrays or maps, as `kind` says.
+of_lists_offered(view: Insight, kind: str) : _ {
+    lists = view.program.lists()
+    found = []
+    for view.program.types { if it.unit == lists && it.name == kind { @found.extend(methods_offered(view, index, false, false)) } }
+    found
+}
+
+/// What another module lets others use.
+exports_offered(view: Insight, unit: i64) : _ {
+    if unit < 0 { return [] }
+    names = view.program.units[unit].exports
+    found = []
+    seen = {}
+    for key in names {
+        name = starts_with(key, "#") ? key : strip_prefix(strip_prefix(strip_prefix(key, "type "), "trait "), "#")
+        name = name.ends_with("()") ? byte_slice(name, 0, byte_len(name) - 2) : name
+        if seen.has(name) { continue }
+        seen[name] = true
+        sense = starts_with(key, "#") ? Sense.Unknown : view.exported(unit, name)
+        if !starts_with(name, "__") { @found.push(named_offer(view, name, sense)) }
+    }
+    found
+}
+
+named_offer(view: Insight, name: str, sense: Sense) : _ {
+    program = view.program
+    when sense {
+        Sense.Functions { ids } => offer(name, FUNCTION, function_text(view, ids[0], ""), program.functions[ids[0]].item.docs)
+        Sense.Value { id } => offer(name, CONSTANT, value_type(view, id), "")
+        Sense.Type { id } => {
+            entry = program.types[id]
+            detail = len(entry.generics) > 0 ? name + params_text(entry.generics) : entry.is_sum ? "sum type" : "struct"
+            offer(name, entry.is_sum ? ENUM : STRUCT, detail, "")
+        }
+        Sense.Conditional { id } => offer(name, STRUCT, "{program.conditionals[id].item.base.text()} where {program.conditionals[id].item.written}", "")
+        Sense.Trait { id: _ } => offer(name, TYPE, "trait", "")
+        Sense.Unit { id } => offer(name, MODULE, "module {path_stem(program.units[id].path)}", "")
+        else => offer(name, 15, "macro", "")
+    }
+}
+
+/// The names that a file can use at `at`.
+names_offered(view: Insight, at: i64) : _ {
+    found = []
+    seen = {}
+    range = around(view, at)
+    // Later declarations of a name come first.
+    for key in view.placed.keys().sorted_by(|a, b| => view.placed[a] > view.placed[b]) {
+        variable = view.sights.variables[key]
+        place = view.placed[key]
+        if place < range[0] || place >= at || at > range[1] || seen.has(variable.name) { continue }
+        seen[variable.name] = true
+        @found.push(offer(variable.name, VARIABLE, variable_type(view, key), ""))
+    }
+    for view.scopes { if it.lo <= at && at <= it.hi { @found.push(offer(it.name, TYPE, "type parameter of {it.of}", "")) } }
+    scope = view.scope()
+    for key in scope {
+        if starts_with(key, "#") || starts_with(key, "type ") || starts_with(key, "trait ") || key.contains("\u{1}") || starts_with(key, "__") { continue }
+        name = key.ends_with("()") ? byte_slice(key, 0, byte_len(key) - 2) : key
+        if seen.has(name) { continue }
+        seen[name] = true
+        @found.push(named_offer(view, name, view.named(name, key != name)))
+    }
+    for name in view.program.units[view.unit].spaces {
+        if seen.has(name) { continue }
+        seen[name] = true
+        @found.push(offer(name, MODULE, "module", ""))
+    }
+    found
+}
+
+/// The declaration around `at`.
+around(view: Insight, at: i64) : [i64] {
+    found = [0, 0]
+    for entry in view.module.items {
+        if entry.lo() > at { continue }
+        range = when entry {
+            Item.Fn { item } => [item.lo, item.hi]
+            Item.Test { item } => [item.lo, item.hi]
+            Item.Bind { item } => [item.lo, item.hi]
+            else => [0, 0]
+        }
+        for methods_in(entry) { if it.lo <= at && at <= it.hi { range = [it.lo, it.hi] } }
+        if range[1] >= at { found = range }
+    }
+    found
+}
+
+methods_in(entry: Item) : _ {
+    when entry {
+        Item.Struct { item } => item.methods
+        Item.Sum { item } => item.methods
+        Item.Extend { item } => item.methods
+        else => []
+    }
+}
+
+// --- calls ----------------------------------------------------------------------------------------------------
+
+/// The functions that the call around `at` may mean, and which argument `at` is in.
++call_hints(view: Insight, at: i64) : _ {
+    tokens = scan(view.source).tokens
+    depth, commas = 0, 0
+    last = len(tokens) - 1
+    while last >= 0 && tokens[last].lo >= at { last -= 1 }
+    open = -1
+    for back in 0..last + 1 {
+        token = tokens[last - back]
+        if token.kind.closes() {
+            depth += 1
+        } else if token.kind.opens() {
+            if depth == 0 {
+                open = token.kind == Kind.LParen ? last - back : -1
+                break
+            }
+            depth -= 1
+        } else if token.kind == Kind.Comma && depth == 0 {
+            commas += 1
+        }
+    }
+    if open < 1 { return none }
+    number = word_at(view.words, tokens[open - 1].lo)
+    ids = when view.sense(number) {
+        Sense.Functions { ids: found } => found
+        else => return none
+    }
+    is_method = view.words[number].member
+    signatures = []
+    for id in ids {
+        params = view.program.functions[id].item.params
+        if is_method && len(params) > 0 && view.program.functions[id].owner >= 0 && params[0].name == "self" { params = params.skip(1) }
+        made = {
+            label: function_text(view, id, owner_text(view, id))
+            parameters: params.map({label: (it.changes ? "@" : "") + it.name + (it.type.text() == "_" ? "" : ": " + unmarked_text(it.type.text()))})
+        }
+        docs = trim(view.program.functions[id].item.docs)
+        if docs != "" { made["documentation"] = {kind: "markdown", value: docs} }
+        @signatures.push(made)
+    }
+    fitting = 0
+    while fitting < len(ids) - 1 && len(signatures[fitting].parameters) <= commas { fitting += 1 }
+    {signatures, activeSignature: fitting, activeParameter: commas}
+}
+
+test "what may be written" {
+    look = |text| => insight("/nowhere/a.sr", text, {})
+    source = "P = \{\n    x: i64\n    -y: i64 = 0\n    len2(self) : i64 => self.x\n}\nS = \{ One, Two(n: i64) }\nmain() \{\n    p = P\{x: 1}\n    print(p.)\n    s = S.\n    q = \"\"\n}\n"
+    labels = |at| => offers(source, at, look).map(it.label)
+    assert_eq(labels(find_name(source, "print", 0) + 8), ["x", "y", "len2"])
+    assert_eq(labels(find_name(source, "s", 0) + 6), ["One", "Two"])
+    #assert(labels(find_name(source, "q", 0)).contains("p"))
+    #assert(labels(find_name(source, "q", 0)).contains("when"))
+    #assert(!labels(3).contains("p"))
+    paths = offers("use std.fmt.j", 13, look).map(it.label)
+    #assert(paths == ["json", "use std.fmt.json"])
+}
+
+test "the parameters of a call" {
+    source = "f(a: i64, b: str) => a\nmain() \{\n    print(f(1, \"x\"))\n}\n"
+    view = insight("/nowhere/a.sr", source, {})
+    at = find_name(source, "print", 0)
+    found = call_hints(view, at + 11)
+    assert_eq(found.activeParameter, 1)
+    assert_eq(found.signatures[0].label, "f(a: i64, b: str) : i64")
+    assert_eq(call_hints(view, at), none)
+}

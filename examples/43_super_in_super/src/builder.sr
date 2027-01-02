@@ -1,0 +1,113 @@
+//! From files of C to a program. Several are compiled at the same time, and only those that
+//! changed since the last time: they and what became of them stay in a directory beside the program.
+
+use std.core.str.{contains}
+use std.io.stdio.{eprint}
+use std.sys.fs.{fs_exists, fs_list_dir, fs_mkdir_all, fs_read_str, fs_remove, fs_rename, fs_write_str}
+use std.sys.path.{path_ext, path_join, path_stem}
+use std.sys.proc.{proc_ok, proc_run, ProcCommand}
+use files
+
+/// How many files are compiled at the same time.
+JOBS = 10
+
+/// Makes the program `output` and gives the exit code of the compiler.
++built(files: _, output: str, compiler: str, flags: _, alone: bool) : i64! {
+    if len(files) == 1 { return built_at_once(files[0], output, compiler, flags, alone) or err { fail err } }
+    dir = output + ".parts"
+    fs_mkdir_all(dir) or err { fail err }
+    waiting = changed(files, dir, "// " + ([compiler] + flags).join(" ") + "\n") or err { fail err }
+    running = []
+    code = 0
+    while len(running) > 0 || code == 0 && len(waiting) > 0 {
+        while len(waiting) > 0 && len(running) < JOBS && code == 0 {
+            name = @waiting.pop()
+            args = flags + ["-DSEVERAL_FILES", "-c", "-o", path_join(dir, name + ".new"), path_join(dir, name + ".c")]
+            child = ProcCommand{program: compiler, args}.start() or err { fail err }
+            @running.push(Job{name, child})
+        }
+        still = []
+        for job in running {
+            ended = job.child.wait_within(1) or err { fail err }
+            if ended == none {
+                @still.push(job)
+            } else if !ended.ok() {
+                code = ended.shell_code()
+            } else {
+                fs_rename(path_join(dir, job.name + ".new"), path_join(dir, job.name + ".o")) or err { fail err }
+            }
+        }
+        running = still
+    }
+    if code != 0 { return code }
+    objects = files.keep(path_ext(it.name) == "c").map(path_join(dir, path_stem(it.name) + ".o"))
+    linked(compiler, ["-o", output] + objects + flags + libraries(files, alone)) or err { fail err }
+}
+
+/// What programs are linked with. The part of the C compiler that ends failing tasks goes into the program where that
+/// is possible: loading it takes a tenth of the time of a short run. The library `m` is there even if only `std.sys.ffi`
+/// asks for its functions. A program that is `alone` has the whole C library in it: it starts faster and
+/// takes a quarter of the memory.
+libraries(files: _, alone: bool) : _ {
+    if alone { return ["-static-pie", "-lm"] }
+    if host.sys_os_name() == "linux" { return ["-static-libgcc", "-Wl,--no-as-needed", "-lm"] }
+    if host.sys_os_name() == "windows" { return ["-static", "-lws2_32", "-lshell32", "-lgdi32", "-lcomctl32", "-lm"] }
+    if host.sys_os_name() == "freebsd" { return ["-lpthread", "-lm"] }
+    has_windows = host.sys_os_name() == "macos" && files.any(contains(it.text, "\n#define SUPER_GUI_SPLIT 1"))
+    has_windows ? ["-lm", "-lobjc", "-framework", "AppKit", "-framework", "CoreGraphics", "-framework", "Foundation"] : ["-lm"]
+}
+
+/// Can `compiler` put the C library into a program that the system may still place anywhere?
++has_static_library(compiler: str) : bool {
+    host.sys_os_name() == "linux" && ["libc.a", "rcrt1.o"].all(|file| {
+        // The name alone when there is none.
+        found = proc_run(compiler, ["-print-file-name={file}"]) or err { return false }
+        proc_ok(found) && contains(found.stdout, "/")
+    })
+}
+
+Job = {
+    name: str
+    child: _
+}
+
+built_at_once(file: File, output: str, compiler: str, flags: _, alone: bool) : i64! {
+    path = output + ".c"
+    fs_write_str(path, file.text) or err { fail err }
+    code = linked(compiler, ["-o", output, path] + flags + libraries([file], alone)) or err { fail err }
+    if code == 0 { fs_remove(path) or false }
+    code
+}
+
+linked(compiler: str, args: _) : i64! {
+    result = proc_run(compiler, args) or err { fail err }
+    _ = eprint(result.stderr)
+    result.code
+}
+
+/// Brings the directory up to date and gives the names of the files to compile. `head` says how that
+/// is done, so that other ways to compile count as a change too.
+changed(files: _, dir: str, head: str) : _! {
+    names = files.map(it.name)
+    header = files.keep(path_ext(it.name) == "h")
+    is_same = header.all((fs_read_str(path_join(dir, it.name)) or "") == it.text)
+    for fs_list_dir(dir) or [] {
+        is_object = path_ext(it) == "o" && names.contains(path_stem(it) + ".c")
+        if !(is_same && is_object || names.contains(it)) { fs_remove(path_join(dir, it)) or err { fail err } }
+    }
+    for header { fs_write_str(path_join(dir, it.name), it.text) or err { fail err } }
+    found = []
+    for files {
+        if path_ext(it.name) == "h" { continue }
+        name = path_stem(it.name)
+        path = path_join(dir, it.name)
+        object = path_join(dir, name + ".o")
+        text = head + it.text
+        if fs_exists(object) && (fs_read_str(path) or "") == text { continue }
+        // What is there belongs to another text.
+        if fs_exists(object) { fs_remove(object) or err { fail err } }
+        fs_write_str(path, text) or err { fail err }
+        @found.push(name)
+    }
+    found
+}

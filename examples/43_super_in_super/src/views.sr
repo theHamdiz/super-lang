@@ -1,0 +1,360 @@
+//! Which lists a loop reads or changes without touching what holds them, and which places in them follow each other.
+
+use std.core.str.{split, starts_with}
+use tree
+use walk
+
+/// What a function needs of a parameter that it does not take as a whole.
++Need = {
+    /// `.a.b` for a field, and nothing for the parameter itself.
+    path: str
+    how: i64
+    /// The kind of the value, or of the items.
+    kind: i64
+}
+
+/// The items of a list, to read them or to change them too; a value without a tag, to read it or to change it; and
+/// anything else, to read it.
++ITEMS = 0
++OWN_ITEMS = 1
++VALUE = 2
++PLACE = 3
++HELD = 4
+
+/// How code uses variables and their fields, by path: `a` or `a.b`.
++Uses = {
+    /// Lists whose elements are read or get other values, with an expression for each.
+    lists: _ = {}
+    /// How many places in the code look at them.
+    counts: _ = {}
+    /// Those whose elements get other values.
+    written: _ = {}
+    /// What is read as a whole, and how often something gets another value.
+    whole: _ = {}
+    changed: _ = {}
+    /// Lists that a loop goes through.
+    walked: _ = {}
+    /// The arguments of calls that do not need them as a whole, by place: arrays of `Need`.
+    given: _ = {}
+    /// Does it count what becomes of a list when the function ends?
+    needs_result: bool = false
+    is_end: bool = false
+
+    /// Can the list be looked up once for all of the code?
+    stays(self, path: str) : bool {
+        if self.changed.keys().any(is_related(it, path)) { return false }
+        !self.written.has(path) || !self.walked.has(path) && !self.whole.keys().any(is_related(it, path))
+    }
+
+    /// Does the code not use it at all?
+    leaves(self, path: str) : bool {
+        names = self.lists.keys() + self.whole.keys() + self.changed.keys()
+        !names.any(is_related(it, path))
+    }
+
+    /// Does the code only go to the elements of the list?
+    is_row(self, path: str) : bool => self.lists.has(path) && self.stays(path) && !self.whole.keys().any(is_related(it, path))
+
+    /// Does the code change what is there, or a part of it?
+    changes_in(self, path: str) : bool => (self.changed.keys() + self.written.keys()).any(it == path || starts_with(it, path + "."))
+
+    see_body(@self, body: Body) {
+        when body {
+            Body.Value { value } => @self.see_end(value)
+            Body.Steps { block } => @self.see_steps(block.stmts)
+        }
+    }
+
+    /// The statements at the end of a function.
+    see_steps(@self, stmts: _) {
+        for stmt in stmts {
+            when stmt.kind {
+                StmtKind.Value { value } => { if index == len(stmts) - 1 { @self.see_end(value) } else { @self.see(value) } }
+                else => @self.see_all(in_stmt(stmt))
+            }
+        }
+    }
+
+    /// The function ends with `value`.
+    see_end(@self, value: Expr) {
+        self.is_end = !changes(value)
+        @self.see(value)
+        self.is_end = false
+        if !self.needs_result { return }
+        // It gives the list that an element was changed in.
+        when value.kind {
+            ExprKind.Assign { op: _, place, value: _ } => @self.see(given_by(place))
+            else => {}
+        }
+    }
+
+    see_all(@self, exprs: _) { for exprs { @self.see(it) } }
+
+    see(@self, expr: Expr) {
+        if @self.is_given(expr) { return }
+        path = path_of(expr)
+        if path != "" {
+            if !self.is_end || self.needs_result { self.whole[path] = true }
+            return
+        }
+        when expr.kind {
+            ExprKind.Index { base, at } => {
+                list = path_of(base)
+                if list == "" { @self.see(base) } else { @self.see_list(list, base) }
+                @self.see(at)
+            }
+            ExprKind.Assign { op: _, place, value } => {
+                @self.see_place(place)
+                @self.see(value)
+            }
+            ExprKind.Unary { op, value } => {
+                when op {
+                    "@" => @self.see_lent(value)
+                    "return" => @self.see_end(value)
+                    "for" => {
+                        list = path_of(value)
+                        if list == "" { return @self.see(value) }
+                        @self.see_list(list, value)
+                        self.walked[list] = true
+                    }
+                    else => @self.see(value)
+                }
+            }
+            ExprKind.Call { callee, args, fill: _ } => {
+                if variable(callee) != "len" || len(args) != 1 || path_of(args[0]) == "" {
+                    @self.see_all(parts(expr))
+                } else {
+                    @self.see_list(path_of(args[0]), args[0])
+                }
+            }
+            ExprKind.Method { base, name, args } => {
+                if name != "len" || len(args) > 0 || path_of(base) == "" {
+                    @self.see_all(parts(expr))
+                } else {
+                    @self.see_list(path_of(base), base)
+                }
+            }
+            // A function that is a value, or a task, holds the variables that are named in it.
+            ExprKind.Lambda { params: _, result: _, body } => { for names_in(body) { self.whole[it] = true } }
+            ExprKind.Spawn { value } => { for names_in(Body.Value(value)) { self.whole[it] = true } }
+            else => @self.see_all(parts(expr))
+        }
+    }
+
+    /// Is it an argument of which only parts are needed? Those are what is seen of it.
+    is_given(@self, expr: Expr) : bool {
+        needs = self.given[place_key(expr)] or return false
+        for needs { @self.see_need(unlent(expr), it) }
+        true
+    }
+
+    see_need(@self, value: Expr, need: _) {
+        path = path_of(value) + need.path
+        when need.how {
+            ITEMS => @self.see_list(path, part_of(value, need.path))
+            OWN_ITEMS => {
+                @self.see_list(path, part_of(value, need.path))
+                self.written[path] = true
+            }
+            else => {
+                self.whole[path] = true
+                if need.how == PLACE { @self.change(path) }
+            }
+        }
+    }
+
+    see_list(@self, path: str, base: Expr) {
+        if !self.lists.has(path) { self.lists[path] = base }
+        self.counts[path] = (self.counts[path] or 0) + 1
+    }
+
+    /// `place` gets another value.
+    see_place(@self, place: Expr) {
+        when place.kind {
+            ExprKind.Index { base, at } => {
+                list = path_of(base)
+                if list == "" {
+                    @self.see_place(base)
+                } else {
+                    @self.see_list(list, base)
+                    self.written[list] = true
+                }
+                @self.see(at)
+            }
+            else => {
+                path = path_of(place)
+                row = row_of(place)
+                if path != "" { @self.change(path) } else if row == none { @self.see_lent(place) } else { @self.see_place(row) }
+            }
+        }
+    }
+
+    /// Somebody else may do anything with `value`.
+    see_lent(@self, value: Expr) {
+        if @self.is_given(value) { return }
+        path = path_of(value)
+        if path != "" {
+            @self.change(path)
+            return
+        }
+        when value.kind {
+            ExprKind.Method { base, name: _, args } => {
+                @self.see_lent(base)
+                @self.see_all(args)
+            }
+            ExprKind.Index { base, at } => {
+                @self.see_lent(base)
+                @self.see(at)
+            }
+            ExprKind.Field { base, name: _ } => @self.see_lent(base)
+            else => @self.see_all(parts(value))
+        }
+    }
+
+    change(@self, path: str) { self.changed[path] = (self.changed[path] or 0) + 1 }
+}
+
+/// The field of `value` with the path `.a.b`.
++part_of(value: Expr, path: str) : Expr {
+    for split(path, ".") { if it != "" { value = Expr{kind: ExprKind.Field(value, it), lo: value.lo, hi: value.lo} } }
+    value
+}
+
+/// `xs[i]` in `xs[i].a.b`.
++row_of(place: Expr) : Expr? {
+    when place.kind {
+        ExprKind.Field { base, name: _ } => row_of(base)
+        ExprKind.Index { base: _, at: _ } => place
+        else => none
+    }
+}
+
+/// Is one of them the other one or a part of it?
+is_related(a: str, b: str) : bool => a == b || starts_with(a, b + ".") || starts_with(b, a + ".")
+
+/// Expressions of a higher degree do not grow by the same amount in each round.
++NO_ROW = 9
+
+/// How the value of `expr` depends on a loop: 0 if it stays the same, 1 if it grows by the same amount in each round,
+/// and `NO_ROW` if neither is certain. `names` has the same for variables.
++degree(expr: Expr, names: _) : i64 {
+    name = variable(expr)
+    if name != "" { return names[name] or NO_ROW }
+    when expr.kind {
+        ExprKind.Int { value: _ } => 0
+        ExprKind.Unary { op, value } => op == "-" ? degree(value, names) : NO_ROW
+        ExprKind.Binary { op, left, right } => {
+            a, b = degree(left, names), degree(right, names)
+            when op {
+                "+" => a > b ? a : b
+                "-" => a > b ? a : b
+                "*" => a + b > 1 ? NO_ROW : a + b
+                "/" => a == 0 && is_divisor(right) ? 0 : NO_ROW
+                "%" => a == 0 && is_divisor(right) ? 0 : NO_ROW
+                else => NO_ROW
+            }
+        }
+        else => NO_ROW
+    }
+}
+
+is_divisor(expr: Expr) : bool {
+    when expr.kind {
+        ExprKind.Int { value } => value > 0
+        else => false
+    }
+}
+
+/// The places `a[i]` in a loop whose `it` and `index`, if they are named, are those of the loop, where `a` is a
+/// variable or a field of one.
++steady_places(body: Block) : _ {
+    counts = {}
+    found = []
+    for place in places_in(in_block(body)) {
+        key = place_key(place)
+        counts[key] = (counts[key] or 0) + 1
+        @found.push(place)
+    }
+    has_arms = has_stmt(body, |stmt| => is_choice(stmt))
+    found.keep(counts[place_key(it)] == 1 && !(has_arms && names_element(it)))
+}
+
+/// Does a loop in `body` call its elements or positions `name`?
++has_round(body: Block, name: str) : bool => has_stmt(body, |stmt| => names_round(stmt, name))
+
+names_round(stmt: Stmt, name: str) : bool {
+    when stmt.kind {
+        StmtKind.For { walk } => name == "it" || name == "index" || walk.names.any(it.name == name)
+        else => false
+    }
+}
+
+names_element(expr: Expr) : bool => mentions(expr, "it") + mentions(expr, "index") > 0
+
+/// Is it a `when`, whose arms have an `it` of their own?
+is_choice(stmt: Stmt) : bool {
+    when stmt.kind {
+        StmtKind.When { subjects: _, arms: _ } => true
+        else => false
+    }
+}
+
+places_in(exprs: _) : _ {
+    found = []
+    for expr in exprs {
+        inner = when expr.kind {
+            ExprKind.Index { base, at } => {
+                if path_of(base) != "" { @found.push(expr) }
+                [base, at]
+            }
+            // What is given to a method may be worked out for each element of a list.
+            ExprKind.Method { base, name: _, args } => [base] + args.keep(!names_element(it))
+            ExprKind.Lambda { params: _, result: _, body: _ } => []
+            else => parts(expr)
+        }
+        @found.extend(places_in(inner))
+    }
+    found
+}
+
+/// The lists that each round of a loop writes to, by path.
++written_always(body: Block) : _ {
+    found = []
+    for stmt in body.stmts {
+        when stmt.kind {
+            StmtKind.Value { value } => {
+                when value.kind {
+                    ExprKind.Assign { op: _, place, value: _ } => {
+                        list = list_in(place)
+                        if list != "" { @found.push(list) }
+                    }
+                    else => {}
+                }
+            }
+            else => {}
+        }
+        if ends_round(stmt) { return found }
+    }
+    found
+}
+
+list_in(place: Expr) : str {
+    when place.kind {
+        ExprKind.Index { base, at: _ } => path_of(base)
+        else => ""
+    }
+}
+
+/// Can the round end in it?
+ends_round(stmt: Stmt) : bool {
+    when stmt.kind {
+        StmtKind.Bind { binding: _ } => false
+        StmtKind.Value { value } => {
+            when value.kind {
+                ExprKind.Assign { op: _, place: _, value: _ } => false
+                else => true
+            }
+        }
+        else => true
+    }
+}

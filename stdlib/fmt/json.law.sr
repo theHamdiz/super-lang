@@ -1,0 +1,194 @@
+//! Laws for `std.fmt.json`: values survive encoding and parsing, the validator accepts RFC 8259
+//! and nothing else, and path lookups agree with the parsed value.
+
+/// A value chosen by the numbers in `codes` from `p[0]` on; its texts are pieces of `s`.
+law_value(codes: _, @p, s: str, depth: i64) : _ {
+    n = host.sys_arr_len(codes)
+    if p[0] >= n { return none }
+    code = codes[p[0]]
+    p[0] = p[0] + 1
+    kind = code & 7
+    size = (code >> 3) & 3
+    if depth > 4 { kind = kind & 3 }
+    if kind == 0 { return code }
+    if kind == 1 { return (code & 1023) * 0.5 + 0.25 }
+    if kind == 2 { return size > 1 }
+    if kind == 3 { return s[size..char_count(s)] }
+    if kind <= 5 {
+        items = []
+        for 0..size { items = host.sys_arr_push(items, law_value(codes, @p, s, depth + 1)) }
+        return items
+    }
+    fields = {}
+    for 0..size { fields["k{it}" + s[0..it]] = law_value(codes, @p, s, depth + 1) }
+    fields
+}
+
+law_top(codes: _, s: str) : _ {
+    p = [0]
+    law_value(codes, @p, s, 0)
+}
+
+#law("a value encodes to valid JSON and parses back to itself, compact or indented")
+json_round_trip(codes: _, s: str, indent: i64) {
+    v = law_top(codes, s)
+    text = json_encode(v)
+    #assert(json_valid(text) && json_parse(text) == v)
+    #assert((json_compact(text) or "") == text)
+    ensure indent >= 0 && indent <= 4 else { return }
+    wide = json_pretty(text, indent) or ""
+    #assert(json_valid(wide) && json_parse(wide) == v && (json_compact(wide) or "") == text)
+    #assert(json_pretty(wide, indent) == wide)
+    #assert(json_parse(" \t\r\n" + wide + "\n ") == v)
+}
+
+#law("no proper prefix of a list or record is valid, nor is anything after it")
+json_prefixes(codes: _, s: str) {
+    text = json_encode([law_top(codes, s), .{a: s}])
+    n = json_len(text)
+    ensure n < 400 else { return }
+    wrong = 0
+    for 0..n {
+        if json_valid(byte_slice(text, 0, it)) { wrong += 1 }
+    }
+    #assert(wrong == 0 && json_valid(text) && !json_valid(text + "]") && !json_valid(text + " 1") && !json_valid(text + ","))
+    #assert_err(json_parse(byte_slice(text, 0, n - 1)))
+}
+
+#law("escaping keeps the text and leaves no quote, backslash or control character bare")
+json_strings(s: str) {
+    e = json_escape(s)
+    #assert(json_unescape(e) == s && json_quote(s) == "\"" + e + "\"" && json_valid(json_quote(s)))
+    #assert(json_encode(s) == json_encode(json_parse(json_quote(s)) or none))
+    wrong = 0
+    escaped = false
+    for 0..char_count(e) {
+        c = e[it]
+        if ord(c) < 32 || (c == "\"" && !escaped) { wrong += 1 }
+        escaped = c == "\\" && !escaped
+    }
+    #assert(wrong == 0 && !escaped)
+}
+
+#law("\\u escapes name UTF-16 units, pairs join, and a lone surrogate becomes U+FFFD")
+json_unicode_escapes(code: i64) {
+    ensure code >= 0 && code <= 1114111 && (code < 55296 || code > 57343) else { return }
+    if code < 65536 {
+        #assert(json_unescape("a\\u" + law_hex4(code) + "b") == "a" + chr(code) + "b")
+    } else {
+        high = 55296 + ((code - 65536) >> 10)
+        low = 56320 + ((code - 65536) & 1023)
+        #assert(json_unescape("\\u" + law_hex4(high) + "\\u" + law_hex4(low) + "b") == chr(code) + "b")
+        #assert(json_unescape("\\u" + law_hex4(high) + "b") == chr(65533) + "b")
+        #assert(json_unescape("\\u" + law_hex4(low)) == chr(65533))
+    }
+}
+
+law_hex4(v: i64) : str {
+    digits = "0123456789abcdef"
+    if (v & 1) == 0 { digits = "0123456789ABCDEF" }
+    digits[(v >> 12) & 15] + digits[(v >> 8) & 15] + digits[(v >> 4) & 15] + digits[v & 15]
+}
+
+#law("texts that RFC 8259 allows and texts that it does not")
+json_grammar() {
+    refused = 0
+    for ["0", "-0", "1.5e-3", "10E+2", "\"\"", "\"\\/\\b\\u00e9\"", "[]", "{}", " [ 1 , 2 ] ", "{\"a\":1,\"a\":2}", "null", "\"é\"", "[[[]]]", "{\"\":[{}]}"] {
+        if !json_valid(it) { refused += 1 }
+    }
+    #assert(refused == 0)
+    accepted = 0
+    for [
+        "", " ", "01", "-", "+1", ".5", "1.", "1.e3", "1e", "1e+", "0x1", "NaN", "Infinity", "-Infinity", "nul", "nulll", "True", "'a'", "\"", "\"\\x\"", "\"\\u12g4\"", "\"\\u123\"", "\"\t\"", "\"a\nb\"", "[1,]", "[,1]", "[1 2]", "[1", "]", "{\"a\"}", "{\"a\":}", "{\"a\":1,}", "{a:1}", "{1:1}", "{\"a\" 1}", "[1]]", "1 2", "[-]", "[1.2.3]", "//x\n1", "\u{feff}1", "\u{a0}1"
+    ] {
+        if json_valid(it) { accepted += 1 }
+        #assert_err(json_parse(it))
+    }
+    #assert(accepted == 0)
+}
+
+#law("nesting is bounded, and depth counts it")
+json_nesting(d: i64) {
+    ensure d >= 1 && d <= 300 else { return }
+    text = repeat("[", d) + "1" + repeat("]", d)
+    #assert(json_valid(text) == (d <= JSON_MAX_DEPTH) && json_depth(text) == d)
+    #assert(json_depth("[\"" + repeat("[", 5) + "\"]") == 1 && json_depth("7") == 0)
+}
+
+#law("lookups by key, index and path find what parsing finds")
+json_lookup(codes: _, s: str, at: i64) {
+    ensure at >= -1 && at <= 4 else { return }
+    p = [0]
+    v = law_value(codes, @p, s, 1)
+    w = law_value(codes, @p, s, 1)
+    key = json_escape(s) + "."
+    text = "\{ \"x\\u0041\" : [ " + json_encode(v) + " , 7 ,\"]\" ] , " + json_quote(key) + ":" + json_encode(w) + "\n\}"
+    #assert(json_object_keys(text) == ["xA", key] && json_type(text) == "object")
+    #assert(json_get_raw(text, key) == json_encode(w) && json_get_raw(text, key + "?") == none)
+    #assert(json_get_raw_or(text, key, "f") == json_encode(w) && json_get_raw_or(text, key + "?", "f") == "f")
+    #assert(json_fields(text, [key, "none", "xA"]) == [json_encode(w), "", json_get_raw(text, "xA") or "?"])
+    list = json_get_raw(text, "xA") or ""
+    want = [json_encode(v), "7", "\"]\""]
+    #assert(json_array_len(list) == 3 && json_array_items(list) == want && json_type(list) == "array")
+    if at >= 0 && at < 3 {
+        #assert(json_array_at(list, at) == want[at] && json_get_path(text, "xA.{at}") == want[at])
+    } else {
+        #assert(json_array_at(list, at) == none && json_get_path(text, "xA.{at}") == none)
+    }
+}
+
+#law("typed lookups give the value of that type only")
+json_typed_lookup(n: i64, x: f64, s: str, flag: bool) {
+    ensure x - x == 0.0 else { return }
+    o = JsonObj.new()
+    @o.str("s", s)
+    @o.int("n", n)
+    @o.float("x", x)
+    @o.bool("b", flag)
+    @o.null("z")
+    #assert(@o.raw("l", json_array([json_int(n), json_quote(s)])) == 6)
+    text = o.end()
+    #assert(json_valid(text) && json_get_str(text, "s") == s && json_get_int(text, "n") == n)
+    #assert(json_get_float(text, "x") == x && json_get_bool(text, "b") == flag && json_get_raw(text, "z") == JSON_NULL)
+    #assert(json_get_int(text, "s") == none && json_get_str(text, "n") == none && json_get_bool(text, "n") == none)
+    #assert(json_get_float(text, "s") == none && json_get_int(text, "z") == none && json_get_str(text, "missing") == none)
+    #assert(json_get_path(text, "l.0") == json_int(n) && json_parse(json_get_raw(text, "l") or "") == [n, s])
+    #assert(json_object(["s", "n"], [json_quote(s), json_int(n)]) == "\{\"s\":" + json_quote(s) + ",\"n\":{n}\}")
+}
+
+#law("numbers: integers are exact, and out-of-range ones are not integers")
+json_numbers(n: i64) {
+    #assert(json_parse_int(json_int(n)) == n && json_parse(json_int(n)) == n && json_type(json_int(n)) == "number")
+    #assert(json_parse_int("9223372036854775808") == none && json_parse_int("-9223372036854775809") == none)
+    #assert(json_parse_int("1.0") == none && json_parse_int("") == none && json_parse_int("-") == none)
+    #assert(json_parse_float("1e3") == 1000.0 && json_parse_float("1.") == none && json_parse_float("x") == none)
+    #assert(json_float(0.0 / 0.0) == "null" && json_float(1.0 / 0.0) == "null" && json_float(-1.0 / 0.0) == "null")
+}
+
+#law("a struct comes back from its own encoding, and a wrong field names itself")
+json_struct(id: i64, name: str, score: f64, active: bool) {
+    ensure score - score == 0.0 else { return }
+    user = JsonUser.{id, name, age: 41, score, active, addr: JsonAddr.{city: name}, pay: JsonPay.Paid(2.5), tags: [id]}
+    back = json_decode(JsonUser, json_encode(user)) or JsonUser.{id: id + 1, name: "", age: none, addr: JsonAddr.{city: ""}}
+    #assert(back.id == id && back.name == name && back.age == 41 && back.score == score && back.active == active)
+    #assert(back.addr.city == name && back.addr.zip == "none" && back.tags == [id])
+    #assert(find(json_user_error("\{\"id\":\"x\",\"name\":\"\",\"addr\":\{\"city\":\"\"\}\}"), "id") >= 0)
+}
+
+#law("json_is_ws and its byte form accept the four JSON white space characters")
+json_white_space(b: i64) {
+    ws = b == 32 || b == 9 || b == 10 || b == 13
+    #assert(json_is_ws_b(b) == ws && json_is_digit_b(b) == (b >= 48 && b <= 57))
+    ensure b >= 0 && b < 300 else { return }
+    #assert(json_is_ws(chr(b)) == ws && json_is_digit(chr(b)) == json_is_digit_b(b))
+    #assert(json_hex_val(chr(b)) == json_hex_val_b(b))
+}
+
+#law("hex digits have their value")
+json_hex_digits() {
+    wrong = 0
+    for 0..16 {
+        if json_hex_val_b(ord("0123456789ABCDEF"[it])) != it || json_hex_val("0123456789abcdef"[it]) != it || json_hex_val("0123456789ABCDEF"[it]) != it { wrong += 1 }
+    }
+    #assert(wrong == 0 && json_hex_val("g") == -1 && json_hex_val("/") == -1 && json_hex_val(":") == -1)
+}

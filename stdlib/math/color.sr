@@ -1,0 +1,995 @@
+//! std.math.color — colours: conversions, CSS text, mixing, contrast, gradients
+//!
+//! Import with:
+//!   use std.math.color
+//!
+//! A `Color` is what a screen shows: red, green and blue in sRGB, and how opaque it is. The other
+//! types are the same colours in other coordinates, for work that these are better at:
+//!
+//!   brand = Color.parse("oklch(62% 0.19 260)") or return
+//!   hover = brand.mix(Color.white(), 0.15, MixSpace.OkLab)
+//!   text = brand.contrast(Color.white()) >= 4.5 ? Color.white() : Color.black()
+//!   print("{hover.to_gamut().hex()} {text.hex()}")
+//!
+//! | Type | Good for |
+//! |---|---|
+//! | `Color` | input and output |
+//! | `LinearRgb` | light: adding, blurring, scaling pictures |
+//! | `Hsl`, `Hsv` | colour pickers |
+//! | `OkLab` | differences and mixing as the eye sees them |
+//! | `OkLch` | changing lightness, colourfulness or hue alone |
+//!
+//! Components are not limited to what a screen can show: a conversion never cuts anything off, so
+//! that going there and back gives the same colour. `in_gamut` tests, `clamp` cuts, and `to_gamut`
+//! finds the nearest colour that keeps hue and lightness. A hue is in degrees; that of a grey means
+//! nothing and is 0.
+
+use std.core.str
+use std.math.core
+
+/// Least difference that an eye can see, as `delta_e` measures it.
++JUST_NOTICEABLE = 0.02
+
+/// Below this, saturation and colourfulness are only what rounding left over.
+GREY = 0.000004
+
+/// A colour in sRGB, with components from 0 to 1.
++Color = {
+    r: f64 = 0.0
+    g: f64 = 0.0
+    b: f64 = 0.0
+    /// From 0 for a colour that cannot be seen to 1 for one that hides what is below.
+    alpha: f64 = 1.0
+
+    /// `r`, `g` and `b` from 0 to 255, as screens count. Others are cut to that.
+    rgb(r: i64, g: i64, b: i64) : Color => .{r: byte_part(r), g: byte_part(g), b: byte_part(b)}
+
+    /// The colour of a number such as `0xff8000`. Digits above the sixth are ignored.
+    of_number(n: i64) : Color => Color.rgb((n >> 16) & 255, (n >> 8) & 255, n & 255)
+
+    /// `#000000`.
+    black() : Color => .{}
+    /// `#ffffff`.
+    white() : Color => .{r: 1.0, g: 1.0, b: 1.0}
+
+    /// Read a colour as CSS writes it: `#f80`, `#f808`, `#ff8000`, `#ff800080`, a name such as
+    /// `rebeccapurple`, `transparent`, and the functions `rgb`, `hsl` (both also in the old form with
+    /// commas, and as `rgba` and `hsla`), `hwb`, `oklab`, `oklch`, and `color` with `srgb` and
+    /// `srgb-linear`. `none` is read as 0. What CSS cuts to its range is cut here too. Fails for
+    /// everything else, also for other colour spaces, `calc` and `currentcolor`.
+    parse(text: str) : Color! {
+        clean = to_lower(trim(text))
+        if starts_with(clean, "#") { return hex_color(clean) or fail "color: not a colour: {text}" }
+        cut = str_cut(clean, "(")
+        if cut.found { return css_function(cut.head, cut.tail) or err { fail "color: {err}: {text}" } }
+        if clean == "transparent" { return Color{alpha: 0.0} }
+        number = color_number(clean)
+        ensure number >= 0 else { fail "color: no colour has this name: {text}" }
+        Color.of_number(number)
+    }
+
+    /// `#ff8000`, or `#ff800080` if it is not opaque. What a screen cannot show is cut off, see
+    /// `to_gamut`.
+    hex(self) : str {
+        alpha = byte_of(self.alpha)
+        "#" + hex_pair(byte_of(self.r)) + hex_pair(byte_of(self.g)) + hex_pair(byte_of(self.b)) + (alpha == 255 ? "" : hex_pair(alpha))
+    }
+
+    /// `rgb(255 128 0)` or `rgb(255 128 0 / 0.5)`, cut like `hex`.
+    css(self) : str => "rgb({byte_of(self.r)} {byte_of(self.g)} {byte_of(self.b)}{css_alpha(self.alpha)})"
+
+    /// `0xff8000` as a number, without alpha.
+    to_number(self) : i64 => (byte_of(self.r) << 16) | (byte_of(self.g) << 8) | byte_of(self.b)
+
+    /// The same colour, this opaque.
+    with_alpha(self, alpha: f64) : Color => .{r: self.r, g: self.g, b: self.b, alpha: clamp(alpha, 0.0, 1.0)}
+
+    /// In amounts of light.
+    to_linear(self) : LinearRgb => .{r: to_light(self.r), g: to_light(self.g), b: to_light(self.b), alpha: self.alpha}
+
+    /// In hue, saturation and lightness.
+    to_hsl(self) : Hsl {
+        high, low = max(self.r, max(self.g, self.b)), min(self.r, min(self.g, self.b))
+        light = (high + low) / 2.0
+        if high - low < GREY { return Hsl{h: 0.0, s: 0.0, l: light, alpha: self.alpha} }
+        room = 1.0 - abs(2.0 * light - 1.0)
+        // Without room only a colour that no screen shows can have a hue.
+        if abs(room) < GREY { return Hsl{h: 0.0, s: 0.0, l: light, alpha: self.alpha} }
+        h, s = hue_of(self.r, self.g, self.b, high, high - low), (high - low) / room
+        // Far outside of what a screen shows this comes out below zero, which is the opposite hue.
+        s < 0.0 ? Hsl{h: turn_hue(h + 180.0), s: 0.0 - s, l: light, alpha: self.alpha} : Hsl{h, s, l: light, alpha: self.alpha}
+    }
+
+    /// In hue, saturation and value.
+    to_hsv(self) : Hsv {
+        high, low = max(self.r, max(self.g, self.b)), min(self.r, min(self.g, self.b))
+        if high - low < GREY || abs(high) < GREY { return Hsv{h: 0.0, s: 0.0, v: high, alpha: self.alpha} }
+        Hsv{h: hue_of(self.r, self.g, self.b, high, high - low), s: (high - low) / high, v: high, alpha: self.alpha}
+    }
+
+    /// In lightness and two opponent colours, as the eye sees them.
+    to_oklab(self) : OkLab => self.to_linear().to_oklab()
+
+    /// In lightness, colourfulness and hue, as the eye sees them.
+    to_oklch(self) : OkLch => self.to_oklab().to_oklch()
+
+    /// Can a screen show it?
+    in_gamut(self) : bool {
+        // Conversions leave a rest behind the twelfth digit.
+        lo, hi = 0.0 - 0.000001, 1.000001
+        self.r >= lo && self.r <= hi && self.g >= lo && self.g <= hi && self.b >= lo && self.b <= hi
+    }
+
+    /// Each component cut to what a screen can show. This may change the hue.
+    clamp(self) : Color => .{r: clamp(self.r, 0.0, 1.0), g: clamp(self.g, 0.0, 1.0), b: clamp(self.b, 0.0, 1.0), alpha: clamp(self.alpha, 0.0, 1.0)}
+
+    /// The colour that a screen can show and that looks nearest: hue and lightness stay, and
+    /// colourfulness goes down until nobody sees a difference to the cut colour. This is how CSS maps
+    /// colours.
+    to_gamut(self) : Color {
+        if self.in_gamut() { return self.clamp() }
+        origin = self.to_oklch()
+        if origin.l >= 1.0 { return Color{r: 1.0, g: 1.0, b: 1.0, alpha: self.alpha} }
+        if origin.l <= 0.0 { return Color{alpha: self.alpha} }
+        cut = self.clamp()
+        if cut.delta_e(self) < JUST_NOTICEABLE { return cut }
+        low, high, low_fits = 0.0, origin.c, true
+        while high - low > 0.0001 {
+            middle = (low + high) / 2.0
+            here = OkLch{l: origin.l, c: middle, h: origin.h, alpha: self.alpha}.to_color()
+            if low_fits && here.in_gamut() {
+                low = middle
+                continue
+            }
+            cut = here.clamp()
+            seen = cut.delta_e(here)
+            if seen >= JUST_NOTICEABLE {
+                high = middle
+                continue
+            }
+            break if JUST_NOTICEABLE - seen < 0.0001
+            low_fits, low = false, middle
+        }
+        cut
+    }
+
+    /// How different two colours look: the distance in OKLab, 0 for the same colour and 1 for black
+    /// and white. Alpha does not count.
+    delta_e(self, other: Color) : f64 {
+        a, b = self.to_oklab(), other.to_oklab()
+        dl, da, db = a.l - b.l, a.a - b.a, a.b - b.b
+        sqrt(dl * dl + da * da + db * db)
+    }
+
+    /// How bright a screen looks that shows it, from 0 for black to 1 for white, as WCAG defines it.
+    luminance(self) : f64 {
+        light = self.clamp().to_linear()
+        0.2126 * light.r + 0.7152 * light.g + 0.0722 * light.b
+    }
+
+    /// The contrast of two colours as WCAG defines it, from 1 to 21, whichever comes first. Text
+    /// needs 4.5, large text 3, and 7 and 4.5 for the highest level. Alpha does not count: put a
+    /// colour that is not opaque `over` its background first.
+    contrast(self, other: Color) : f64 {
+        a, b = self.luminance(), other.luminance()
+        a > b ? (a + 0.05) / (b + 0.05) : (b + 0.05) / (a + 0.05)
+    }
+
+    /// Black or white, whichever is easier to read on this colour.
+    text_color(self) : Color => self.contrast(Color.black()) >= self.contrast(Color.white()) ? Color.black() : Color.white()
+
+    /// This colour lying on `below`.
+    over(self, below: Color) : Color {
+        rest = below.alpha * (1.0 - self.alpha)
+        alpha = self.alpha + rest
+        if alpha <= 0.0 { return Color{alpha: 0.0} }
+        part, under = self.alpha / alpha, rest / alpha
+        Color{r: self.r * part + below.r * under, g: self.g * part + below.g * under, b: self.b * part + below.b * under, alpha}
+    }
+
+    /// A mixture: this colour for `t` = 0, `other` for `t` = 1, and in between what lies between them
+    /// in `space`. A hue goes the shorter way round; that of a grey is taken from the other colour. A
+    /// colour counts as much as it is opaque, so fading to `transparent` does not turn dark.
+    mix(self, other: Color, t: f64, space: MixSpace) : Color {
+        part = t > 0.0 ? min(t, 1.0) : 0.0
+        if part == 0.0 { return self }
+        if part == 1.0 { return other }
+        a, b = space.split(self), space.split(other)
+        alpha = m_lerp(self.alpha, other.alpha, part)
+        out: [f64] = []
+        for i in 0..3 {
+            if i == space.hue_at() {
+                @out.push(mix_hue(a, b, part, space))
+            } else if alpha <= 0.0 {
+                @out.push(m_lerp(a[i], b[i], part))
+            } else {
+                @out.push(m_lerp(a[i] * self.alpha, b[i] * other.alpha, part) / alpha)
+            }
+        }
+        space.join(out[0], out[1], out[2], alpha)
+    }
+
+    /// Colour `n` of a terminal with 256 colours: 16 to 231 are a cube, 232 to 255 greys. For 0 to
+    /// 15, which every user can change, it gives what most terminals begin with. Fails for others.
+    terminal(n: i64) : Color! {
+        ensure n >= 0 && n < 256 else { fail "color: a terminal has the colours 0 to 255" }
+        if n < 16 {
+            return Color.of_number([0x000000, 0xcd0000, 0x00cd00, 0xcdcd00, 0x0000ee, 0xcd00cd, 0x00cdcd, 0xe5e5e5, 0x7f7f7f, 0xff0000, 0x00ff00, 0xffff00, 0x5c5cff, 0xff00ff, 0x00ffff, 0xffffff][n])
+        }
+        if n >= 232 {
+            grey = 8 + 10 * (n - 232)
+            return Color.rgb(grey, grey, grey)
+        }
+        cube = n - 16
+        Color.rgb(cube_step(cube / 36), cube_step(cube / 6 % 6), cube_step(cube % 6))
+    }
+
+    /// The number of the terminal colour that looks nearest, from 16 to 255, since the ones below
+    /// look different for every user. For many colours, make one `TerminalColors` and ask that.
+    to_terminal(self) : i64 => TerminalColors.new().nearest(self)
+}
+
+byte_part(n: i64) : f64 => to_float(clamp(n, 0, 255)) / 255.0
+
+/// A component from 0 to 1 as a number from 0 to 255.
+byte_of(x: f64) : i64 => x > 0.0 ? to_int(round(min(x, 1.0) * 255.0)) : 0
+
+hex_pair(n: i64) : str => "0123456789abcdef"[n / 16] + "0123456789abcdef"[n % 16]
+
+cube_step(n: i64) : i64 => n == 0 ? 0 : 55 + 40 * n
+
+/// From what is stored to the amount of light, below zero as above.
+to_light(x: f64) : f64 {
+    size = abs(x)
+    light = size <= 0.04045 ? size / 12.92 : pow((size + 0.055) / 1.055, 2.4)
+    x < 0.0 ? 0.0 - light : light
+}
+
+/// The way back from `to_light`.
+from_light(x: f64) : f64 {
+    size = abs(x)
+    stored = size <= 0.0031308 ? size * 12.92 : 1.055 * pow(size, 1.0 / 2.4) - 0.055
+    x < 0.0 ? 0.0 - stored : stored
+}
+
+/// `h` brought to 0 up to 360, excluded.
+turn_hue(h: f64) : f64 {
+    turned = h - 360.0 * floor(h / 360.0)
+    turned >= 360.0 || !(turned > 0.0) ? 0.0 : turned
+}
+
+/// The hue of a colour whose highest component is `high` and lies `span` above the lowest.
+hue_of(r: f64, g: f64, b: f64, high: f64, span: f64) : f64 {
+    if high == r { return turn_hue(60.0 * (g - b) / span) }
+    if high == g { return 60.0 * (b - r) / span + 120.0 }
+    60.0 * (r - g) / span + 240.0
+}
+
+/// A colour as amounts of light: half of this is half of the light, which is not so in `Color`.
++LinearRgb = {
+    r: f64 = 0.0
+    g: f64 = 0.0
+    b: f64 = 0.0
+    alpha: f64 = 1.0
+
+    /// The colour in sRGB. Nothing is cut off.
+    to_color(self) : Color => .{r: from_light(self.r), g: from_light(self.g), b: from_light(self.b), alpha: self.alpha}
+
+    /// See `Color.to_oklab`.
+    to_oklab(self) : OkLab {
+        l = cbrt(0.4122214694707630 * self.r + 0.5363325372617348 * self.g + 0.0514459932675022 * self.b)
+        m = cbrt(0.2119034958178252 * self.r + 0.6806995506452344 * self.g + 0.1073969535369406 * self.b)
+        s = cbrt(0.0883024591900564 * self.r + 0.2817188391361215 * self.g + 0.6299787016738221 * self.b)
+        OkLab{
+            l: 0.2104542683093140 * l + 0.7936177747023054 * m - 0.0040720430116193 * s
+            a: 1.9779985324311684 * l - 2.4285922420485799 * m + 0.4505937096174110 * s
+            b: 0.0259040424655478 * l + 0.7827717124575296 * m - 0.8086757549230774 * s
+            alpha: self.alpha
+        }
+    }
+}
+
+/// Hue, saturation and lightness: `s` and `l` from 0 to 1.
++Hsl = {
+    /// Hue in degrees.
+    h: f64 = 0.0
+    s: f64 = 0.0
+    l: f64 = 0.0
+    alpha: f64 = 1.0
+
+    /// The colour in sRGB. Nothing is cut off.
+    to_color(self) : Color {
+        reach = self.s * min(self.l, 1.0 - self.l)
+        hue = turn_hue(self.h) / 30.0
+        Color{r: hsl_part(0.0, hue, self.l, reach), g: hsl_part(8.0, hue, self.l, reach), b: hsl_part(4.0, hue, self.l, reach), alpha: self.alpha}
+    }
+
+    /// `hsl(30 100% 50%)`, with ` / 0.5` if it is not opaque.
+    css(self) : str => "hsl({css_float(turn_hue(self.h), 3)} {css_float(self.s * 100.0, 3)}% {css_float(self.l * 100.0, 3)}%{css_alpha(self.alpha)})"
+}
+
+hsl_part(n: f64, hue: f64, l: f64, reach: f64) : f64 {
+    k = n + hue
+    if k >= 12.0 { k -= 12.0 }
+    l - reach * max(0.0 - 1.0, min(min(k - 3.0, 9.0 - k), 1.0))
+}
+
+/// Hue, saturation and value: `s` and `v` from 0 to 1.
++Hsv = {
+    /// Hue in degrees.
+    h: f64 = 0.0
+    s: f64 = 0.0
+    v: f64 = 0.0
+    alpha: f64 = 1.0
+
+    /// The colour in sRGB. Nothing is cut off.
+    to_color(self) : Color {
+        hue = turn_hue(self.h) / 60.0
+        Color{r: self.part(5.0, hue), g: self.part(3.0, hue), b: self.part(1.0, hue), alpha: self.alpha}
+    }
+
+    -part(self, n: f64, hue: f64) : f64 {
+        k = n + hue
+        if k >= 6.0 { k -= 6.0 }
+        self.v - self.v * self.s * max(0.0, min(min(k, 4.0 - k), 1.0))
+    }
+}
+
+/// Lightness from 0 to 1, `a` from green to red, `b` from blue to yellow. Distances are about what the
+/// eye sees.
++OkLab = {
+    l: f64 = 0.0
+    a: f64 = 0.0
+    b: f64 = 0.0
+    alpha: f64 = 1.0
+
+    /// The colour in sRGB. Nothing is cut off.
+    to_color(self) : Color => self.to_linear().to_color()
+
+    /// In amounts of light.
+    to_linear(self) : LinearRgb {
+        l = self.l + 0.3963377773761750 * self.a + 0.2158037573099136 * self.b
+        m = self.l - 0.1055613458156586 * self.a - 0.0638541728258133 * self.b
+        s = self.l - 0.0894841775298118 * self.a - 1.2914855480194094 * self.b
+        l, m, s = l * l * l, m * m * m, s * s * s
+        LinearRgb{
+            r: 4.0767416360759583 * l - 3.3077115392580625 * m + 0.2309699031821045 * s
+            g: 2.6097573492876891 * m - 1.2684379732850319 * l - 0.3413193760026573 * s
+            b: 1.7076146940746117 * s - 0.0041960761386755 * l - 0.7034186179359363 * m
+            alpha: self.alpha
+        }
+    }
+
+    /// The same with colourfulness and hue instead of `a` and `b`.
+    to_oklch(self) : OkLch {
+        c = hypot(self.a, self.b)
+        OkLch{l: self.l, c, h: c < GREY ? 0.0 : turn_hue(rad_to_deg(atan2(self.b, self.a))), alpha: self.alpha}
+    }
+
+    /// `oklab(0.628 0.22486 0.12585)`, with ` / 0.5` if it is not opaque.
+    css(self) : str => "oklab({css_float(self.l, 5)} {css_float(self.a, 5)} {css_float(self.b, 5)}{css_alpha(self.alpha)})"
+}
+
+/// Lightness from 0 to 1, colourfulness from 0 to about 0.4, and hue.
++OkLch = {
+    l: f64 = 0.0
+    c: f64 = 0.0
+    /// Hue in degrees.
+    h: f64 = 0.0
+    alpha: f64 = 1.0
+
+    /// The colour in sRGB. Nothing is cut off.
+    to_color(self) : Color => self.to_oklab().to_color()
+
+    /// The same with `a` and `b` instead of colourfulness and hue.
+    to_oklab(self) : OkLab {
+        angle = deg_to_rad(self.h)
+        OkLab{l: self.l, a: self.c * cos(angle), b: self.c * sin(angle), alpha: self.alpha}
+    }
+
+    /// `oklch(0.628 0.25768 29.234)`, with ` / 0.5` if it is not opaque.
+    css(self) : str => "oklch({css_float(self.l, 5)} {css_float(self.c, 5)} {css_float(turn_hue(self.h), 3)}{css_alpha(self.alpha)})"
+}
+
+// --- mixing ---------------------------------------------------------------------
+
+/// In which coordinates colours are mixed.
++MixSpace = {
+    /// As most programs do it: simple, and often a little dark in the middle.
+    Srgb
+    /// As light mixes.
+    Linear
+    /// Through the hues in between, at the same saturation and lightness.
+    Hsl
+    /// Through the hues in between, at the same saturation and value.
+    Hsv
+    /// Even steps for the eye. A good choice if there is no reason for another.
+    OkLab
+    /// Like `OkLab`, but through the hues in between instead of through grey.
+    OkLch
+
+    /// Which of the three coordinates is a hue, or -1.
+    -hue_at(self) : i64 {
+        when self {
+            MixSpace.Hsl => 0
+            MixSpace.Hsv => 0
+            MixSpace.OkLch => 2
+            else => -1
+        }
+    }
+
+    -split(self, c: Color) : [f64] {
+        when self {
+            MixSpace.Srgb => [c.r, c.g, c.b]
+            MixSpace.Linear => {
+                x = c.to_linear()
+                [x.r, x.g, x.b]
+            }
+            MixSpace.Hsl => {
+                x = c.to_hsl()
+                [x.h, x.s, x.l]
+            }
+            MixSpace.Hsv => {
+                x = c.to_hsv()
+                [x.h, x.s, x.v]
+            }
+            MixSpace.OkLab => {
+                x = c.to_oklab()
+                [x.l, x.a, x.b]
+            }
+            MixSpace.OkLch => {
+                x = c.to_oklch()
+                [x.l, x.c, x.h]
+            }
+        }
+    }
+
+    -join(self, x: f64, y: f64, z: f64, alpha: f64) : Color {
+        when self {
+            MixSpace.Srgb => Color{r: x, g: y, b: z, alpha}
+            MixSpace.Linear => LinearRgb{r: x, g: y, b: z, alpha}.to_color()
+            MixSpace.Hsl => Hsl{h: x, s: y, l: z, alpha}.to_color()
+            MixSpace.Hsv => Hsv{h: x, s: y, v: z, alpha}.to_color()
+            MixSpace.OkLab => OkLab{l: x, a: y, b: z, alpha}.to_color()
+            MixSpace.OkLch => OkLch{l: x, c: y, h: z, alpha}.to_color()
+        }
+    }
+}
+
+/// The hue between those of `a` and `b`, the shorter way round. In all three spaces that have one,
+/// the coordinate in the middle says how much of a colour there is.
+mix_hue(a: [f64], b: [f64], t: f64, space: MixSpace) : f64 {
+    at = space.hue_at()
+    from, to = a[at], b[at]
+    if a[1] < GREY { return to }
+    if b[1] < GREY { return from }
+    way = to - from
+    if way > 180.0 { way -= 360.0 }
+    if way < 0.0 - 180.0 { way += 360.0 }
+    turn_hue(from + way * t)
+}
+
+/// A place in a gradient.
++GradientStop = {
+    /// Where it lies, on any scale.
+    at: f64
+    color: Color
+}
+
+/// Colours along a line.
++Gradient = {
+    /// From low to high. Two at the same place make a sharp edge.
+    stops: [GradientStop]
+    /// How the colours between two stops are mixed.
+    space: MixSpace = MixSpace.OkLab
+
+    /// A gradient through `stops`. Fails if there is none, or if one lies before the one ahead of it.
+    new(stops: [GradientStop], space: MixSpace) : Gradient! {
+        ensure len(stops) > 0 else { fail "color: a gradient without colours" }
+        for 0..len(stops) {
+            ensure m_is_finite(stops[it].at) && (it == 0 || stops[it].at >= stops[it - 1].at) else { fail "color: the stops of a gradient must go up" }
+        }
+        Gradient{stops, space}
+    }
+
+    /// The colours in equal distances from 0 to 1. Fails if there is none.
+    even(colors: [Color], space: MixSpace) : Gradient! {
+        last = max(len(colors) - 1, 1)
+        stops: [GradientStop] = []
+        for colors { @stops.push(GradientStop{at: to_float(index) / to_float(last), color: it}) }
+        Gradient.new(stops, space)
+    }
+
+    /// The colour at `t`. Before the first stop and behind the last it is that of the stop.
+    at(self, t: f64) : Color {
+        // The first stop behind `t`.
+        lo, hi = 0, len(self.stops)
+        while lo < hi {
+            middle = (lo + hi) / 2
+            if self.stops[middle].at > t { hi = middle } else { lo = middle + 1 }
+        }
+        if lo == 0 { return self.stops[0].color }
+        if lo == len(self.stops) { return self.stops[lo - 1].color }
+        a, b = self.stops[lo - 1], self.stops[lo]
+        a.color.mix(b.color, (t - a.at) / (b.at - a.at), self.space)
+    }
+
+    /// `n` colours in equal distances, with the first and the last stop; for 1 the first alone.
+    sample(self, n: i64) : [Color] {
+        from, to = self.stops[0].at, self.stops[len(self.stops) - 1].at
+        out: [Color] = []
+        for 0..n { @out.push(self.at(it == 0 ? from : it == n - 1 ? to : from + (to - from) * to_float(it) / to_float(n - 1))) }
+        out
+    }
+}
+
+// --- terminals ------------------------------------------------------------------
+
+/// The colours 16 to 255 of a terminal, ready to be compared.
++TerminalColors = {
+    -labs: [OkLab]
+
+    /// Work out how the 240 colours look.
+    new() : TerminalColors {
+        labs: [OkLab] = []
+        for 16..256 { @labs.push((Color.terminal(it) or Color{}).to_oklab()) }
+        .{labs}
+    }
+
+    /// The number of the colour that looks nearest, the lowest if there are several.
+    nearest(self, color: Color) : i64 {
+        want = color.clamp().to_oklab()
+        best, least = 0, M_INF
+        for i in 0..len(self.labs) {
+            lab = self.labs[i]
+            dl, da, db = lab.l - want.l, lab.a - want.a, lab.b - want.b
+            far = dl * dl + da * da + db * db
+            if far < least { best, least = i, far }
+        }
+        16 + best
+    }
+}
+
+// --- text -----------------------------------------------------------------------
+
+/// `x` with at most `places` digits behind the point.
+css_float(x: f64, places: i64) : str {
+    short = round(x, places)
+    // Never `-0`, and never an exponent, which only numbers far outside of every range have.
+    abs(short) < 0.000001 ? "0" : "{short}"
+}
+
+css_alpha(alpha: f64) : str => alpha >= 1.0 ? "" : " / {css_float(max(alpha, 0.0), 3)}"
+
+hex_color(text: str) : Color? {
+    size = byte_len(text) - 1
+    if size != 3 && size != 4 && size != 6 && size != 8 { return none }
+    digits: [i64] = []
+    for 1..size + 1 {
+        c = byte_at(text, it)
+        if c >= 48 && c <= 57 { @digits.push(c - 48) } else if c >= 97 && c <= 102 { @digits.push(c - 87) } else { return none }
+    }
+    parts: [i64] = []
+    // One digit stands for two of the same.
+    if size < 5 { for digits { @parts.push(it * 17) } } else { for 0..size / 2 { @parts.push(digits[it * 2] * 16 + digits[it * 2 + 1]) } }
+    color = Color.rgb(parts[0], parts[1], parts[2])
+    if len(parts) == 4 { color.alpha = byte_part(parts[3]) }
+    color
+}
+
+/// The arguments of a CSS function.
+CssArgs = {
+    parts: [str]
+    alpha: str = "1"
+    /// Was it the old form with commas?
+    commas: bool = false
+
+    /// Argument `i`: a number, which `unit` stands for 1 in, or a percentage of `whole`.
+    value(self, i: i64, unit: f64, whole: f64) : f64! {
+        part = self.parts[i]
+        if part == "none" && !self.commas { return 0.0 }
+        if ends_with(part, "%") {
+            x = css_number(strip_suffix(part, "%")) or err { fail err }
+            return x / 100.0 * whole
+        }
+        x = css_number(part) or err { fail err }
+        x / unit
+    }
+
+    /// Argument `i` as an angle in degrees.
+    angle(self, i: i64) : f64! {
+        part = self.parts[i]
+        if part == "none" && !self.commas { return 0.0 }
+        // `grad` before `rad`, which is its end.
+        for [["deg", 1.0], ["grad", 0.9], ["rad", 57.29577951308232], ["turn", 360.0]] {
+            if ends_with(part, "{it[0]}") {
+                x = css_number(strip_suffix(part, "{it[0]}")) or err { fail err }
+                return turn_hue(x * it[1])
+            }
+        }
+        x = css_number(part) or err { fail err }
+        turn_hue(x)
+    }
+
+    opacity(self) : f64! {
+        x = CssArgs{parts: [self.alpha], commas: self.commas}.value(0, 1.0, 1.0) or err { fail err }
+        clamp(x, 0.0, 1.0)
+    }
+}
+
+css_number(text: str) : f64! {
+    last = byte_at(text, byte_len(text) - 1)
+    ensure text != "" && last >= 48 && last <= 57 && byte_len(text) <= 40 && trim(text) == text else { fail "`{text}` is no number" }
+    x = to_f64(text) or fail "`{text}` is no number"
+    ensure m_is_finite(x) else { fail "`{text}` is no number" }
+    x
+}
+
+css_args(body: str, old_form: bool) : CssArgs! {
+    if old_form && contains(body, ",") {
+        parts = split(body, ",").map(trim(it))
+        ensure len(parts) == 3 || len(parts) == 4 else { fail "three or four values are needed" }
+        // Either all three are percentages or none is; a hue has its own form.
+        if len(parts) == 4 { return CssArgs{parts: parts.take(3), alpha: parts[3], commas: true} }
+        return CssArgs{parts, commas: true}
+    }
+    cut = str_cut(body, "/")
+    alpha = trim(cut.tail)
+    ensure !cut.found || alpha != "" else { fail "no value behind `/`" }
+    CssArgs{parts: fields(cut.head).map("{it}"), alpha: cut.found ? alpha : "1"}
+}
+
+/// The colour of the function `name` with the rest of the text behind its `(`.
+css_function(name: str, rest: str) : Color! {
+    ensure ends_with(rest, ")") else { fail "no `)` at the end" }
+    kind = name == "rgba" ? "rgb" : name == "hsla" ? "hsl" : name
+    args = css_args(strip_suffix(rest, ")"), kind == "rgb" || kind == "hsl") or err { fail err }
+    if kind == "color" {
+        ensure len(args.parts) == 4 else { fail "a colour space and three values are needed" }
+        kind = args.parts[0]
+        ensure kind == "srgb" || kind == "srgb-linear" else { fail "the colour space {kind} is not known" }
+        args.parts = args.parts.skip(1)
+    }
+    ensure len(args.parts) == 3 else { fail "three values are needed" }
+    alpha = args.opacity() or err { fail err }
+    if kind == "hsl" || kind == "hwb" {
+        h = args.angle(0) or err { fail err }
+        ensure !args.commas || (ends_with(args.parts[1], "%") && ends_with(args.parts[2], "%")) else { fail "percentages are needed" }
+        s = args.value(1, 100.0, 1.0) or err { fail err }
+        l = args.value(2, 100.0, 1.0) or err { fail err }
+        s, l = clamp(s, 0.0, 1.0), clamp(l, 0.0, 1.0)
+        if kind == "hsl" { return Hsl{h, s, l, alpha}.to_color() }
+        // Here they are the shares of white and black.
+        if s + l >= 1.0 {
+            grey = s / (s + l)
+            return Color{r: grey, g: grey, b: grey, alpha}
+        }
+        return Hsv{h, s: 1.0 - s / (1.0 - l), v: 1.0 - l, alpha}.to_color()
+    }
+    if kind == "oklch" {
+        l = args.value(0, 1.0, 1.0) or err { fail err }
+        c = args.value(1, 1.0, 0.4) or err { fail err }
+        h = args.angle(2) or err { fail err }
+        return OkLch{l: clamp(l, 0.0, 1.0), c: max(c, 0.0), h, alpha}.to_color()
+    }
+    // How much a number has to be for 1, and what a percentage is of.
+    unit, whole = kind == "rgb" ? 255.0 : 1.0, kind == "oklab" ? 0.4 : 1.0
+    if kind == "rgb" && args.commas {
+        ensure args.parts.all(ends_with(it, "%")) || !args.parts.any(ends_with(it, "%")) else { fail "numbers and percentages are mixed" }
+    }
+    x = args.value(0, unit, 1.0) or err { fail err }
+    y = args.value(1, unit, whole) or err { fail err }
+    z = args.value(2, unit, whole) or err { fail err }
+    when kind {
+        "rgb" => Color{r: x, g: y, b: z, alpha}.clamp()
+        "srgb" => Color{r: x, g: y, b: z, alpha}
+        "srgb-linear" => LinearRgb{r: x, g: y, b: z, alpha}.to_color()
+        "oklab" => OkLab{l: clamp(x, 0.0, 1.0), a: y, b: z, alpha}.to_color()
+        else => fail "no function {name}"
+    }
+}
+
+/// The number of a colour that has a name in CSS, or -1.
+color_number(name: str) : i64 {
+    when name {
+        "aliceblue" => 0xf0f8ff
+        "antiquewhite" => 0xfaebd7
+        "aqua" => 0x00ffff
+        "aquamarine" => 0x7fffd4
+        "azure" => 0xf0ffff
+        "beige" => 0xf5f5dc
+        "bisque" => 0xffe4c4
+        "black" => 0x000000
+        "blanchedalmond" => 0xffebcd
+        "blue" => 0x0000ff
+        "blueviolet" => 0x8a2be2
+        "brown" => 0xa52a2a
+        "burlywood" => 0xdeb887
+        "cadetblue" => 0x5f9ea0
+        "chartreuse" => 0x7fff00
+        "chocolate" => 0xd2691e
+        "coral" => 0xff7f50
+        "cornflowerblue" => 0x6495ed
+        "cornsilk" => 0xfff8dc
+        "crimson" => 0xdc143c
+        "cyan" => 0x00ffff
+        "darkblue" => 0x00008b
+        "darkcyan" => 0x008b8b
+        "darkgoldenrod" => 0xb8860b
+        "darkgray" => 0xa9a9a9
+        "darkgreen" => 0x006400
+        "darkgrey" => 0xa9a9a9
+        "darkkhaki" => 0xbdb76b
+        "darkmagenta" => 0x8b008b
+        "darkolivegreen" => 0x556b2f
+        "darkorange" => 0xff8c00
+        "darkorchid" => 0x9932cc
+        "darkred" => 0x8b0000
+        "darksalmon" => 0xe9967a
+        "darkseagreen" => 0x8fbc8f
+        "darkslateblue" => 0x483d8b
+        "darkslategray" => 0x2f4f4f
+        "darkslategrey" => 0x2f4f4f
+        "darkturquoise" => 0x00ced1
+        "darkviolet" => 0x9400d3
+        "deeppink" => 0xff1493
+        "deepskyblue" => 0x00bfff
+        "dimgray" => 0x696969
+        "dimgrey" => 0x696969
+        "dodgerblue" => 0x1e90ff
+        "firebrick" => 0xb22222
+        "floralwhite" => 0xfffaf0
+        "forestgreen" => 0x228b22
+        "fuchsia" => 0xff00ff
+        "gainsboro" => 0xdcdcdc
+        "ghostwhite" => 0xf8f8ff
+        "gold" => 0xffd700
+        "goldenrod" => 0xdaa520
+        "gray" => 0x808080
+        "green" => 0x008000
+        "greenyellow" => 0xadff2f
+        "grey" => 0x808080
+        "honeydew" => 0xf0fff0
+        "hotpink" => 0xff69b4
+        "indianred" => 0xcd5c5c
+        "indigo" => 0x4b0082
+        "ivory" => 0xfffff0
+        "khaki" => 0xf0e68c
+        "lavender" => 0xe6e6fa
+        "lavenderblush" => 0xfff0f5
+        "lawngreen" => 0x7cfc00
+        "lemonchiffon" => 0xfffacd
+        "lightblue" => 0xadd8e6
+        "lightcoral" => 0xf08080
+        "lightcyan" => 0xe0ffff
+        "lightgoldenrodyellow" => 0xfafad2
+        "lightgray" => 0xd3d3d3
+        "lightgreen" => 0x90ee90
+        "lightgrey" => 0xd3d3d3
+        "lightpink" => 0xffb6c1
+        "lightsalmon" => 0xffa07a
+        "lightseagreen" => 0x20b2aa
+        "lightskyblue" => 0x87cefa
+        "lightslategray" => 0x778899
+        "lightslategrey" => 0x778899
+        "lightsteelblue" => 0xb0c4de
+        "lightyellow" => 0xffffe0
+        "lime" => 0x00ff00
+        "limegreen" => 0x32cd32
+        "linen" => 0xfaf0e6
+        "magenta" => 0xff00ff
+        "maroon" => 0x800000
+        "mediumaquamarine" => 0x66cdaa
+        "mediumblue" => 0x0000cd
+        "mediumorchid" => 0xba55d3
+        "mediumpurple" => 0x9370db
+        "mediumseagreen" => 0x3cb371
+        "mediumslateblue" => 0x7b68ee
+        "mediumspringgreen" => 0x00fa9a
+        "mediumturquoise" => 0x48d1cc
+        "mediumvioletred" => 0xc71585
+        "midnightblue" => 0x191970
+        "mintcream" => 0xf5fffa
+        "mistyrose" => 0xffe4e1
+        "moccasin" => 0xffe4b5
+        "navajowhite" => 0xffdead
+        "navy" => 0x000080
+        "oldlace" => 0xfdf5e6
+        "olive" => 0x808000
+        "olivedrab" => 0x6b8e23
+        "orange" => 0xffa500
+        "orangered" => 0xff4500
+        "orchid" => 0xda70d6
+        "palegoldenrod" => 0xeee8aa
+        "palegreen" => 0x98fb98
+        "paleturquoise" => 0xafeeee
+        "palevioletred" => 0xdb7093
+        "papayawhip" => 0xffefd5
+        "peachpuff" => 0xffdab9
+        "peru" => 0xcd853f
+        "pink" => 0xffc0cb
+        "plum" => 0xdda0dd
+        "powderblue" => 0xb0e0e6
+        "purple" => 0x800080
+        "rebeccapurple" => 0x663399
+        "red" => 0xff0000
+        "rosybrown" => 0xbc8f8f
+        "royalblue" => 0x4169e1
+        "saddlebrown" => 0x8b4513
+        "salmon" => 0xfa8072
+        "sandybrown" => 0xf4a460
+        "seagreen" => 0x2e8b57
+        "seashell" => 0xfff5ee
+        "sienna" => 0xa0522d
+        "silver" => 0xc0c0c0
+        "skyblue" => 0x87ceeb
+        "slateblue" => 0x6a5acd
+        "slategray" => 0x708090
+        "slategrey" => 0x708090
+        "snow" => 0xfffafa
+        "springgreen" => 0x00ff7f
+        "steelblue" => 0x4682b4
+        "tan" => 0xd2b48c
+        "teal" => 0x008080
+        "thistle" => 0xd8bfd8
+        "tomato" => 0xff6347
+        "turquoise" => 0x40e0d0
+        "violet" => 0xee82ee
+        "wheat" => 0xf5deb3
+        "white" => 0xffffff
+        "whitesmoke" => 0xf5f5f5
+        "yellow" => 0xffff00
+        "yellowgreen" => 0x9acd32
+        else => -1
+    }
+}
+
+// --- tests ----------------------------------------------------------------------
+
+near(a: f64, b: f64, by: f64) : bool => abs(a - b) <= by
+
+/// What `text` means, as hex, or the complaint.
+read_hex(text: str) : str {
+    color = Color.parse(text) or err { return "{err}" }
+    color.hex()
+}
+
+test "hex forms" {
+    assert_eq(read_hex("#f80"), "#ff8800")
+    assert_eq(read_hex(" #F808 "), "#ff880088")
+    assert_eq(read_hex("#ff8000"), "#ff8000")
+    assert_eq(read_hex("#FF800000"), "#ff800000")
+    assert_eq(Color.of_number(0x123456).hex(), "#123456")
+    assert_eq(Color.of_number(0x123456).to_number(), 0x123456)
+    for ["#", "#1", "#12", "#12345", "#1234567", "#123456789", "#ggg", "#é1", "ff8000", ""] { #assert_err(Color.parse(it)) }
+}
+
+test "names" {
+    assert_eq(read_hex("RebeccaPurple"), "#663399")
+    assert_eq(read_hex("aliceblue"), "#f0f8ff")
+    assert_eq(read_hex("yellowgreen"), "#9acd32")
+    assert_eq(read_hex("transparent"), "#00000000")
+    #assert_err(Color.parse("purplish"), "color: no colour has this name: purplish")
+    #assert_err(Color.parse("currentcolor"))
+}
+
+test "functions of CSS" {
+    for ["rgb(255 128 0)", "rgb(255,128,0)", "rgba( 255 , 128 , 0 , 1 )", "rgb(100% 50.2% none)", "RGB(300 128 -5 / 1)", "rgb(255 128 0/100%)", "color(srgb 1 0.50196 0)", "color(srgb 100% 50.196% 0)", "hsl(30.118 100% 50%)", "hsl(30.118deg 100 50)", "hsla(-329.882, 100%, 50%, 100%)", "hwb(30.118 0% 0%)", "color(srgb-linear 1 0.21586 0)", "oklch(0.73189 0.1858 52.985)", "oklab(73.189% 0.11186 0.14836)", "oklch(73.189% 46.45% 0.14718turn)"] { assert_eq(read_hex(it), "#ff8000") }
+    assert_eq(read_hex("rgb(1 2 3 / 50%)"), "#01020380")
+    assert_eq(read_hex("rgba(1, 2, 3, .5)"), "#01020380")
+    assert_eq(read_hex("hwb(120 60% 60%)"), "#808080")
+    assert_eq(read_hex("hwb(120 20% 40%)"), "#339933")
+    assert_eq(read_hex("hsl(200grad 100% 50%)"), "#00ffff")
+    assert_eq(read_hex("hsl(3.14159265rad 100% 50%)"), "#00ffff")
+    assert_eq(read_hex("hsl(1e2 none 50%)"), "#808080")
+    wide = Color.parse("color(srgb 1.5 -0.5 0)") or Color{}
+    #assert(wide.r == 1.5 && wide.g == 0.0 - 0.5 && !wide.in_gamut())
+}
+
+test "functions of CSS that are not right" {
+    for ["rgb(1 2)", "rgb(1 2 3 4)", "rgb(1,2)", "rgb(1,2,3,4,5)", "rgb(1, 2 3)", "rgb(1,2,3 / 1)", "rgb(1,2,)", "rgb(1 2 3", "rgb(1 2 3) x", "rgb(1 2 3 /)", "rgb(1 2 3 / 1 / 1)", "rgb(a b c)", "rgb(1% , 2, 3)", "rgb(none, 1, 2)", "rgb(1. 2 3)", "rgb(1e999 2 3)", "rgb(nan 2 3)", "rgb(0x1 2 3)", "rgb(1deg 2 3)", "hsl(1, 2, 3)", "hsl(1% 2% 3%)", "oklch(1, 2, 3)", "hwb(1, 2%, 3%)", "lab(1 2 3)", "color(display-p3 1 1 1)", "color(srgb 1 1)", "(1 2 3)", "rgb()", "rgb (1 2 3)"] { #assert_err(Color.parse(it)) }
+    #assert_err(Color.parse("rgb(1 2)"), "color: three values are needed: rgb(1 2)")
+}
+
+test "conversions agree with known values" {
+    red = Color.rgb(255, 0, 0)
+    lab, lch = red.to_oklab(), red.to_oklch()
+    #assert(near(lab.l, 0.62796, 0.00001) && near(lab.a, 0.22486, 0.00001) && near(lab.b, 0.12585, 0.00001))
+    #assert(near(lch.c, 0.25768, 0.00001) && near(lch.h, 29.234, 0.001))
+    white = Color.white().to_oklab()
+    #assert(near(white.l, 1.0, 0.000000000001) && near(white.a, 0.0, 0.000000000001) && near(white.b, 0.0, 0.000000000001))
+    hsl, hsv = Color.rgb(51, 102, 153).to_hsl(), Color.rgb(51, 102, 153).to_hsv()
+    #assert(near(hsl.h, 210.0, 0.000001) && near(hsl.s, 0.5, 0.000001) && near(hsl.l, 0.4, 0.000001))
+    #assert(near(hsv.h, 210.0, 0.000001) && near(hsv.s, 0.6666667, 0.000001) && near(hsv.v, 0.6, 0.000001))
+    #assert(near(Color.rgb(128, 128, 128).to_linear().g, 0.2158605, 0.000001))
+    grey = Color.rgb(119, 119, 119)
+    #assert(grey.to_hsl().s == 0.0 && grey.to_hsv().h == 0.0 && grey.to_oklch().h == 0.0)
+}
+
+test "text of the other forms" {
+    orange = Color.rgb(255, 128, 0)
+    assert_eq(orange.css(), "rgb(255 128 0)")
+    assert_eq(orange.with_alpha(0.5).css(), "rgb(255 128 0 / 0.5)")
+    assert_eq(orange.to_hsl().css(), "hsl(30.118 100% 50%)")
+    assert_eq(orange.to_oklch().css(), "oklch(0.73189 0.1858 52.985)")
+    assert_eq(orange.with_alpha(0.25).to_oklab().css(), "oklab(0.73189 0.11186 0.14836 / 0.25)")
+    assert_eq(Color.black().to_oklab().css(), "oklab(0 0 0)")
+    assert_eq(Color{r: 2.0, g: 0.0 - 1.0, b: 0.0 / 0.0}.hex(), "#ff0000")
+}
+
+test "contrast as WCAG has it" {
+    #assert(near(Color.black().contrast(Color.white()), 21.0, 0.000000001))
+    #assert(near(Color.of_number(0x777777).contrast(Color.white()), 4.478, 0.001) && near(Color.white().contrast(Color.of_number(0x767676)), 4.542, 0.001))
+    #assert(near(Color.rgb(255, 0, 0).contrast(Color.white()), 3.998, 0.001))
+    assert_eq(Color.of_number(0xffff00).text_color(), Color.black())
+    assert_eq(Color.of_number(0x000080).text_color(), Color.white())
+}
+
+test "one colour over another" {
+    half = Color.rgb(255, 0, 0).with_alpha(0.5)
+    assert_eq(half.over(Color.white()).hex(), "#ff8080")
+    assert_eq(Color.white().over(half), Color.white())
+    assert_eq(Color{alpha: 0.0}.over(Color{alpha: 0.0}).alpha, 0.0)
+    assert_eq(half.over(half).alpha, 0.75)
+}
+
+test "mixing" {
+    red, blue = Color.rgb(255, 0, 0), Color.rgb(0, 0, 255)
+    assert_eq(red.mix(blue, 0.5, MixSpace.Srgb).hex(), "#800080")
+    assert_eq(red.mix(blue, 0.5, MixSpace.Linear).hex(), "#bc00bc")
+    assert_eq(red.mix(blue, 0.5, MixSpace.Hsl).hex(), "#ff00ff")
+    assert_eq(red.mix(blue, 0.5, MixSpace.Hsv).hex(), "#ff00ff")
+    assert_eq(red.mix(blue, 0.5, MixSpace.OkLab).hex(), "#8c53a2")
+    assert_eq(red.mix(blue, 0.5, MixSpace.OkLch).to_gamut().hex()[0..2], "#b")
+    // The hue goes over 0 and not through green, and a grey has none.
+    pink = Hsl{h: 350.0, s: 1.0, l: 0.5}.to_color().mix(Hsl{h: 20.0, s: 1.0, l: 0.5}.to_color(), 0.5, MixSpace.Hsl)
+    #assert(near(pink.to_hsl().h, 5.0, 0.000001))
+    #assert(near(red.mix(Color.white(), 0.5, MixSpace.Hsl).to_hsl().h, 0.0, 0.000001) && near(Color.white().mix(blue, 0.5, MixSpace.OkLch).to_oklch().h, blue.to_oklch().h, 0.000001))
+    // Fading out does not get dark.
+    for [MixSpace.Srgb, MixSpace.Linear, MixSpace.OkLab] { assert_eq(red.mix(Color{alpha: 0.0}, 0.5, it).hex(), "#ff000080") }
+    #assert(red.mix(blue, 0.0 - 1.0, MixSpace.Srgb) == red && red.mix(blue, 2.0, MixSpace.OkLch) == blue)
+    clear = Color{alpha: 0.0}
+    assert_eq(clear.mix(clear, 0.5, MixSpace.OkLab).alpha, 0.0)
+}
+
+test "colours that no screen shows" {
+    vivid = OkLch{l: 0.7, c: 0.4, h: 150.0}.to_color()
+    #assert(!vivid.in_gamut() && vivid.clamp().in_gamut())
+    shown = vivid.to_gamut()
+    kept, cut = shown.to_oklch(), vivid.clamp().to_oklch()
+    #assert(shown.in_gamut() && near(kept.l, 0.7, 0.03) && near(kept.h, 150.0, 5.0) && abs(kept.l - 0.7) < abs(cut.l - 0.7))
+    assert_eq(OkLch{l: 1.2, c: 0.4, h: 1.0}.to_color().to_gamut(), Color.white())
+    assert_eq(OkLch{l: 0.0 - 0.1, c: 0.4, h: 1.0}.to_color().to_gamut(), Color.black())
+    assert_eq(Color.rgb(1, 2, 3).to_gamut(), Color.rgb(1, 2, 3))
+}
+
+test "gradients" {
+    white, black = Color.white(), Color.black()
+    g = Gradient.even([black, white, black], MixSpace.Srgb) or return
+    assert_eq(g.sample(5).map(it.hex()), ["#000000", "#808080", "#ffffff", "#808080", "#000000"])
+    #assert(g.at(0.0 - 1.0) == black && g.at(0.5) == white && g.at(9.0) == black && g.sample(1) == [black] && g.sample(0) == [])
+    edge = Gradient.new([GradientStop{at: 0.0, color: black}, GradientStop{at: 5.0, color: black}, GradientStop{at: 5.0, color: white}], MixSpace.OkLab) or return
+    #assert(edge.at(4.999) == black && edge.at(5.0) == white)
+    one = Gradient.even([white], MixSpace.OkLab) or return
+    assert_eq(one.sample(2), [white, white])
+    #assert_err(Gradient.even([], MixSpace.Srgb), "color: a gradient without colours")
+    #assert_err(Gradient.new([GradientStop{at: 1.0, color: black}, GradientStop{at: 0.0, color: white}], MixSpace.Srgb))
+    #assert_err(Gradient.new([GradientStop{at: 0.0 / 0.0, color: black}], MixSpace.Srgb))
+}
+
+test "colours of a terminal" {
+    assert_eq((Color.terminal(208) or Color{}).hex(), "#ff8700")
+    assert_eq((Color.terminal(244) or Color{}).hex(), "#808080")
+    assert_eq((Color.terminal(9) or Color{}).hex(), "#ff0000")
+    #assert_err(Color.terminal(256))
+    #assert_err(Color.terminal(-1))
+    assert_eq(Color.of_number(0xff8800).to_terminal(), 208)
+    assert_eq(Color.of_number(0x818181).to_terminal(), 244)
+    assert_eq(Color.black().to_terminal(), 16)
+    assert_eq(Color.white().to_terminal(), 231)
+    near_all = TerminalColors.new()
+    for 16..256 {
+        c = Color.terminal(it) or Color{}
+        assert_eq((Color.terminal(near_all.nearest(c)) or Color{}).hex(), c.hex())
+    }
+}

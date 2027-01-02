@@ -1,0 +1,247 @@
+//! Laws for `std.net.smtp`: nothing in a value can become a command, a header or the end of the
+//! message, and whatever the client sends reads back on the server.
+
+/// True when `line` is one protocol line: CRLF at the end and no other CR or LF.
+law_one_line(line: str) : bool {
+    n = host.sys_str_len(line)
+    n >= 2 && line[(n - 2)..n] == SMTP_CRLF && smtp_ctl_free(line[0..(n - 2)])
+}
+
+/// Text from `text` with line ends and dots spread through it.
+law_text(text: str, marks: i64) : str {
+    pieces = ["\r\n", ".", "\n", "\r\n.", "x", "\r", ".\r\n", ""]
+    out = ""
+    for 0..6 { out = out + pieces[(marks >> (3 * it)) & 7] + if it == 2 { text } else { "" } }
+    out
+}
+
+/// `s` with CR, LF and CRLF read as one line end each, written as CRLF.
+law_crlf(s: str) : str {
+    out = ""
+    was_cr = false
+    for 0..host.sys_str_len(s) {
+        c = s[it]
+        if c == "\r" || c == "\n" && !was_cr { out = out + SMTP_CRLF }
+        if c != "\r" && c != "\n" { out = out + c }
+        was_cr = c == "\r"
+    }
+    out
+}
+
+#law("a command is one line with one address, whatever the address holds")
+smtp_commands(a: str, b: str) {
+    addr = a + "@" + b
+    for [smtp_mail_from(addr, 0, false) or "", smtp_rcpt_to(addr) or ""] {
+        #assert((it != "") == smtp_valid_address(addr))
+        if it != "" {
+            #assert(law_one_line(it) && ends_with(it, "<" + addr + ">\r\n"))
+            #assert(host.sys_arr_len(smtp_split(it, " ")) == 2 && find(it, "<") == find_last(it, "<") && find(it, ">") == find_last(it, ">"))
+        }
+    }
+    for ["\r\nRCPT TO:<e@x>", "\nDATA", "\r", " SIZE=1", ">", "<", ",e@x", "\t", host.sys_chr(0)] {
+        #assert(!smtp_valid_address("a" + it + "@x.org") && !smtp_valid_address("a@x.org" + it))
+        #assert((smtp_ehlo("x.org" + it) or "") == "" || it == ",e@x")
+    }
+}
+
+#law("greeting and login lines carry exactly their value")
+smtp_login(user: str, secret: str, domain: str) {
+    e = smtp_ehlo(domain) or ""
+    #assert(e == "" || law_one_line(e) && e == "EHLO " + domain + SMTP_CRLF && find(domain, " ") < 0)
+    line = smtp_auth_plain(user, secret) or ""
+    #assert((line != "") == (user != "" && smtp_ctl_free(user + secret)))
+    ensure line != "" else { return }
+    #assert(law_one_line(line) && starts_with(line, "AUTH PLAIN "))
+    raw = base64_decode_bytes(line[11..(host.sys_str_len(line) - 2)]) or []
+    #assert(raw == [0] + host.sys_str_to_bytes(user) + [0] + host.sys_str_to_bytes(secret))
+    one = smtp_auth_login_line(user)
+    #assert(law_one_line(one) && (base64_decode(one[0..(host.sys_str_len(one) - 2)]) or user + "?") == user)
+}
+
+#law("a message arrives as it was written, with line ends as CRLF")
+smtp_data(text: str, marks: i64) {
+    ensure find(text, host.sys_chr(0)) < 0 else { return }
+    body = law_text(text, marks)
+    p = smtp_data_payload(body) or ""
+    want = law_crlf(body)
+    if want != "" && !ends_with(want, SMTP_CRLF) { want = want + SMTP_CRLF }
+    #assert((smtp_data_unpack(p) or want + "?") == want)
+    // The end mark stands at the end and nowhere before.
+    q = SMTP_CRLF + p
+    #assert(find(q, "\r\n.\r\n") == host.sys_str_len(q) - 5 && smtp_normalize_crlf(p) == p)
+    #assert((smtp_data_unpack(p + p) or "bad") == "bad" && (smtp_data_unpack(p[0..(host.sys_str_len(p) - 1)]) or "bad") == "bad")
+}
+
+#law("dots are added to lines that start with one, and taken off again")
+smtp_dots(text: str, marks: i64) {
+    body = law_text(text, marks)
+    s = smtp_dot_stuff(body)
+    lines = smtp_split(body, SMTP_CRLF)
+    out = smtp_split(s, SMTP_CRLF)
+    #assert(host.sys_arr_len(lines) == host.sys_arr_len(out) && smtp_dot_unstuff(s) == body && smtp_join(lines, SMTP_CRLF) == body)
+    for lines { #assert(out[index] == if starts_with(it, ".") { "." + it } else { it } && out[index] != ".") }
+}
+
+#law("a line is too long above 998 bytes, not characters")
+smtp_line_limit() {
+    for [1, 498, 499, 500, 998] {
+        text = "a\r\n" + repeat("\u{e9}", it)
+        #assert(smtp_longest_line(text) == 2 * it && ((smtp_data_payload(text) or "") != "") == (it <= 499))
+    }
+}
+
+#law("a reply reads back with its code and every line")
+smtp_replies(code: i64, a: str, b: str, c: str) {
+    ensure smtp_ctl_free(a + b + c) else { return }
+    k = 200 + (code & 255)
+    raw = "{k}-" + a + "\r\n{k}-" + b + "\r\n{k} " + c + SMTP_CRLF
+    r = smtp_parse_reply(raw) or SmtpReply.{}
+    #assert(r.code == k && r.lines == [a, b, c] && r.positive() == (k < 300) && r.intermediate() == (k >= 300 && k < 400) && r.transient() == (k >= 400))
+    // Replies that arrive together come apart, and part of one is not one.
+    t = smtp_take_reply(raw + "220 x\r\n")
+    #assert(t.ok && t.reply == raw && t.rest == "220 x\r\n" && smtp_reply_complete(raw))
+    for 0..host.sys_str_len(raw) {
+        cut = raw[0..it]
+        #assert(!smtp_take_reply(cut).ok && !smtp_reply_complete(cut))
+    }
+    #assert((smtp_parse_reply("{k}-" + a + "\r\n{k + 1} " + c + SMTP_CRLF) or SmtpReply.{}).code == 0)
+    #assert((smtp_parse_reply(raw + raw) or SmtpReply.{}).code == 0)
+}
+
+#law("only three digits from 200 to 599 are a reply code")
+smtp_codes(n: i64, text: str) {
+    ensure smtp_ctl_free(text) else { return }
+    k = n & 1023
+    l = smtp_parse_line("{k} " + text)
+    #assert(l.ok == (k >= 200 && k <= 599))
+    if l.ok { #assert(l.code == k && l.text == text && !l.more && smtp_parse_line("{k}-" + text).more && !smtp_parse_line("{k}:" + text).ok) }
+}
+
+#law("a header value decodes to itself and stays inside its header")
+smtp_header(value: str) {
+    h = smtp_encode_header(value) or "bad"
+    if !smtp_ctl_free(value) {
+        #assert(h == "bad")
+        return
+    }
+    #assert(smtp_ascii_only(h))
+    if smtp_ascii_only(value) && find(value, "=?") < 0 {
+        #assert(h == value)
+        return
+    }
+    back = ""
+    for smtp_split(h, "\r\n ") {
+        n = host.sys_str_len(it)
+        #assert(n <= 75 && it[0..10] == "=?UTF-8?B?" && it[(n - 2)..n] == "?=" && smtp_ctl_free(it))
+        back = back + (base64_decode(it[10..(n - 2)]) or "?")
+    }
+    #assert(back == value)
+}
+
+#law("the headers of a message hold what was given, one line each")
+smtp_message_headers(name: str, subject: str, body: str) {
+    ensure smtp_ctl_free(name + subject) else {
+        #assert((smtp_message("x" + name + "x <a@x.org>", ["b@y.org"], subject, body, "d", "i") or "bad") == "bad")
+        return
+    }
+    m = smtp_message(name + " <a@x.org>", [name + "<b@y.org>", "c@y.org"], subject, body, "d", "i") or "bad"
+    cut = find(m, "\r\n\r\n")
+    #assert(cut > 0 && m[(cut + 4)..host.sys_str_len(m)] == law_crlf(body))
+    names = []
+    for smtp_split(m[0..cut], SMTP_CRLF) {
+        // A folded line belongs to the header before it.
+        if it[0] != " " { names = host.sys_arr_push(names, it[0..find(it, ":")]) }
+    }
+    #assert(names == ["Date", "From", "To", "Subject", "Message-ID", "MIME-Version", "Content-Type", "Content-Transfer-Encoding"])
+}
+
+#law("a display name never adds an address")
+smtp_display_name(name: str) {
+    ensure smtp_ctl_free(name) else { return }
+    m = smtp_mailbox(name + " <a@x.org>") or "bad"
+    #assert(ends_with(m, "<a@x.org>") && (smtp_extract_address(m) or "bad") == "a@x.org")
+    // Outside quotes there is no separator and one bracket only.
+    quoted = false
+    skip = false
+    for 0..(host.sys_str_len(m) - 9) {
+        c = m[it]
+        if skip { skip = false } else {
+            if c == "\\" && quoted { skip = true }
+            if c == "\"" { quoted = !quoted }
+            #assert(quoted || c == "\"" || find("<>,;@", c) < 0)
+        }
+    }
+    #assert(!quoted)
+    // What was quoted is read as quoted.
+    if smtp_ascii_only(name) && find(name, "=?") < 0 { #assert((smtp_mailbox(m) or "bad") == m) }
+}
+
+#law("the parts of an address have their greatest lengths")
+smtp_address_length() {
+    for [1, 63, 64, 65, 200] {
+        #assert(smtp_valid_address(repeat("a", it) + "@x.org") == (it <= 64))
+        // Bytes count, not characters.
+        #assert(smtp_valid_address(repeat("\u{e9}", it) + "@x.org") == (it <= 32))
+    }
+    for ["a", "@x.org", "a@", "a@.org", "a@org.", "a@x..org", "a@b@c.org", ""] { #assert(!smtp_valid_address(it)) }
+}
+
+#law("a part cannot end its multipart message early")
+smtp_parts(text: str, html: str, file: str) {
+    ensure find(text + html, "--B-1") < 0 else { return }
+    m = smtp_multipart("a@x.org", ["b@y.org"], "s", text, html, "d", "i", "B-1") or ""
+    #assert(m != "" && host.sys_arr_len(smtp_split(m, "--B-1")) == 4 && ends_with(m, "\r\n--B-1--\r\n"))
+    for ["--B-1", "x--B-1--", "--B-10"] {
+        #assert((smtp_multipart("a@x.org", ["b@y.org"], "s", text + it, html, "d", "i", "B-1") or "") == "")
+        #assert((smtp_multipart("a@x.org", ["b@y.org"], "s", text, html + it, "d", "i", "B-1") or "") == "")
+    }
+    a = smtp_with_attachment("a@x.org", ["b@y.org"], "s", text, "d", "i", "B-1", file, "x/y", host.sys_str_to_bytes(html)) or ""
+    #assert((a != "") == (smtp_ctl_free(file) && find(file, "\"") < 0 && find(file, "\\") < 0))
+    ensure a != "" else { return }
+    p = smtp_split(a, "\r\n--B-1")
+    #assert(host.sys_arr_len(p) == 4)
+    at = find(p[2], "\r\n\r\n")
+    #assert((base64_decode(replace(trim(p[2][(at + 4)..host.sys_str_len(p[2])]), SMTP_CRLF, "")) or html + "?") == html)
+}
+
+#law("a dialogue delivers the message to the recipients the server takes")
+smtp_delivery(body: str, refuse: i64, tls: bool, login: bool) {
+    ensure find(body, host.sys_chr(0)) < 0 else { return }
+    all = ["a@y.org", "b@y.org", "c@y.org"]
+    no = []
+    yes = []
+    for all {
+        if (refuse & (1 << index)) != 0 { no = host.sys_arr_push(no, it) } else { yes = host.sys_arr_push(yes, it) }
+    }
+    server = SmtpMock.{reject: no, offer_tls: tls, user: if login { "u" } else { "" }, secret: "p"}
+    r = smtp_dialogue("me.test", "s@x.org", all, body, tls, if login { "u" } else { "" }, "p", server)
+    // Without TLS the password is not sent, and nothing is.
+    sent = yes != [] && (tls || !login)
+    #assert(r.session.delivered() == sent && r.session.failed() == !sent)
+    #assert(host.sys_arr_len(r.server.inbox) == if sent { 1 } else { 0 })
+    if sent {
+        want = law_crlf(body)
+        if want != "" && !ends_with(want, SMTP_CRLF) { want = want + SMTP_CRLF }
+        #assert(r.server.inbox[0] == want && r.session.accepted == yes && r.session.rejected == no)
+    }
+    if !tls {
+        for r.server.log { #assert(!starts_with(it, "AUTH")) }
+    }
+}
+
+#law("a session that needs TLS sends nothing before it")
+smtp_downgrade(reply: str) {
+    s = SmtpSession.new("me.test", "a@x.org", ["b@y.org"], "secret", true, "u", "p")
+    #assert((@s.on_reply("220 hi\r\n") or "") == "EHLO me.test\r\n")
+    for ["250 hi\r\n", "250-hi\r\n250 AUTH PLAIN\r\n", "250-hi\r\n250 XSTARTTLS\r\n", reply] {
+        t = s
+        got = @t.on_reply(it) or ""
+        #assert(got == "" || got == "STARTTLS\r\n" || got == "HELO me.test\r\n")
+    }
+    #assert((@s.on_reply("250-hi\r\n250 STARTTLS\r\n") or "") == "STARTTLS\r\n")
+    // Text that follows the answer in clear could come from somebody in between.
+    t = s
+    #assert((@t.on_reply("220 go\r\n250 x\r\n") or "bad") == "bad" && t.failed())
+    #assert((@s.on_reply("220 go\r\n") or "bad") == "" && s.wants_upgrade())
+    #assert((@s.tls_established() or "") == "EHLO me.test\r\n" && !smtp_cap_has(s.caps, "STARTTLS"))
+}

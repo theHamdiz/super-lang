@@ -1,0 +1,258 @@
+//! `#replace(function, |args| => …)` in a test: until the test ends, every call of the function runs the closure
+//! instead. When the tests run, a replaced function looks first at a value of its module:
+//!
+//!     state __replaced_0: Fn[str, str!]? = none
+//!     __replace_0(__with_0: Fn[str, str!]) { __replaced_0 = __with_0 }
+//!     fetch(url: str) : str! {
+//!         __with_0 = __replaced_0
+//!         ensure __with_0 == none else { return __with_0(url) }
+//!         …
+//!     }
+//!
+//! and the test calls `__replace_0`. Every test is a process of its own, so nothing has to be undone.
+
+use std.core.str.{contains}
+use decoders.{Moved}
+use program
+use rewrite
+use routes.{Making}
+use token
+use tree
+use walk
+
+/// `#replace(function, closure)`.
+Request = {
+    target: Expr
+    closure: Expr
+}
+
+/// Are these the arguments of `#replace(function, closure)`? A function of that name that runs while the program is
+/// compiled takes no closure.
++is_replacement(args: _) : bool {
+    if len(args) != 2 { return false }
+    when args[1].kind {
+        ExprKind.Lambda { params: _, result: _, body: _ } => true
+        else => type_path(args[0]) != "" && type_path(args[1]) != ""
+    }
+}
+
+/// The program with the closures of its tests in place. `of_tests` are the units whose tests are only checked.
++with_replacements(program: Program, of_tests: _) : Program {
+    if !program.units.any(contains(it.source, "#replace(")) { return program }
+    work = Replacing{program, runs: program.wanted != none}
+    for id in 0..len(program.functions) {
+        entry = program.functions[id]
+        self_made = entry.item
+        if self_made.cases < 0 {
+            if contains(program.units[entry.unit].source, "#replace(") { @work.elsewhere(entry.unit, self_made.body) }
+            continue
+        }
+        when self_made.body {
+            Body.Steps { block } => {
+                self_made.body = Body.Steps(@work.of_test(entry.unit, block, self_made.cases))
+                work.program.functions[id].item.body = self_made.body
+            }
+            else => {}
+        }
+    }
+    for unit in of_tests {
+        for at in 0..len(program.units[unit].tree.items) {
+            when program.units[unit].tree.items[at] {
+                Item.Test { item: case } => {
+                    next = case
+                    next.body = @work.of_test(unit, case.body, case.cases)
+                    work.program.units[unit].tree.items[at] = Item.Test(next)
+                }
+                else => {}
+            }
+        }
+    }
+    work.program
+}
+
+Replacing = {
+    program: Program
+    /// Do the tests run, or are they only checked?
+    runs: bool
+    /// The number of the closure for each function that has one.
+    places: _ = {}
+
+    elsewhere(@self, unit: i64, body: Body) {
+        search = Misplaced{program: self.program, unit}
+        _ = @search.body(body)
+        self.program = search.program
+    }
+
+    of_test(@self, unit: i64, block: Block, params: i64) : Block {
+        found = block
+        found.stmts = block.stmts.take(params)
+        for stmt in block.stmts.skip(params) {
+            asked = request(stmt)
+            search = Misplaced{program: self.program, unit}
+            if asked == none {
+                @found.stmts.push(@search.found_in(stmt))
+                self.program = search.program
+                continue
+            }
+            _ = @search.expr(asked.closure)
+            self.program = search.program
+            next = stmt
+            next.kind = StmtKind.Value(@self.replaced(unit, asked.target, asked.closure, stmt))
+            @found.stmts.push(next)
+        }
+        found
+    }
+
+    /// What stands for the line.
+    replaced(@self, unit: i64, target: Expr, closure: Expr, at: Stmt) : Expr {
+        nothing = Expr{kind: ExprKind.Absent, lo: at.lo, hi: at.hi}
+        id = self.function_of(unit, target, closure)
+        if id < 0 {
+            @self.program.report(unit, target.lo, target.hi, "`#replace` needs a function, as in `#replace(fetch, |url| …)`")
+            return nothing
+        }
+        entry = self.program.functions[id]
+        of_types = entry.item.params.any(it.comptime || it.type.text() == "type")
+        has_types = entry.owner >= 0 && len(self.program.types[entry.owner].generics) > 0
+        if of_types || has_types || len(entry.item.generics) > 0 {
+            name = unmarked(entry.item.name)
+            @self.program.report(unit, target.lo, target.hi, "`{name}` has type parameters, so one closure cannot replace it")
+            return nothing
+        }
+        number = self.places["{id}"] or @self.prepared(id)
+        name = "__replace_{number}"
+        make = Making{lo: at.lo, hi: at.hi, marks: self.program.marks}
+        if entry.unit != unit {
+            name = with_home(name, entry.unit)
+            _ = @self.program.bring(name, unit)
+        }
+        store = @make.of(ExprKind.Name(name))
+        call = @make.of(ExprKind.Call(store, [closure], false))
+        self.program.marks = make.marks
+        call
+    }
+
+    /// The number of the function that `target` names, or -1: of several the one that takes what the closure does.
+    function_of(self, unit: i64, target: Expr, closure: Expr) : i64 {
+        path = type_path(target)
+        if path == "" { return -1 }
+        found = functions_named(self.program.named(unit, path) or self.program.named(unit, path + "()"))
+        words = path.split(".")
+        if len(found) == 0 && len(words) > 1 {
+            when self.program.named(unit, words.take(len(words) - 1).join(".")) {
+                Meaning.Type { id } => { found = self.program.methods_of(id, words.last() or "") }
+                else => {}
+            }
+        }
+        if len(found) == 0 { return -1 }
+        when closure.kind {
+            ExprKind.Lambda { params, result: _, body: _ } => {
+                for found { if len(self.program.functions[it].item.params) == len(params) { return it } }
+            }
+            else => {}
+        }
+        found[0]
+    }
+
+    /// Makes the function `id` look for a closure first. Gives the number of that.
+    prepared(@self, id: i64) : i64 {
+        number = len(self.places)
+        self.places["{id}"] = number
+        entry = self.program.functions[id]
+        item = entry.item
+        make = Making{lo: item.lo, hi: item.hi, marks: self.program.marks}
+        types = item.params.map(it.type)
+        place = @make.place()
+        @types.push(item.result or TypeExpr{kind: TypeKind.Named("_"), lo: place, hi: place})
+        self.program.marks = make.marks
+        slot, with = "__replaced_{number}", "__with_{number}"
+        param = Param{changes: false, comptime: false, name: with, type: @self.closure_type(types, item), lo: place, hi: place}
+        optional = TypeExpr{kind: TypeKind.Optional(@self.closure_type(types, item)), lo: place, hi: place}
+        make.marks = self.program.marks
+        target, answer = @make.of(ExprKind.Name(slot)), @make.of(ExprKind.Name(with))
+        store = @make.block(@make.of(ExprKind.Assign("=", target, answer)))
+        name = "__replace_{number}"
+        setter = Function{exported: false, name, owner: none, params: [param], result: none, body: Body.Steps(store), lo: item.lo, hi: item.hi}
+        self.program.units[entry.unit].scope[name] = Meaning.Functions([len(self.program.functions)])
+        @self.program.functions.push(FunctionEntry{unit: entry.unit, owner: -1, item: setter})
+        self.program.units[entry.unit].scope[slot] = Meaning.Value(len(self.program.values))
+        nothing = @make.of(ExprKind.Absent)
+        @self.program.values.push(ValueEntry{unit: entry.unit, lo: nothing.lo, name: slot, type: optional, value: nothing, is_state: true})
+        if self.runs {
+            // __with_0 = __replaced_0
+            answer = @make.of(ExprKind.Name(slot))
+            bound = Stmt{kind: StmtKind.Bind(Binding{name: with, type: none, value: answer, lo: answer.lo, hi: answer.hi}), lo: answer.lo, hi: answer.hi}
+            // ensure __with_0 == none else { return __with_0(…) }
+            left, right = @make.of(ExprKind.Name(with)), @make.of(ExprKind.Absent)
+            is_none = @make.of(ExprKind.Binary("==", left, right))
+            args = []
+            for item.params { @args.push(@make.of(ExprKind.Name(it.name))) }
+            callee = @make.of(ExprKind.Name(with))
+            call = @make.of(ExprKind.Call(callee, args, false))
+            leaving = Stmt{kind: StmtKind.Return(call), lo: call.lo, hi: call.hi}
+            otherwise = Block{stmts: [leaving], lo: call.lo, hi: call.hi}
+            looked = Stmt{kind: StmtKind.Ensure(is_none, otherwise), lo: is_none.lo, hi: is_none.hi}
+            body = when item.body {
+                Body.Steps { block } => block
+                Body.Value { value } => Block{stmts: [Stmt{kind: StmtKind.Value(value), lo: value.lo, hi: value.hi}], lo: value.lo, hi: value.hi}
+            }
+            body.stmts = [bound, looked] + body.stmts
+            self.program.functions[id].item.body = Body.Steps(body)
+        }
+        self.program.marks = make.marks
+        number
+    }
+
+    /// `Fn[Params…, Result]`, at places of its own.
+    closure_type(@self, types: _, item: Function) : TypeExpr {
+        moved = Moved{offset: self.program.marks + 1, highest: self.program.marks}
+        type = @moved.type(TypeExpr{kind: TypeKind.Apply("Fn", types), lo: item.lo, hi: item.lo})
+        self.program.marks = moved.highest + 1
+        type
+    }
+}
+
+functions_named(meaning: _) : _ {
+    when meaning {
+        Meaning.Functions { ids } => ids
+        else => []
+    }
+}
+
+/// What the line `#replace(function, closure)` asks for.
+request(stmt: Stmt) : Request? {
+    when stmt.kind {
+        StmtKind.Value { value } => replaced_in(value)
+        else => none
+    }
+}
+
+replaced_in(expr: Expr) : Request? {
+    when expr.kind {
+        ExprKind.Call { callee, args, fill: _ } => {
+            when callee.kind {
+                ExprKind.Macro { name, open, input: _ } => {
+                    if unmarked(name) != "replace" || open != "" || !is_replacement(args) { return none }
+                    Request{target: args[0], closure: args[1]}
+                }
+                else => none
+            }
+        }
+        else => none
+    }
+}
+
+/// Finds those that are not lines of a test.
+Misplaced: Rewrite = {
+    program: Program
+    unit: i64
+
+    /// A line of a test that is none itself may have one inside.
+    found_in(@self, stmt: Stmt) : Stmt => @self.within(stmt)
+
+    expr(@self, expr: Expr) : Expr {
+        if replaced_in(expr) == none { return @self.inside(expr) }
+        @self.program.report(self.unit, expr.lo, expr.hi, "`#replace` belongs directly in a `test` block")
+        Expr{kind: ExprKind.Absent, lo: expr.lo, hi: expr.hi}
+    }
+}

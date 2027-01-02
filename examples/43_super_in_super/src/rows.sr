@@ -1,0 +1,294 @@
+//! Which parameters a function does not need as a whole: lists that it only goes to the elements of, and structs of which
+//! it only uses fields. It gets the elements as a row in memory and the fields one by one, without what is around them.
+
+use std.core.str.{byte_len, byte_slice, split, starts_with, to_i64}
+use checker
+use lending.{Lender}
+use tree
+use views
+use walk
+
+/// A function that would need more than this gets its parameters as they are.
+MOST_NEEDS = 12
+
++Rows = {
+    lender: Lender
+    /// The kinds of the parameters that may be taken apart, as `function position`: lists of plain items and structs with
+    /// such lists.
+    kinds: _ = {}
+    /// Parameters that are a number, a `bool` or a flat struct, in the same way.
+    values: _ = {}
+    /// The kinds of the fields of structs, by the number of the type and the name.
+    parts: _ = {}
+    /// The numbers of the flat types.
+    flat: _ = {}
+    /// What functions need of such parameters: arrays of `Need` by position, by function.
+    params: _ = {}
+    /// Those whose result nobody looks at.
+    silent: _ = {}
+    /// Functions that do more with their parameters than is seen here.
+    refused: _ = {}
+    /// What `gives_new` has found, by function.
+    news: _ = {}
+    /// The numbers of items in those lists that are a constant, as an expression in the file of the function.
+    counts: _ = {}
+
+    /// Finds out what the functions with the parameters `params` need of them. It begins with nothing and goes on until
+    /// what they pass on to each other adds nothing more.
+    settle(@self) {
+        for self.refused { @self.params.remove(it) }
+        is_settled = false
+        while !is_settled {
+            is_settled = true
+            for id in self.params.keys() {
+                before = self.params[id]
+                needs = @self.needs_of(to_i64(id) or 0, before)
+                if needs == before { continue }
+                is_settled = false
+                if len(needs) == 0 { @self.params.remove(id) } else { self.params[id] = needs }
+            }
+        }
+        @self.leave_useful()
+    }
+
+    /// Without lists there is nothing to win, but for functions that others call which have some.
+    leave_useful(@self) {
+        waiting = []
+        for id in self.params { if self.params[id].keys().any(has_items(self.params[id][it])) { @waiting.push(id) } }
+        useful = {}
+        while len(waiting) > 0 {
+            id = @waiting.pop() or ""
+            if useful.has(id) { continue }
+            useful[id] = self.params[id]
+            @waiting.extend(@self.passes_on(to_i64(id) or 0))
+        }
+        self.params = useful
+    }
+
+    needs_of(@self, id: i64, before: _) : _ {
+        item = self.lender.program.functions[id].item
+        if holds_function(item.body) { return {} }
+        uses = Uses{given: @self.given(id), needs_result: !self.silent.has("{id}")}
+        @uses.see_body(item.body)
+        needs = {}
+        count = 0
+        for at in before {
+            found = self.needs_in(uses, item.params[to_i64(at) or 0].name, self.kinds["{id} {at}"])
+            if found == none { continue }
+            needs[at] = found
+            count += len(found)
+        }
+        count > MOST_NEEDS ? {} : needs
+    }
+
+    /// The needs of code that does `uses` with the parameter `name` of the kind `kind`, or none if it takes it as a whole.
+    needs_in(self, uses: Uses, name: str, kind: i64) : _ {
+        item = item_in(kind, self.flat)
+        if uses.whole.has(name) || uses.changed.has(name) { return none }
+        if item != UNKNOWN {
+            if uses.leaves(name) { return [] }
+            return uses.is_row(name) ? [Need{path: "", how: items_of(uses, name), kind: item}] : none
+        }
+        if uses.lists.has(name) { return none }
+        found = {}
+        for path in uses.lists.keys() + uses.whole.keys() + uses.changed.keys() {
+            if !starts_with(path, name + ".") { continue }
+            need = self.need_in(uses, name, kind, path) or return none
+            found[need.path] = need
+        }
+        found.keys().map(found[it])
+    }
+
+    need_in(self, uses: Uses, name: str, type: i64, path: str) : Need? {
+        place = name
+        names = split(path, ".")
+        for 1..len(names) {
+            kind = self.parts["{type}"][names[it]] or return none
+            place += "." + names[it]
+            short = byte_slice(place, byte_len(name), byte_len(place))
+            changes = uses.changes_in(place)
+            is_flat = kind >= 0 && self.flat.has("{kind}")
+            if !changes && (is_raw(kind) || is_flat) { return Need{path: short, how: VALUE, kind} }
+            if kind == WHOLE || kind == FRACTION { return Need{path: short, how: PLACE, kind} }
+            if is_raw(kind) || is_flat { return none }
+            item = item_in(kind, self.flat)
+            if item != UNKNOWN && uses.is_row(place) { return Need{path: short, how: items_of(uses, place), kind: item} }
+            is_struct = kind >= 0 && self.parts.has("{kind}")
+            if !is_struct || it == len(names) - 1 { return changes ? none : Need{path: short, how: HELD, kind} }
+            type = kind
+        }
+        none
+    }
+
+    /// The arguments in the function `id` for parameters that are taken apart, by place, with what is needed of them.
+    given(@self, id: i64) : _ {
+        body = self.lender.program.functions[id].item.body
+        if len(self.params) == 0 || self.refused.has("{id}") || holds_function(body) { return {} }
+        self.lender.id = id
+        self.given_in(in_body(body), Given{}).args
+    }
+
+    /// The functions that get them.
+    passes_on(@self, id: i64) : _ {
+        self.lender.id = id
+        self.given_in(in_body(self.lender.program.functions[id].item.body), Given{}).functions.keys()
+    }
+
+    /// The kind of the items if the function `id` gives a list that it has made itself, that nobody else holds and that
+    /// lies in memory as its type says, or `UNKNOWN`.
+    gives_new(@self, id: i64) : i64 {
+        known = self.news["{id}"]
+        if known != none { return known }
+        self.news["{id}"] = UNKNOWN
+        outside = self.lender.id
+        kind = @self.new_in(id, self.lender.program.functions[id].item.body)
+        self.lender.id = outside
+        self.news["{id}"] = kind
+        kind
+    }
+
+    new_in(@self, id: i64, body: Body) : i64 {
+        stmts = when body {
+            Body.Value { value: _ } => []
+            Body.Steps { block } => block.stmts
+        }
+        name = len(stmts) == 0 ? "" : value_of(stmts[len(stmts) - 1])
+        if name == "" || holds_function(body) || in_body(body).any(gives_other(it, name)) { return UNKNOWN }
+        for stmt in stmts {
+            when stmt.kind {
+                StmtKind.Bind { binding } => {
+                    if binding.name != name { continue }
+                    uses = Uses{given: @self.given(id)}
+                    @uses.see_steps(stmts.skip(index + 1))
+                    if !uses.is_row(name) { return UNKNOWN }
+                    @self.note_count(id, body, binding.value)
+                    return item_made(binding.value, small_item(binding.type))
+                }
+                else => {}
+            }
+        }
+        UNKNOWN
+    }
+
+    note_count(@self, id: i64, body: Body, value: Expr) {
+        when value.kind {
+            ExprKind.Repeat { value: _, count } => {
+                uses = Uses{}
+                @uses.see_all(in_body(body))
+                own = uses.changed.keys() + self.lender.program.functions[id].item.params.map(it.name)
+                if !own.any(mentions(count, it) > 0) { self.counts["{id}"] = count }
+            }
+            else => {}
+        }
+    }
+
+    given_in(self, exprs: _, found: Given) : Given {
+        for expr in exprs {
+            when expr.kind {
+                ExprKind.Call { callee, args, fill } => {
+                    if !fill { found = self.given_to(self.lender.function_called(expr, callee), args, found) }
+                }
+                ExprKind.Method { base, name, args } => {
+                    called = self.lender.method_called(expr, base, name)
+                    takes = called < 0 ? 0 : len(self.lender.program.functions[called].item.params)
+                    found = self.given_to(called, takes == len(args) ? args : [base] + args, found)
+                }
+                else => {}
+            }
+            found = self.given_in(parts(expr), found)
+        }
+        found
+    }
+
+    given_to(self, id: i64, args: _, found: Given) : Given {
+        needs = self.params["{id}"] or {}
+        params = id < 0 ? [] : self.lender.program.functions[id].item.params
+        if len(needs) == 0 || len(params) != len(args) || !needs.keys().all(self.is_given(id, args, to_i64(it) or 0)) { return found }
+        for args { if !needs.has("{index}") && disturbs(it) { return found } }
+        for at in needs { found.args[place_key(args[to_i64(at) or 0])] = needs[at] }
+        found.functions["{id}"] = true
+        found
+    }
+
+    /// Is the argument at `at` a variable or a field that nothing else in the call changes or, if this parameter does,
+    /// still looks at while the function runs?
+    is_given(self, id: i64, args: _, at: i64) : bool {
+        params = self.lender.program.functions[id].item.params
+        value = unlent(args[at])
+        name = root(value)
+        if path_of(value) == "" || self.lender.has_demand(args[at]) || self.lender.may_change(name) { return false }
+        for args {
+            other = it
+            if index == at || !params[at].changes && !params[index].changes { continue }
+            if mentions(other, name) > 0 && !self.values.has("{id} {index}") { return false }
+        }
+        true
+    }
+}
+
+/// Arguments with what is needed of them, by place, and the functions that get them.
+Given = {
+    args: _ = {}
+    functions: _ = {}
+}
+
+has_items(needs: _) : bool => needs.any(it.how == ITEMS || it.how == OWN_ITEMS)
+
+items_of(uses: Uses, path: str) : i64 => uses.written.has(path) ? OWN_ITEMS : ITEMS
+
+/// The variable that the statement gives, or nothing.
+value_of(stmt: Stmt) : str {
+    when stmt.kind {
+        StmtKind.Value { value } => variable(value)
+        else => ""
+    }
+}
+
+/// Does it return something else than the variable `name`?
+gives_other(expr: Expr, name: str) : bool {
+    when expr.kind {
+        ExprKind.Unary { op, value } => op == "return" && variable(value) != name || gives_other(value, name)
+        else => parts(expr).any(gives_other(it, name))
+    }
+}
+
+/// The kind of the items of a new list of numbers or bools, as far as it shows.
+item_made(value: Expr, small: i64) : i64 {
+    when value.kind {
+        ExprKind.Repeat { value: of, count: _ } => {
+            kind = when of.kind {
+                ExprKind.Int { value: _ } => WHOLE
+                ExprKind.Float { text: _ } => FRACTION
+                ExprKind.Bool { value: _ } => BOOL
+                else => UNKNOWN
+            }
+            small == UNKNOWN ? kind : widened(small) == kind ? small : UNKNOWN
+        }
+        else => UNKNOWN
+    }
+}
+
+/// The kind of the items if the type is a list of small numbers, as in `[u8]`.
+small_item(type: TypeExpr?) : i64 {
+    if type == none { return UNKNOWN }
+    when type.kind {
+        TypeKind.List { item } => {
+            when item.kind {
+                TypeKind.Named { name } => SMALL[name] or UNKNOWN
+                else => UNKNOWN
+            }
+        }
+        else => UNKNOWN
+    }
+}
+
+/// Is there a function in it that is a value, or a task?
++holds_function(body: Body) : bool => in_body(body).any(is_function_in(it))
+
+is_function_in(expr: Expr) : bool {
+    when expr.kind {
+        ExprKind.Lambda { params: _, result: _, body: _ } => true
+        ExprKind.Spawn { value: _ } => true
+        else => parts(expr).any(is_function_in(it))
+    }
+}

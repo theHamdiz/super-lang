@@ -1,0 +1,209 @@
+//! Laws for `std.game.assets`: pixels written by the plain encoder below read back, whatever the
+//! colour type, bit depth and filters, and damaged files are refused.
+
+use std.core.collections
+use std.core.str
+
+/// `n` in 0 to `top`, excluded.
+law_pick(n: i64, top: i64) : i64 => (n & 65535) % top
+
+law_u32(v: i64) : _ => [v >> 24 & 255, v >> 16 & 255, v >> 8 & 255, v & 255]
+
+law_join(a: _, b: _) : _ {
+    out = a
+    for b { out = arr_push(out, it) }
+    out
+}
+
+/// One chunk: length, name, data and the checksum of name and data.
+law_chunk(name: str, data: _) : _ {
+    body = law_join(au_put_tag([], name), data)
+    law_join(law_join(law_u32(len(data)), body), law_u32(host.sys_crc32_bytes_range(body, 0, len(body))))
+}
+
+/// A PNG file of `rows` (each a filter byte and packed samples), stored without compression in
+/// blocks of `cut` bytes, split over two data chunks; `extra` stands between header and data.
+law_png(w: i64, h: i64, kind: i64, depth: i64, rows: _, extra: _, cut: i64) : _ {
+    out = law_join([137, 80, 78, 71, 13, 10, 26, 10], law_chunk("IHDR", law_join(law_join(law_u32(w), law_u32(h)), [depth, kind, 0, 0, 0])))
+    out = law_join(out, extra)
+    z = [120, 1]
+    at = 0
+    n = len(rows)
+    while at < n {
+        size = n - at < cut ? n - at : cut
+        z = law_join(z, [at + size == n ? 1 : 0, size & 255, size >> 8, 255 - (size & 255), 255 - (size >> 8)])
+        z = law_join(z, rows[at..(at + size)])
+        at += size
+    }
+    z = law_join(z, law_u32(law_adler(rows)))
+    half = len(z) / 2
+    out = law_join(law_join(out, law_chunk("IDAT", z[0..half])), law_chunk("IDAT", z[half..len(z)]))
+    law_join(out, law_chunk("IEND", []))
+}
+
+law_adler(data: _) : i64 {
+    a = 1
+    b = 0
+    for data {
+        a = (a + it) % 65521
+        b = (b + a) % 65521
+    }
+    b * 65536 + a
+}
+
+/// The byte a filter subtracts, by the text of the format: for filter 4 the one of the three
+/// neighbours nearest to left + up - corner.
+law_expect(filter: i64, a: i64, b: i64, c: i64) : i64 {
+    if filter == 0 { return 0 }
+    if filter == 1 { return a }
+    if filter == 2 { return b }
+    if filter == 3 { return (a + b) >> 1 }
+    p = a + b - c
+    best = a
+    for [b, c] { if law_far(p, it) < law_far(p, best) { best = it } }
+    best
+}
+
+law_far(a: i64, b: i64) : i64 => a > b ? a - b : b - a
+
+/// `plain` rows of `stride` bytes with the filter `filters` asks for in front of each.
+law_filter(plain: _, h: i64, stride: i64, step: i64, filters: i64) : _ {
+    out = []
+    for 0..h {
+        y = it
+        filter = (filters >> (y * 3) & 7) % 5
+        out = arr_push(out, filter)
+        for 0..stride {
+            a = if it >= step { plain[y * stride + it - step] } else { 0 }
+            b = if y > 0 { plain[(y - 1) * stride + it] } else { 0 }
+            c = if y > 0 && it >= step { plain[(y - 1) * stride + it - step] } else { 0 }
+            out = arr_push(out, (plain[y * stride + it] - law_expect(filter, a, b, c)) & 255)
+        }
+    }
+    out
+}
+
+/// Bytes that look random, from `seed`.
+law_noise(seed: i64, n: i64) : _ {
+    x = seed & 1073741823
+    out = []
+    for 0..n {
+        x = (x * 1103515245 + 12345) & 2147483647
+        out = arr_push(out, x >> 16 & 255)
+    }
+    out
+}
+
+#law("pixels of 8 bits read back in every colour type, through every filter")
+assets_png_bytes(size: i64, seed: i64, filters: i64, kind: i64) {
+    w = law_pick(size, 5) + 1
+    h = law_pick(size >> 4, 5) + 1
+    k = [0, 2, 4, 6][law_pick(kind, 4)]
+    step = [1, 3, 2, 4][law_pick(kind, 4)]
+    plain = law_noise(seed, w * h * step)
+    rows = law_filter(plain, h, w * step, step, filters)
+    img = assets_decode_png(law_png(w, h, k, 8, rows, [], 40)) or err { panic "{err}" }
+    #assert(img.width == w && img.height == h && img.pixels() == w * h && img.bytes() == 4 * w * h)
+    for 0..(w * h) {
+        s = plain[(it * step)..(it * step + step)]
+        want = if step >= 3 { [s[0], s[1], s[2], step == 4 ? s[3] : 255] } else { [s[0], s[0], s[0], step == 2 ? s[1] : 255] }
+        #assert(img.rgba[(it * 4)..(it * 4 + 4)] == want)
+    }
+}
+
+#law("16-bit samples keep their level, to the nearest of 255")
+assets_png_deep(seed: i64, filters: i64) {
+    plain = law_noise(seed, 3 * 2 * 8)
+    img = assets_decode_png(law_png(3, 2, 6, 16, law_filter(plain, 2, 24, 8, filters), [], 999)) or err { panic "{err}" }
+    for img.rgba {
+        exact = (plain[index * 2] * 256 + plain[index * 2 + 1]) / 257.0
+        #assert(it - exact <= 0.5 && exact - it <= 0.5)
+    }
+}
+
+#law("palette pixels of 1 to 8 bits take colour and alpha from their entry, and unknown entries fail")
+assets_png_palette(seed: i64, size: i64, d: i64, entries: i64, filters: i64) {
+    depth = 1 << (d & 3)
+    w = law_pick(size, 9) + 1
+    n = law_pick(entries, 1 << depth) + 1
+    stride = (w * depth + 7) / 8
+    ids = law_noise(seed, w * 2).map(it % (1 << depth))
+    plain = [0; stride * 2]
+    for ids {
+        x = index % w
+        at = index / w * stride + x * depth / 8
+        plain[at] += it << (8 - depth - x * depth % 8)
+    }
+    colours = law_noise(seed + 1, n * 3)
+    alphas = law_noise(seed + 2, law_pick(entries >> 8, n + 1))
+    extra = law_join(law_chunk("PLTE", colours), law_chunk("tRNS", alphas))
+    file = law_png(w, 2, 3, depth, law_filter(plain, 2, stride, 1, filters), extra, 7)
+    if len(ids.keep(it >= n)) > 0 {
+        #assert_err(assets_decode_png(file))
+        return
+    }
+    img = assets_decode_png(file) or err { panic "{err}" }
+    for ids {
+        o = index * 4
+        #assert(img.rgba[o..(o + 3)] == colours[(it * 3)..(it * 3 + 3)])
+        #assert(img.rgba[o + 3] == if it < len(alphas) { alphas[it] } else { 255 })
+    }
+}
+
+#law("grey of few bits spreads from black to white, and the colour named clear is the only clear one")
+assets_png_grey(seed: i64, d: i64, clear: i64) {
+    depth = 1 << (d & 3)
+    top = (1 << depth) - 1
+    key = law_pick(clear, top + 1)
+    plain = law_noise(seed, 4)
+    img = assets_decode_png(law_png(32 / depth, 1, 0, depth, law_join([0], plain), law_chunk("tRNS", [0, key]), 99)) or err { panic "{err}" }
+    bits = plain[0] << 24 | plain[1] << 16 | plain[2] << 8 | plain[3]
+    for 0..(32 / depth) {
+        v = bits >> (32 - depth * (it + 1)) & top
+        #assert(img.rgba[(it * 4)..(it * 4 + 4)] == [v * (255 / top), v * (255 / top), v * (255 / top), v == key ? 0 : 255])
+    }
+}
+
+#law("a png with one byte changed, or cut short, is refused")
+assets_png_damage(at: i64, by: i64) {
+    file = law_png(2, 2, 2, 8, law_filter(law_noise(by, 12), 2, 6, 3, by), [], 5)
+    i = law_pick(at, len(file))
+    #assert_err(assets_decode_png(arr_set(file, i, (file[i] + 1 + law_pick(by, 255)) & 255)))
+    #assert_err(assets_decode_png(file[0..i]))
+}
+
+#law("sizes, formats and filters the format does not have are refused")
+assets_png_formats(kind: i64, depth: i64, w: i64) {
+    k = law_pick(kind, 9)
+    d = law_pick(depth, 18)
+    // The formats of the published table.
+    known = " 0/1 0/2 0/4 0/8 0/16 2/8 2/16 3/1 3/2 3/4 3/8 4/8 4/16 6/8 6/16 ".contains(" {k}/{d} ")
+    per = if k == 2 { 3 } else if k == 4 { 2 } else if k == 6 { 4 } else { 1 }
+    rows = [0; (per * d + 7) / 8 + 1]
+    pal = law_chunk("PLTE", [7, 8, 9])
+    if known {
+        img = assets_decode_png(law_png(1, 1, k, d, rows, pal, 99)) or err { panic "{err}" }
+        #assert(img.pixels() == 1)
+        #assert_err(assets_decode_png(law_png(1, 1, k, d, arr_set(rows, 0, 5 + law_pick(w, 250)), pal, 99)))
+        #assert_err(assets_decode_png(law_png(1, 1, k, d, arr_push(rows, 0), pal, 99)))
+    } else { #assert_err(assets_decode_png(law_png(1, 1, k, d, rows, pal, 99))) }
+    #assert_err(assets_decode_png(law_png(law_pick(w, 9) * 8192, 1, 0, 8, [0, 0], [], 99)))
+}
+
+#law("the cache finds what was put in, by its path and kind")
+assets_cache_lookup(xs: _, k: i64) {
+    c = AssetCache.new()
+    for xs {
+        c.images = arr_push(c.images, AssetImage{path: "p{it & 7}", width: index})
+        c.sounds = arr_push(c.sounds, AssetSound{path: "s{it & 7}"})
+    }
+    key = k & 7
+    first = -1
+    for xs { if first < 0 && (it & 7) == key { first = index } }
+    #assert(c.find_image("p{key}") == first && c.find_sound("s{key}") == first && c.find_image("s{key}") == -1)
+    // What is there is not read again: there is no such file.
+    if first >= 0 {
+        img = @c.load_png("p{key}") or err { panic "{err}" }
+        #assert(img.width == first && c.hits == 1 && c.misses == 0)
+    }
+}

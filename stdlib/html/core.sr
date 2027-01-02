@@ -1,0 +1,287 @@
+//! std.html -- context-aware XSS-safe HTML templating
+//!
+//! Escaping is the default. Raw HTML only through unsafe_raw (greppable).
+//! Import: use std.html
+//!
+//!   page = html_document("Hi", p([text("Hello")]))
+//!   s = render(page)
+
+use std.core.str
+use std.core.collections
+
++escape_text_entity_amp() : str => "&amp;"
++escape_text_entity_lt() : str => "&lt;"
++escape_text_entity_gt() : str => "&gt;"
++escape_text_entity_quot() : str => "&quot;"
++escape_text_entity_apos() : str => "&#39;"
+
+/// Map one input character to its HTML text entity (or passthrough).
++escape_text_entity(c: str) : str {
+    if c == "&" { return escape_text_entity_amp() }
+    if c == "<" { return escape_text_entity_lt() }
+    if c == ">" { return escape_text_entity_gt() }
+    if c == "\"" { return escape_text_entity_quot() }
+    if c == "'" { return escape_text_entity_apos() }
+    c
+}
+
+/// Append escaped entity for character `c` onto `acc`.
++escape_text_append(acc: str, c: str) : str => acc + escape_text_entity(c)
+
+/// Escape for HTML text nodes (& < > " ').
++escape_text(s: str) : str {
+    out = ""
+    for s { out = escape_text_append(out, it) }
+    out
+}
+
+/// Escape for double-quoted HTML attribute values.
++escape_attr(s: str) : str => escape_text(s)
+
+/// Whether a link to `url` runs or shows content of its own: the schemes `javascript:`, `vbscript:` and
+/// `data:`, except for pictures that cannot hold scripts.
++html_url_blocked(url: str) : bool {
+    // Browsers drop control characters and spaces from a scheme.
+    low = ""
+    for url {
+        cp = host.sys_ord(it)
+        if cp > 32 { low = low + host.sys_chr(cp >= 65 && cp <= 90 ? cp + 32 : cp) }
+        if host.sys_str_len(low) >= 16 { break }
+    }
+    if starts_with(low, "data:image/") { return starts_with(low, "data:image/svg") }
+    starts_with(low, "javascript:") || starts_with(low, "vbscript:") || starts_with(low, "data:")
+}
+
+/// Whether `[at, at + 2)` of `s` is two hex digits.
+html_is_hex2(s: str, at: i64) : bool => at + 2 <= host.sys_str_len(s) && contains(HTML_HEX, to_upper(s[at])) && contains(HTML_HEX, to_upper(s[at + 1]))
+
+/// A whole URL, made safe to stand in an attribute. The characters that give a URL its parts stay, and so
+/// do escapes like `%20`; everything else becomes the escape of its UTF-8 bytes. Fails for schemes that
+/// run code. For one value inside a URL use `url_encode` of `std.sec.encoding`: this keeps `/`, `?` and `&`.
++escape_url(s: str) : str! {
+    ensure !html_url_blocked(s) else {
+        fail "html: URLs that run code are blocked: {s[0..16]}"
+    }
+    escape_url_part(s)
+}
+
+/// Text for the inside of a URL whose scheme is written already. The characters of URLs stay, as in
+/// `escape_url`, but the text itself is not checked for a scheme.
++escape_url_part(s: str) : str {
+    out = ""
+    for s {
+        cp = host.sys_ord(it)
+        plain = (cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)
+        if plain || contains("-._~:/?#[]@!$&()*+,;=", it) || (cp == 37 && html_is_hex2(s, index + 1)) {
+            out = out + it
+        } else {
+            for host.sys_str_to_bytes(it) { out = out + "%" + html_hex2(it) }
+        }
+    }
+    out
+}
+
+/// Escape for JS string literals inside script tags / event handlers, whichever quote they use.
++escape_js(s: str) : str {
+    out = ""
+    for s {
+        c = it
+        cp = host.sys_ord(c)
+        when c {
+            "\\" => out = out + "\\\\"
+            "\"" => out = out + "\\\""
+            "'" => out = out + "\\u0027"
+            // These two end a template literal or start a value inside it.
+            "`" => out = out + "\\u0060"
+            "$" => out = out + "\\u0024"
+            "<" => out = out + "\\u003c"
+            ">" => out = out + "\\u003e"
+            "&" => out = out + "\\u0026"
+            "/" => out = out + "\\/"
+            else => {
+                // The last two end a line in older script engines.
+                if cp < 32 || cp == 0x2028 || cp == 0x2029 {
+                    out = out + "\\u" + html_hex4(cp)
+                } else {
+                    out = out + c
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Escape for CSS string contexts.
++escape_css(s: str) : str {
+    out = ""
+    for s {
+        cp = host.sys_ord(it)
+        ok = (cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) || cp == 45 || cp == 95
+        if ok {
+            out = out + it
+        } else {
+            out = out + "\\" + html_hex6(cp) + " "
+        }
+    }
+    out
+}
+
++HTML_HEX = "0123456789ABCDEF"
+
++html_hex2(v: i64) : str => HTML_HEX[(v / 16) % 16] + HTML_HEX[v % 16]
++html_hex4(v: i64) : str => html_hex2((v / 256) % 256) + html_hex2(v % 256)
++html_hex6(v: i64) : str => html_hex2((v / 65536) % 256) + html_hex4(v % 65536)
+
+/// HTML node kinds. Attributes are flat `[key, value, …]` pairs.
+Html = {
+    Text(s: str)
+    /// Greppable unsafe path -- caller asserts the payload is already trusted.
+    UnsafeRaw(s: str)
+    Elem(tag: str, attrs: _, children: _)
+}
+
+/// Text node (escaped on render).
++text(s: str) : Html => Html.Text(s)
+
+/// Explicit unsafe raw HTML injection (search for `unsafe_raw` / `UnsafeRaw`).
++unsafe_raw(s: str) : Html => Html.UnsafeRaw(s)
+
+/// Element with flat attribute pairs and child list. See `render` for what is left out.
++elem(tag: str, attrs: _, children: _) : Html => Html.Elem(tag, attrs, children)
+
++p(children: _) : Html => elem("p", [], children)
++div(children: _) : Html => elem("div", [], children)
++span(children: _) : Html => elem("span", [], children)
+
++a(href: str, children: _) : Html! {
+    safe = escape_url(href) or err {
+        fail err
+    }
+    elem("a", ["href", safe], children)
+}
+
+/// Elements that have no content and no closing tag.
+HTML_VOID = ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"]
+
+/// Attributes that hold a URL.
++HTML_URL_ATTRS = ["href", "src", "action", "formaction", "poster", "cite", "data", "xlink:href"]
+
+/// Whether `name` is one of `names`.
++html_among(names: _, name: str) : bool {
+    for names { if it == name { return true } }
+    false
+}
+
+/// Whether `name` can stand as the name of an element or attribute without ending it.
+html_name_ok(name: str) : bool {
+    ensure name != "" else { return false }
+    for name {
+        cp = host.sys_ord(it)
+        if cp <= 32 || cp == 127 || contains("<>\"'/=&", it) { return false }
+    }
+    true
+}
+
+/// Render a node tree to an HTML string (XSS-safe by default). An attribute is left out when its name
+/// is malformed or its URL would run code; of an element with a malformed name only the children
+/// are shown. Attributes such as `onclick` and `style` hold code: never give them foreign values.
++render(node: Html) : str {
+    when node {
+        Html.Text { s } => escape_text(s)
+        Html.UnsafeRaw { s } => s
+        Html.Elem { tag, attrs, children } => {
+            inner = ""
+            for children { inner = inner + render(it) }
+            ensure html_name_ok(tag) else { return inner }
+            out = "<" + tag
+            for 0..(host.sys_arr_len(attrs) / 2) {
+                key = "{attrs[it * 2]}"
+                value = "{attrs[it * 2 + 1]}"
+                shown = html_name_ok(key)
+                if html_among(HTML_URL_ATTRS, to_lower(key)) {
+                    value = escape_url(value) or err {
+                        shown = false
+                        ""
+                    }
+                }
+                if shown { out = out + " " + key + "=\"" + escape_attr(value) + "\"" }
+            }
+            if html_among(HTML_VOID, to_lower(tag)) { return out + ">" }
+            out + ">" + inner + "</" + tag + ">"
+        }
+        else => ""
+    }
+}
+
+/// Minimal HTML5 document shell.
++html_document(title: str, body: Html) : str => "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>" + escape_text(title) + "</title></head><body>" + render(body) + "</body></html>"
+
+test "text context escapes angle brackets and ampersands" {
+    assert_eq(escape_text("<script>alert(1)</script>"), "&lt;script&gt;alert(1)&lt;/script&gt;")
+    assert_eq(escape_text("a&b"), "a&amp;b")
+    assert_eq(escape_text("\"q\""), "&quot;q&quot;")
+}
+
+test "attr context escapes quotes" {
+    s = render(elem("div", ["title", "x\" onmouseover=\"alert(1)"], []))
+    // Escaped quotes mean the handler cannot break out of the attribute.
+    #assert(contains(s, "&quot;"))
+    #assert(!(contains(s, "title=\"x\" onmouseover")))
+}
+
+test "url context blocks javascript scheme" {
+    bad = false
+    _ = escape_url("javascript:alert(1)") or err {
+        bad = true
+        ""
+    }
+    #assert(bad)
+    ok = escape_url("https://example.com/a?b=1") or ""
+    assert_eq(ok, "https://example.com/a?b=1")
+}
+
+test "urls keep their parts, escapes and characters" {
+    assert_eq(escape_url("/a%20b?q=1+2&r=c#top") or "", "/a%20b?q=1+2&r=c#top")
+    assert_eq(escape_url("/é 100%") or "", "/%C3%A9%20100%25")
+    for [" javascript:x", "java\tscript:x", "JavaScript:x", "data:application/xhtml+xml,x", "data:image/svg+xml,x"] { #assert_err(escape_url(it)) }
+    assert_eq(escape_url("data:image/png;base64,AA+/=") or "", "data:image/png;base64,AA+/=")
+}
+
+test "render leaves out what could run, and closes no empty elements" {
+    assert_eq(render(elem("br", [], [])), "<br>")
+    assert_eq(render(elem("img", ["src", "/a b.png", "alt", "x"], [])), "<img src=\"/a%20b.png\" alt=\"x\">")
+    assert_eq(render(elem("a", ["HREF", "javascript:x"], [text("t")])), "<a>t</a>")
+    assert_eq(render(elem("p", ["x onclick", "1", "id", "a"], [])), "<p id=\"a\"></p>")
+    assert_eq(render(elem("p><script", [], [text("<t>")])), "&lt;t&gt;")
+    link = a("/a%20b?x=1&y=2#z", [text("t")]) or text("")
+    assert_eq(render(link), "<a href=\"/a%20b?x=1&amp;y=2#z\">t</a>")
+}
+
+test "js context escapes line terminators and tags" {
+    assert_eq(escape_js("a\u{2028}b\n"), "a\\u2028b\\u000A")
+    s = escape_js("</script>")
+    #assert(!(contains(s, "<")))
+    #assert(contains(s, "\\u003c"))
+}
+
+test "a value cannot end or interrupt any kind of script string" {
+    assert_eq(escape_js("a'b`$\{c}"), "a\\u0027b\\u0060\\u0024\{c}")
+    assert_eq(escape_url_part("x&y\" z"), "x&y%22%20z")
+}
+
+test "css context escapes quotes and parens" {
+    s = escape_css("x); background:url(evil)")
+    #assert(!(contains(s, ")")))
+}
+
+test "unsafe_raw is greppable and unescaped" {
+    s = render(unsafe_raw("<b>ok</b>"))
+    assert_eq(s, "<b>ok</b>")
+}
+
+test "document render escapes title" {
+    page = html_document("<hi>", text("body&"))
+    #assert(!(contains(page, "<hi>")))
+    #assert(contains(page, "&lt;hi&gt;"))
+    #assert(contains(page, "body&amp;"))
+}

@@ -1,0 +1,283 @@
+//! Checksums, and what the protocols of the network are made of.
+
+use words.{MASK, between, data_of}
+
+// --- checksums ---
+
+/// The remainder of every byte.
+REMAINDERS = remainders()
+
+remainders() : [i64] {
+    table = []
+    for 0..256 {
+        n = it
+        for 0..8 { n = (n & 1) == 1 ? n >>> 1 ^ 0xEDB8_8320 : n >>> 1 }
+        @table.push(n)
+    }
+    table
+}
+
+checksum(data: _, from: i64, to: i64) : i64 {
+    n = MASK
+    for from..to { n = n >>> 8 ^ REMAINDERS[(n ^ data[it]) & 255] }
+    n ^ MASK
+}
+
++sys_crc32(value: _) : i64 {
+    data = data_of(value)
+    checksum(data, 0, data.len)
+}
+
++sys_crc32_sb(builder: _) : i64 => sys_crc32(host.sys_sb_cstr(builder))
+
++sys_crc32_bytes_range(value: _, from: i64, to: i64) : i64 {
+    data = data_of(value)
+    end = between(to, 0, data.len)
+    checksum(data, between(from, 0, end), end)
+}
+
+// --- bytes ---
+
+/// The data with every byte changed by the four bytes of `key`, one after the other.
++sys_bytes_mask(value: _, key: i64) : _ {
+    data = data_of(value)
+    for 0..data.len { data[it] = data[it] ^ (key >>> 24 - 8 * (it & 3) & 255) }
+    data
+}
+
+/// Bytes as a text, if they are one.
++sys_text_or_bytes(value: _) : _ {
+    if host.__kind(value) != "bytes" { return value }
+    text = host.sys_bytes_to_str(value)
+    data_of(text) == value ? text : value
+}
+
+/// Merges the parts `lo..mid` and `mid..hi` of a list, which are in order. `room` only has to be long enough.
++sys_i64_merge(list: _, room: _, lo: i64, mid: i64, hi: i64) : _ {
+    if lo > mid || mid > hi || hi > list.len || hi > room.len { return list }
+    // What is written never reaches the part `mid..hi` before it is read.
+    first = list[lo..mid]
+    left, right, to = 0, mid, lo
+    while left < mid - lo && right < hi {
+        // Without a branch: which one comes next cannot be guessed.
+        a, b = first[left], list[right]
+        is_first = a <= b
+        list[to] = is_first ? a : b
+        left += is_first ? 1 : 0
+        right += is_first ? 0 : 1
+        to += 1
+    }
+    for left..(mid - lo) { list[to + index] = first[it] }
+    list
+}
+
+is_list(value: _) : bool => host.__kind(value) == "array"
+
+/// A list of nothing but `kind`. The functions below leave a list alone that has only the other kind of number.
+is_all(value: _, kind: str) : bool => is_list(value) && value.all(host.__kind(it) == kind)
+
+whole(value: _) : i64 {
+    kind = host.__kind(value)
+    ["i64", "f64", "bool", "enum"].any(it == kind) ? host.sys_to_int(value) : 0
+}
+
+real(value: _) : f64 => host.__kind(value) == "f64" ? value : host.sys_to_float(whole(value))
+
+/// `list` with the values of `from` at the places in `places`, and `other` where there is none.
+gathered(list: _, from: _, places: _, unlike: str, number: _) : _ {
+    if !is_list(list) || !is_list(places) || is_all(list, unlike) || is_all(places, "f64") { return list }
+    size = is_list(from) && !is_all(from, unlike) ? len(from) : 0
+    for 0..(len(list) < len(places) ? len(list) : len(places)) {
+        at = whole(places[it])
+        list[it] = number(at >= 0 && at < size ? from[at] : 0)
+    }
+    list
+}
+
++sys_i64_gather(list: _, from: _, places: _) : _ => gathered(list, from, places, "f64", whole)
++sys_i64_gather_dense(list: _, from: _, places: _) : _ => gathered(list, from, places, "f64", whole)
++sys_f64_gather(list: _, from: _, places: _) : _ => gathered(list, from, places, "i64", real)
++sys_f64_gather_dense(list: _, from: _, places: _) : _ => gathered(list, from, places, "i64", real)
+
+/// Four bytes as a number, the highest first; 0 where there are fewer.
++sys_be32_get(data: _, at: i64) : i64 {
+    kind = host.__kind(data)
+    if kind != "array" && kind != "bytes" && kind != "range" || at < 0 || at + 4 > len(data) { return 0 }
+    n = 0
+    for host.sys_bytes_slice(host.sys_io_array_to_bytes(data), at, at + 4) { n = n << 8 | it }
+    n
+}
+
++sys_be32_put(data: _, at: i64, n: i64) : _ {
+    if !is_list(data) && host.__kind(data) != "bytes" || is_all(data, "f64") || at < 0 || at + 4 > len(data) { return data }
+    for 0..4 { data[at + it] = n >>> 24 - 8 * it & 255 }
+    data
+}
+
+// Nothing plays or shows this yet, in no implementation.
+
++sys_audio_write(samples: _) : bool => true
++sys_framebuffer_clear() : bool => true
+
+// Other names of the functions for `epoll`.
+
++sys_poll_create() => host.sys_epoll_create()
++sys_poll_close(poll: _) => host.sys_epoll_close(poll)
++sys_poll_ctl(poll: _, change: _, file: _, events: _, mark: _) => host.sys_epoll_ctl(poll, change, file, events, mark)
++sys_poll_wait(poll: _, count: _, time: _) => host.sys_epoll_wait(poll, count, time)
+
+// --- bodies in chunks ---
+
+/// The longest line with a size, and the longest end of a body.
+SIZE_LINE = 1024
+TRAILERS = 8192
+
+LINE_END = "\n"
+BLANK = "\r\n\r\n"
+
+chunks(stage: i64, why: str, body: _, end: i64) : _ => {stage, why, body, end}
+
+no_chunks(stage: i64, why: str) : _ => chunks(stage, why, host.sys_bytes_new(0), 0)
+
+is_hexadecimal(byte: i64) : bool => byte >= 48 && byte <= 57 || (byte | 32) >= 97 && (byte | 32) <= 102
+
+is_space(byte: i64) : bool => byte == 32 || byte == 9
+
+/// The number at the begin of a line `from..to`, or -1. A `;` may stand behind it with more.
+chunk_size(data: _, from: i64, to: i64) : i64 {
+    at, size = from, 0
+    while at < to && is_hexadecimal(data[at]) {
+        byte = data[at]
+        size = size << 4 | (byte < 58 ? byte - 48 : (byte | 32) - 87)
+        at += 1
+    }
+    if at == from || at - from > 15 { return -1 }
+    while at < to && is_space(data[at]) { at += 1 }
+    if at < to && data[at] != 59 { return -1 }
+    for at..to { if data[it] < 32 && data[it] != 9 { return -1 } }
+    size
+}
+
+ends_line(data: _, at: i64) : bool => at + 2 <= data.len && data[at] == 13 && data[at + 1] == 10
+
+/// The body in chunks that begins at `from`. Its `stage` is 0 when it is complete, 1 when more bytes are needed and 2
+/// when it is wrong or longer than `most`; `why` is the answer to a wrong one, and `end` is behind the body.
++sys_http_dechunk(value: _, from: i64, most: i64) : _ {
+    data = data_of(value)
+    at, total = between(from, 0, data.len), 0
+    body = host.sys_bytes_new(0)
+    while true {
+        line = host.sys_bytes_find(host.sys_bytes_slice(data, at, at + SIZE_LINE), LINE_END, 0)
+        if line < 0 { return data.len - at >= SIZE_LINE ? no_chunks(2, "400 chunk size line too long") : no_chunks(1, "") }
+        size = line > 0 && data[at + line - 1] == 13 ? chunk_size(data, at, at + line - 1) : -1
+        if size < 0 { return no_chunks(2, "400 malformed chunk size") }
+        at += line + 1
+        total += size
+        if total > most || total < 0 { return no_chunks(2, "413 request body too large") }
+        if size == 0 { return trailers(data, at, body) }
+        end = at + size
+        if data.len < end + 2 { return no_chunks(1, "") }
+        if !ends_line(data, end) { return no_chunks(2, "400 malformed chunk terminator") }
+        body = host.sys_bytes_concat(body, host.sys_bytes_slice(data, at, end))
+        at = end + 2
+    }
+    no_chunks(1, "")
+}
+
+/// What may stand behind the last chunk is left out.
+trailers(data: _, at: i64, body: _) : _ {
+    if ends_line(data, at) { return chunks(0, "", body, at + 2) }
+    end = host.sys_bytes_find(host.sys_bytes_slice(data, at, at + TRAILERS), BLANK, 0)
+    if end >= 0 { return chunks(0, "", body, at + end + 4) }
+    data.len - at >= TRAILERS ? no_chunks(2, "400 trailers too large") : no_chunks(1, "")
+}
+
+// --- addresses of databases ---
+
+/// What stands before the first `mark`, and what is behind it, or `text` and `rest` if there is none.
+cut(text: str, mark: str, rest: str) : [str] {
+    at = host.sys_byte_find(text, mark, 0)
+    at < 0 ? [text, rest] : [host.sys_byte_slice(text, 0, at), host.sys_byte_slice(text, at + len(mark), host.sys_byte_len(text))]
+}
+
+NO_ESCAPE = "bad %-escape in the connection url"
+
+/// The text without `%40` and the like.
+unescaped(text: str) : str! {
+    data = host.sys_bytes_new(0)
+    n = host.sys_byte_len(text)
+    at = 0
+    while at < n {
+        byte = host.sys_byte_at(text, at)
+        if byte == 37 {
+            digits = host.sys_byte_slice(text, at + 1, at + 3)
+            ensure host.sys_byte_len(digits) == 2 else { fail NO_ESCAPE }
+            // A sign may stand for the first digit.
+            size = chunk_size(data_of(host.sys_byte_at(digits, 0) == 43 ? "0" + digits[1] : digits), 0, 2)
+            ensure size >= 0 && is_hexadecimal(host.sys_byte_at(digits, 1)) else { fail NO_ESCAPE }
+            byte = size
+            at += 2
+        }
+        data = host.sys_bytes_concat(data, [byte])
+        at += 1
+    }
+    found = host.sys_bytes_to_str(data)
+    ensure data_of(found) == data else { fail "the connection url is not UTF-8" }
+    found
+}
+
+port_of(text: str) : i64! {
+    digits = host.sys_byte_at(text, 0) == 43 ? host.sys_byte_slice(text, 1, host.sys_byte_len(text)) : text
+    n = 0
+    for data_of(digits) {
+        ensure it >= 48 && it <= 57 && n < 65536 else { fail "bad port `{text}`" }
+        n = n * 10 + it - 48
+    }
+    ensure n < 65536 && digits != "" else { fail "bad port `{text}`" }
+    n
+}
+
+/// `SCHEME://USER:PASSWORD@HOST:PORT/DB?KEY=VALUE&…` in its parts; `schemes` are those that may stand there.
++sys_db_url(url: str, schemes: str) : _! {
+    names = []
+    rest = schemes
+    while host.sys_byte_find(rest, ",", 0) >= 0 {
+        parts = cut(rest, ",", "")
+        @names.push(parts[0])
+        rest = parts[1]
+    }
+    @names.push(rest)
+    begin = cut(url, "://", "")
+    is_known = host.sys_byte_find(url, "://", 0) >= 0 && names.any(it == begin[0])
+    wanted = names.join(":// or ")
+    ensure is_known else { fail "the url must start with {wanted}://" }
+    query = cut(begin[1], "?", "")
+    place = cut(query[0], "/", "")
+    at = -1
+    for data_of(place[0]) { if it == 64 { at = index } }
+    login = cut(at < 0 ? "" : host.sys_byte_slice(place[0], 0, at), ":", "")
+    address = host.sys_byte_slice(place[0], at + 1, host.sys_byte_len(place[0]))
+    named = cut(address, ":", "")
+    if host.sys_byte_at(address, 0) == 91 {
+        ensure host.sys_byte_find(address, "]", 0) >= 0 else { fail "unclosed `[` in the host" }
+        named = cut(host.sys_byte_slice(address, 1, host.sys_byte_len(address)), "]", "")
+        named[1] = host.sys_byte_at(named[1], 0) == 58 ? host.sys_byte_slice(named[1], 1, host.sys_byte_len(named[1])) : ""
+    }
+    params = {}
+    rest = query[1]
+    while rest != "" {
+        parts = cut(rest, "&", "")
+        rest = parts[1]
+        if parts[0] == "" { continue }
+        pair = cut(parts[0], "=", "")
+        value = unescaped(pair[1]) or err { fail err }
+        params[pair[0]] = value
+    }
+    user = unescaped(login[0]) or err { fail err }
+    password = unescaped(login[1]) or err { fail err }
+    server = unescaped(named[0]) or err { fail err }
+    port = 0
+    if named[1] != "" { port = port_of(named[1]) or err { fail err } }
+    db = unescaped(place[1]) or err { fail err }
+    {scheme: begin[0], user, password, host: server == "" ? "localhost" : server, port, db, params}
+}

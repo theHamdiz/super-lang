@@ -1,0 +1,513 @@
+//! `super lsp`: what editors ask about Super code, over the language server protocol (LSP 3.17).
+//!
+//! Messages are JSON after a header `Content-Length: N`, from the input and to the output.
+
+use std.core.str.{byte_at, byte_len, byte_slice, ends_with, starts_with, strip_prefix, trim}
+use std.fmt.json.{json_encode, json_parse}
+use std.io.stdio.{stdout}
+use std.sys.fs.{fs_exists}
+use std.sys.path.{path_basename, path_normalize, path_stem}
+use agents
+use cards
+use format
+use insight
+use lexer
+use lint
+use offers
+use positions
+use program
+use renaming
+use token
+use tree
+use words
+
+/// What the server can do, as the protocol says it.
+ABILITIES = json_parse(embed "knowledge/editor.json") or err { panic err }
+
+/// The numbers of the kinds in `ABILITIES`, and the bits of what else there is to say about a name.
+NAMESPACE = 0
+ENUM = 3
+INTERFACE = 4
+STRUCT = 5
+TYPE_PARAMETER = 6
+PARAMETER = 7
+VARIABLE = 8
+PROPERTY = 9
+ENUM_MEMBER = 10
+FUNCTION = 12
+METHOD = 13
+MACRO = 14
+COMMENT = 17
+
+DECLARES = 1
+READS_ONLY = 4
+IS_STATIC = 8
+CHANGES = 128
+DOCUMENTS = 256
+IS_EXPORTED = 1024
+
+/// The protocol's number for a request that cannot be met; the editor shows the message.
+CANNOT = -32803
+
++Editor = {
+    /// The texts of open files, by URI.
+    texts: _ = {}
+    /// The folders that the editor has open.
+    folders: [str] = []
+    /// What is known about open files, by URI, until one of them changes.
+    views: _ = {}
+    ended: bool = false
+
+    /// What to answer to a message, if anything.
+    replied(@self, message: str) : str? {
+        request = json_parse(message) or return none
+        method = request["method"] or return none
+        params = request["params"] or {}
+        id = request["id"]
+        when method {
+            "initialize" => {
+                for params["workspaceFolders"] or [] { @self.folders.push(path_in(it["uri"] or "")) }
+                root = params["rootUri"]
+                if root != none { @self.folders.push(path_in(root)) }
+                return reply(id, {capabilities: ABILITIES, serverInfo: {name: "super-lsp", version: LANGUAGE}})
+            }
+            "initialized" | "textDocument/didSave" => { return none }
+            "shutdown" => { return reply(id, none) }
+            "exit" => {
+                self.ended = true
+                return none
+            }
+            else => {}
+        }
+        document = params["textDocument"] or {}
+        uri: str = document["uri"] or ""
+        when method {
+            "textDocument/didOpen" => {
+                @self.set(uri, document["text"] or "")
+                @self.marks(uri)
+            }
+            "textDocument/didChange" => {
+                @self.set(uri, changed(self.texts[uri] or "", params["contentChanges"] or []))
+                @self.marks(uri)
+            }
+            "textDocument/didClose" => {
+                // The editor shows the file of the disk again, without marks.
+                _ = @self.texts.remove(uri)
+                self.views = {}
+                notice(uri, [])
+            }
+            "textDocument/formatting" => reply(id, self.laid_out(uri))
+            "textDocument/hover" => {
+                view = @self.view(uri)
+                reply(id, {contents: {kind: "markdown", value: card_at(view, place_of(view, params))}})
+            }
+            "textDocument/definition" => {
+                view = @self.view(uri)
+                reply(id, self.declaration(view, place_of(view, params)))
+            }
+            "textDocument/references" => reply(id, @self.uses(uri, params))
+            "textDocument/prepareRename" => {
+                view = @self.view(uri)
+                choice = chosen(view, place_of(view, params)) or err { return complaint(id, CANNOT, "{err}") }
+                reply(id, {range: Lines.of(view.source).range(choice.word.lo, choice.word.hi), placeholder: choice.word.text})
+            }
+            "textDocument/rename" => reply(id, @self.renames(uri, params) or err { return complaint(id, CANNOT, "{err}") })
+            "textDocument/inlayHint" => reply(id, type_hints(@self.view(uri)))
+            "textDocument/signatureHelp" => {
+                view = @self.view(uri)
+                reply(id, call_hints(view, place_of(view, params)))
+            }
+            "textDocument/documentSymbol" => reply(id, outline(@self.view(uri)))
+            "textDocument/codeLens" => reply(id, law_lenses(@self.view(uri), uri))
+            "textDocument/completion" => {
+                source = self.texts[uri] or ""
+                at = place_in_text(Lines.of(source), params)
+                path, open = path_in(uri), self.open()
+                current = @self.view(uri)
+                reply(id, offers(source, at, |text| => text == source ? current : insight(path, text, open)))
+            }
+            "textDocument/semanticTokens/full" => reply(id, {data: colours(@self.view(uri))})
+            else => id == none ? none : complaint(id, -32601, "method not found: {method}")
+        }
+    }
+
+    -set(@self, uri: str, text: str) {
+        self.texts[uri] = text
+        self.views = {}
+    }
+
+    /// The texts of open files by path.
+    -open(self) : _ {
+        found = {}
+        for uri in self.texts { found[path_in(uri)] = self.texts[uri] }
+        found
+    }
+
+    -view(@self, uri: str) : Insight {
+        known = self.views[uri]
+        if known != none { return known }
+        made = insight(path_in(uri), self.texts[uri] or "", self.open())
+        self.views[uri] = made
+        made
+    }
+
+    /// The URI under which the editor knows the file, or the usual one.
+    -uri(self, path: str) : str {
+        for uri in self.texts { if path_normalize(path_in(uri)) == path_normalize(path) { return uri } }
+        uri_of(path)
+    }
+
+    /// What is wrong with a file.
+    -marks(@self, uri: str) : str {
+        view = @self.view(uri)
+        lines = Lines.of(view.source)
+        found = []
+        for view.troubles {
+            mark = self.mark(view, lines, it)
+            if !found.contains(mark) { @found.push(mark) }
+        }
+        if len(found) == 0 {
+            for place in view.sights.ignored {
+                lost = "the error of this call is ignored\nhelp: handle it with `or err \{ … }`, or write `_ = …` to ignore it on purpose"
+                @found.push(warning(lines.range(to_number(place), view.sights.ignored[place]), "E0307", lost))
+            }
+            @found.extend(unused(view, lines))
+        }
+        for advice_for(view.source, view.path) {
+            lo = lines.starts[it.line - 1] + it.column - 1
+            number = word_at(view.words, lo)
+            hi = number >= 0 && view.words[number].lo == lo ? view.words[number].hi : lo + 1
+            level = it.level()
+            severity = level == "error" ? 1 : level == "warning" ? 2 : 3
+            @found.push({range: lines.range(lo, hi), severity, source: "super-lint", code: it.id(), message: "{it.message} ({it.name()})"})
+        }
+        notice(uri, found)
+    }
+
+    -mark(self, view: Insight, lines: Lines, trouble: Trouble) : _ {
+        message = unmarked_text(trouble.problem.message)
+        lo, hi = place_in(trouble.problem.lo), place_in(trouble.problem.hi)
+        if trouble.unit == view.unit { return {range: lines.range(lo, hi), severity: 1, source: "super", message} }
+        // The mistake is in a file that this one imports: it is said where that is imported.
+        unit = view.program.units[trouble.unit]
+        from, to = 0, 1
+        for view.program.units[view.unit].imports { if it[1] == trouble.unit { from, to = it[0].lo, it[0].hi } }
+        made = {range: lines.range(from, to), severity: 1, source: "super", message: "in `{path_basename(unit.path)}`: {message}"}
+        if fs_exists(unit.path) {
+            location = {uri: self.uri(unit.path), range: Lines.of(unit.source).range(lo, hi)}
+            made["relatedInformation"] = [{location, message}]
+        }
+        made
+    }
+
+    /// The whole text as `super fmt` writes it, if it does so.
+    -laid_out(self, uri: str) : _ {
+        source: str = self.texts[uri] or ""
+        text = formatted(source) or return []
+        text == source ? [] : [{range: Lines.of(source).range(0, byte_len(source)), newText: text}]
+    }
+
+    -declaration(self, view: Insight, at: i64) : _ {
+        spot = view.spot(view.sense(word_at(view.words, at))) or return none
+        unit = view.program.units[spot.unit]
+        fs_exists(unit.path) || spot.unit == view.unit ? {uri: self.uri(unit.path), range: Lines.of(unit.source).range(spot.lo, spot.hi)} : none
+    }
+
+    -uses(@self, uri: str, params: _) : _ {
+        view = @self.view(uri)
+        choice = chosen(view, place_of(view, params)) or return []
+        context = params["context"] or {}
+        declares = context["includeDeclaration"] or true
+        found = []
+        for file in places_of(view, choice, self.folders, self.open()) {
+            lines = Lines.of(file.source)
+            own = self.uri(file.path)
+            for file.places { if declares || !it.is_declaration { @found.push({uri: own, range: lines.range(it.lo, it.hi)}) } }
+        }
+        found
+    }
+
+    -renames(@self, uri: str, params: _) : _! {
+        view = @self.view(uri)
+        choice = chosen(view, place_of(view, params)) or err { fail err }
+        new: str = params["newName"] or ""
+        found = places_of(view, choice, self.folders, self.open())
+        _ = renamed(choice, found, new, self.open()) or err { fail err }
+        changes = {}
+        for file in found {
+            lines = Lines.of(file.source)
+            changes[self.uri(file.path)] = file.places.map({range: lines.range(it.lo, it.hi), newText: written_at(it, choice.word.text, new)})
+        }
+        {changes}
+    }
+}
+
+notice(uri: str, diagnostics: _) : str => json_encode({jsonrpc: "2.0", method: "textDocument/publishDiagnostics", params: {uri, diagnostics}})
+
+place_in_text(lines: Lines, params: _) : i64 {
+    position = params["position"] or {}
+    lines.at(position["line"] or 0, position["character"] or 0)
+}
+
+place_of(view: Insight, params: _) : i64 => place_in_text(Lines.of(view.source), params)
+
+/// The text after the changes that an editor tells.
+changed(text: str, changes: _) : str {
+    now = text
+    for change in changes {
+        instead: str = change["text"] or continue
+        range = change["range"]
+        if range == none {
+            now = instead
+            continue
+        }
+        lines = Lines.of(now)
+        lo = lines.at(range["start"]["line"] or 0, range["start"]["character"] or 0)
+        hi = lines.at(range["end"]["line"] or 0, range["end"]["character"] or 0)
+        now = byte_slice(now, 0, lo) + instead + byte_slice(now, hi < lo ? lo : hi, byte_len(now))
+    }
+    now
+}
+
+/// Variables and parameters that nothing reads.
+unused(view: Insight, lines: Lines) : _ {
+    read = {}
+    for place in view.uses { if !view.stores.has(place) { read[view.uses[place]] = true } }
+    found = []
+    for key in view.placed {
+        variable = view.sights.variables[key]
+        name, at = variable.name, view.placed[key]
+        if read.has(key) || mark_of(variable.at) != 0 || variable.is_param && !view.of_functions.has(key) || name == "self" || starts_with(name, "_") { continue }
+        // The caller sees what an `@` parameter is set to.
+        if variable.is_param && byte_at(view.source, at - 1) == 64 && view.stores.any(view.uses[it] == key) { continue }
+        noun, code = variable.is_param ? "parameter" : "variable", variable.is_param ? "E0304" : "E0303"
+        hides = !variable.is_param && view.program.units[view.unit].own.has(name)
+        help = hides ? "this is a new variable; `state {name} = …` makes the module's `{name}` changeable" : "prefix it with an underscore: `_{name}`"
+        @found.push(warning(lines.range(at, at + byte_len(name)), code, "unused {noun} '{name}'\nhelp: {help}"))
+    }
+    // Laws and proofs share the imports of the file that they are about.
+    subject_of(view.path) == view.path ? found + unused_imports(view, lines) : found
+}
+
+warning(range: _, code: str, message: str) : _ => {range, severity: 2, source: "super", code, message}
+
+/// Imports that bring nothing the file names.
+unused_imports(view: Insight, lines: Lines) : _ {
+    imports = []
+    for view.module.items {
+        when it {
+            Item.Use { item } => { if !item.exported { @imports.push(item) } }
+            else => {}
+        }
+    }
+    said = {}
+    for word in view.words { if !imports.any(it.lo <= word.lo && word.lo < it.hi) { said[word.text] = true } }
+    found = []
+    for item in imports {
+        is_used = item.names == none
+        ? view.program.units[view.unit].imports.any(it[0].lo == item.lo && brings(view, it[1], said))
+        : (item.names + item.macros).any(|name| => said.has((item.renames.keep(it[0] == name).first() or [name, name])[1]))
+        if is_used || said.has(item.alias or item.path.last() or "") { continue }
+        name = item.alias or item.path.last() or ""
+        message = "unused import '{name}'\nhelp: remove it"
+        @found.push(warning(lines.range(item.lo, item.hi), "E0305", message))
+    }
+    found
+}
+
+/// Does the file name something from that module? One that gives traits to types is always of use.
+brings(view: Insight, unit: i64, said: _) : bool {
+    for view.program.units[unit].tree.items {
+        when it {
+            Item.Extend { item: _ } => { return true }
+            else => {}
+        }
+    }
+    for view.program.units[unit].exports {
+        name = it.ends_with("()") ? byte_slice(it, 0, byte_len(it) - 2) : strip_prefix(strip_prefix(strip_prefix(it, "type "), "trait "), "#")
+        if said.has(name) { return true }
+    }
+    false
+}
+
+// --- a file at a glance ---------------------------------------------------------------------------------------
+
+/// The types of variables that the file does not say.
+type_hints(view: Insight) : _ {
+    lines = Lines.of(view.source)
+    found = []
+    for view.words {
+        type = when view.declared["{it.lo}"] or Sense.Unknown {
+            Sense.Variable { key } => view.sights.variables[key].is_param ? "" : variable_type(view, key)
+            Sense.Value { id } => value_type(view, id)
+            else => ""
+        }
+        if type == "" || it.label { continue }
+        @found.push({position: lines.place(it.hi), label: ": {type}", kind: 1, paddingLeft: false, paddingRight: true})
+    }
+    found
+}
+
+/// The declarations of a file.
+outline(view: Insight) : _ {
+    lines = Lines.of(view.source)
+    found = []
+    for view.module.items {
+        entry = when it {
+            Item.Use { item } => {
+                path = item.path.join(".")
+                shown(item.alias == none ? path : "{path} as {item.alias}", 2, item, item.alias or item.path.last() or "")
+            }
+            Item.Bind { item } => shown(item.name, item.comptime ? 14 : 13, item, item.name)
+            Item.Struct { item } => shown(item.name + params_text(item.generics), 23, item, item.name)
+            Item.Extend { item } => shown("{item.name}: " + item.traits.map(unmarked_text(it)).join(", "), 19, item, item.name)
+            Item.Conditional { item } => shown(item.name, 23, item, item.name)
+            Item.Sum { item } => shown(item.name + params_text(item.generics), 10, item, item.name)
+            Item.Fn { item } => shown(item.name + params_text(item.generics), 12, item, item.name)
+            Item.State { item } => shown(item.name, 13, item, item.name)
+            Item.Test { item } => shown("test {item.name}", 12, item, "")
+            Item.Trait { item } => shown(item.name + params_text(item.generics), 11, item, item.name)
+            Item.Macro { item } => shown("#{item.name}", 12, item, item.name)
+            else => continue
+        }
+        at = find_name(view.source, entry.own, entry.lo)
+        made = {name: entry.name, kind: entry.kind, range: lines.range(entry.lo, entry.hi)}
+        made["selectionRange"] = at < 0 || at >= entry.hi ? made.range : lines.range(at, at + byte_len(entry.own))
+        docs = trim(entry.docs).split("\n").first() or ""
+        if docs != "" { made["detail"] = trim(docs) }
+        @found.push(made)
+    }
+    found
+}
+
+shown(name: str, kind: i64, item: _, own: str) : _ => {name: unmarked_text(name), kind, lo: item.lo, hi: item.hi, docs: item.docs, own}
+
+/// Commands that prove the laws of a file.
+law_lenses(view: Insight, uri: str) : _ {
+    lines = Lines.of(view.source)
+    found = []
+    for view.module.items {
+        item = when it {
+            Item.Fn { item } => item
+            else => continue
+        }
+        if !item.attributes.any(it.name == "law") { continue }
+        place = lines.place(item.lo)
+        @found.push({range: {start: place, end: place}, command: {
+            title: "Verify law `{item.name}`", command: "super.verifyLaw", arguments: [uri, item.name]
+        }})
+    }
+    found
+}
+
+/// The colours of names and comments: five numbers each, as the protocol says.
+colours(view: Insight) : [i64] {
+    lines = Lines.of(view.source)
+    spans: [[i64]] = []
+    for scan(view.source).tokens {
+        if it.kind == Kind.DocOuter || it.kind == Kind.DocInner { @spans.push([it.lo, it.hi, COMMENT, DOCUMENTS]) }
+    }
+    changing = {}
+    for place in view.stores { if view.stores[place] { changing[view.uses[place]] = true } }
+    for place in view.uses {
+        at = to_number(place)
+        if at > 0 && byte_at(view.source, at - 1) == 64 { changing[view.uses[place]] = true }
+    }
+    for view.words {
+        told = colour(view, changing, view.sense(index))
+        if told[0] < 0 { continue }
+        @spans.push([it.lo, it.hi, told[0], told[1] | (view.declared.has("{it.lo}") ? DECLARES : 0)])
+    }
+    data: [i64] = []
+    line, column, end = 0, 0, 0
+    for spans.sorted_by(|a, b| => a[0] < b[0]) {
+        if it[0] < end { continue }
+        end = it[1]
+        // A token stays on its line, so a comment over several becomes several.
+        at = it[0]
+        kind, more = it[2], it[3]
+        for byte_slice(view.source, it[0], it[1]).split("\n") {
+            place = lines.place(at)
+            size = units_in(it, 0, byte_len(ends_with(it, "\r") ? byte_slice(it, 0, byte_len(it) - 1) : it))
+            at += byte_len(it) + 1
+            if size == 0 { continue }
+            @data.extend([place.line - line, place.line == line ? place.character - column : place.character, size, kind, more])
+            line, column = place.line, place.character
+        }
+    }
+    data
+}
+
+to_number(digits: str) : i64 {
+    value = 0
+    for 0..byte_len(digits) { value = value * 10 + byte_at(digits, it) - 48 }
+    value
+}
+
+/// The kind of a name and what else there is to say about it.
+colour(view: Insight, changing: _, sense: Sense) : [i64] {
+    program = view.program
+    exported = |unit, name| => unit == view.unit && ["", "type ", "trait "].any(program.units[unit].exported_own.has(it + name)) ? IS_EXPORTED : 0
+    when sense {
+        Sense.Variable { key } => [view.sights.variables[key].is_param ? PARAMETER : VARIABLE, changing.has(key) ? CHANGES : READS_ONLY]
+        Sense.Functions { ids } => {
+            entry = program.functions[ids[0]]
+            entry.owner >= 0 ? [METHOD, 0] : [FUNCTION, entry.item.exported && entry.unit == view.unit ? IS_EXPORTED : 0]
+        }
+        Sense.Value { id } => {
+            value = program.values[id]
+            value.comptime ? [MACRO, READS_ONLY | IS_STATIC] : [VARIABLE, (value.is_state ? CHANGES : READS_ONLY) | exported(value.unit, value.name)]
+        }
+        Sense.Type { id } => [program.types[id].is_sum ? ENUM : STRUCT, exported(program.types[id].unit, program.types[id].name)]
+        Sense.Conditional { id } => [STRUCT, exported(program.conditionals[id].unit, program.conditionals[id].item.name)]
+        Sense.Trait { id } => [INTERFACE, exported(program.traits[id].unit, program.traits[id].item.name)]
+        Sense.Macro { id: _ } => [MACRO, 0]
+        Sense.Unit { id: _ } => [NAMESPACE, 0]
+        Sense.Field { type: _, at: _ } | Sense.Payload { type: _, case: _, at: _ } | Sense.Member { type: _, at: _ } => [PROPERTY, 0]
+        Sense.Case { type: _, at: _ } => [ENUM_MEMBER, 0]
+        Sense.Promise { of: _, at: _ } => [METHOD, 0]
+        Sense.Parameter { at: _ } => [TYPE_PARAMETER, 0]
+        Sense.Unknown => [-1, 0]
+    }
+}
+
+/// Answers an editor until it says `exit` or is gone.
++serve_editor() : i64 {
+    editor = Editor{}
+    while !editor.ended {
+        message = next_message() or return 0
+        answer = @editor.replied(message) or continue
+        _ = stdout.write_str("Content-Length: {byte_len(answer)}\r\n\r\n{answer}")
+        _ = stdout.flush()
+    }
+    0
+}
+
+ask(method: str, more: _) : str {
+    params = more
+    params["textDocument"] = {uri: "file:///nowhere/a.sr"}
+    json_encode({jsonrpc: "2.0", id: 1, method, params})
+}
+
+test "an editor's session" {
+    editor = Editor{}
+    hello = @editor.replied("\{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":\{}}") or ""
+    #assert(hello.contains("\"hoverProvider\":true"))
+    text = "twice(n: i64) => n * 2\nmain() \{\n    print(\"é𝄞\")\n    /* é𝄞 */ print(twice(3))\n}\n"
+    opened = {jsonrpc: "2.0", method: "textDocument/didOpen", params: {textDocument: {uri: "file:///nowhere/a.sr", text}}}
+    marks = json_parse(@editor.replied(json_encode(opened)) or "") or err { panic err }
+    assert_eq(marks.params.diagnostics, [])
+    edit = {range: {start: {line: 3, character: 26}, end: {line: 3, character: 27}}, text: "\"a\""}
+    marks = json_parse(@editor.replied(ask("textDocument/didChange", {contentChanges: [edit]})) or "") or err { panic err }
+    assert_eq(len(marks.params.diagnostics), 1)
+    assert_eq(marks.params.diagnostics[0].range.start, {line: 3, character: 26})
+    _ = @editor.replied(ask("textDocument/didChange", {contentChanges: [{text}]}))
+    there = json_parse(@editor.replied(ask("textDocument/definition", {position: {line: 3, character: 21}})) or "") or err { panic err }
+    assert_eq(there.result.range, {start: {line: 0, character: 0}, end: {line: 0, character: 5}})
+    found = json_parse(@editor.replied(ask("textDocument/references", {position: {line: 0, character: 1}})) or "") or err { panic err }
+    assert_eq(found.result.map(it.range.start.line), [0, 3])
+    unknown = json_parse(@editor.replied(ask("textDocument/nothing", {})) or "") or err { panic err }
+    assert_eq(unknown.error.code, -32601)
+    assert_eq(@editor.replied("\{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}"), none)
+    #assert(editor.ended)
+}

@@ -1,0 +1,1142 @@
+//! std.diag.model — checking a design by looking at every state it can reach
+//!
+//! Import with:
+//!   use std.diag.model
+//!
+//! A model is a small program about a system: the states it may start in, the actions possible in
+//! a state, and the state that an action leads to. `check` visits every state that can be reached,
+//! breadth first, and tests what was asked for in each:
+//!
+//!   m = Model[Lock, Act].new([Lock{}], |s| => lock_actions(s), |s, a| => lock_step(s, a))
+//!       .invariant("one owner", |s| => s.owners <= 1)
+//!       .can_reach("free again", |s| => s.owners == 0)
+//!   m.check().assert_proved()           // in a test
+//!   print(m.check().text())             // or read what it found
+//!
+//! A verdict says what was established and no more. `Proved`: every reachable state was seen and all
+//! rules hold. `Bounded`: a limit ended the search, and what was seen is fine. `Violated`: here are
+//! the actions that lead to the fault, for a fault of a single state as few as possible.
+//!
+//! States and actions may have any type that `==` compares; a state should hold nothing that does
+//! not matter (a running counter makes every state new). An action that may have two outcomes is
+//! two actions.
+//!
+//! Where a state is too large for all of them to be visited, `walk` takes random paths; each can be
+//! repeated from its seed, and `replay` follows a list of actions.
+//!
+//! `History` is for running code: calls recorded with their start, end and result are linearizable
+//! if some order of them, in which no call moves before one that had ended earlier, gives these
+//! results in a sequential model.
+
+use std.core.collections
+use std.core.str
+use std.math.rand
+
+/// The states that `check` stores unless `limit_states` says otherwise.
++MODEL_MAX_STATES = 1000000
+
+/// Which kind of promise a state or a path broke.
++Fault = {
+    /// A state for which an invariant is false.
+    Invariant
+    /// A state without actions that no `may_end` allows.
+    Deadlock
+    /// A state from which no path leads to the goal of a `can_reach`.
+    Stuck
+    /// A path that goes on for ever, or ends, without the goal of an `eventually` or `leads_to`.
+    Never
+    /// The model has no initial state, so that every rule would hold for nothing.
+    Empty
+}
+
+/// How much a search has looked at.
++SearchStats = {
+    /// Different states. In random walks a state counts each time it is entered.
+    states: i64 = 0
+    /// Actions tried in these states.
+    edges: i64 = 0
+    /// Number of actions to the state farthest from the start.
+    depth: i64 = 0
+
+    /// `12 states, 30 steps, depth 5`.
+    text(self) : str => "{self.states} states, {self.edges} steps, depth {self.depth}"
+}
+
+/// One action of a trace and the state after it.
++TraceStep[S, A] = {
+    action: A
+    state: S
+}
+
+/// A path through a model: a state to start in, and the steps from there.
++Trace[S, A] = {
+    /// None only for a model without initial states.
+    start: S? = none
+    steps: [TraceStep[S, A]] = []
+    /// For a path without end, the number of the state that the last step returns to; otherwise -1.
+    /// The start is number 0, and step `n` leads to number `n + 1`.
+    loop_to: i64 = -1
+
+    /// Number of steps.
+    len(self) : i64 => len(self.steps)
+
+    /// The actions alone, for `Model.replay`.
+    actions(self) : [A] {
+        out: [A] = []
+        for self.steps { @out.push(it.action) }
+        out
+    }
+
+    /// The last state, or `none` for a model without initial states.
+    last(self) : S? {
+        n = len(self.steps)
+        if n == 0 { return self.start }
+        self.steps[n - 1].state
+    }
+
+    /// The same path without the parts that come back to a state it had been in. It starts and ends
+    /// in the same states. A path without end is left as it is.
+    without_detours(self) : Trace[S, A] {
+        start = self.start or return self
+        if self.loop_to >= 0 { return self }
+        place: Dict[S, i64] = Dict[S, i64].new()
+        _ = @place.put(start, 0)
+        steps: [TraceStep[S, A]] = []
+        for self.steps {
+            back = place.get(it.state) or -1
+            if back < 0 {
+                @steps.push(it)
+                _ = @place.put(it.state, len(steps))
+            } else {
+                while len(steps) > back {
+                    gone = @steps.pop() or break
+                    _ = @place.remove(gone.state)
+                }
+            }
+        }
+        Trace[S, A]{start, steps}
+    }
+
+    /// One line for each state, with the action that led to it.
+    text(self) : str {
+        first = self.start or { return "  (no state)\n" }
+        out = str_builder(256)
+        @out.lit("  0. {first}\n")
+        for self.steps { @out.lit("  {index + 1}. {it.action} -> {it.state}\n") }
+        if self.loop_to >= 0 { @out.lit("  and again from {self.loop_to}\n") }
+        @out.finish()
+    }
+}
+
+/// The answer of a search. Only `Proved` speaks about all states.
++Verdict[S, A] = {
+    /// Every reachable state was visited, and every rule holds.
+    Proved(stats: SearchStats)
+    /// No rule was broken in what was visited, which was not everything; `limit` says why.
+    Bounded(stats: SearchStats, limit: str)
+    /// The rule `rule` does not hold, as the trace shows.
+    Violated(stats: SearchStats, fault: Fault, rule: str, trace: Trace[S, A])
+
+    /// Was every reachable state visited, without a fault?
+    proved(self) : bool {
+        when self {
+            Verdict.Proved { stats } => stats.states > 0
+            else => false
+        }
+    }
+
+    /// Was a rule broken?
+    violated(self) : bool {
+        when self {
+            Verdict.Violated { rule } => rule == rule
+            else => false
+        }
+    }
+
+    /// What the search looked at.
+    seen(self) : SearchStats {
+        when self {
+            Verdict.Proved { stats } => stats
+            Verdict.Bounded { stats } => stats
+            Verdict.Violated { stats } => stats
+        }
+    }
+
+    /// The path to the fault, or `none` if no rule was broken.
+    counterexample(self) : Trace[S, A]? {
+        when self {
+            Verdict.Violated { trace } => trace
+            else => none
+        }
+    }
+
+    /// The verdict for a reader, with the trace of a fault.
+    text(self) : str {
+        when self {
+            Verdict.Proved { stats } => "proved: {stats.text()}"
+            Verdict.Bounded { stats, limit } => "bounded by {limit}, no fault in {stats.text()}"
+            Verdict.Violated { stats, fault, rule, trace } => {
+                "violated: {fault_text(fault, rule)} (after {trace.len()} steps; {stats.text()})\n{trace.text()}"
+            }
+        }
+    }
+
+    /// Fail the running test unless this is `Proved`; the message has the trace. True if it is.
+    assert_proved(self) : bool {
+        if !self.proved() { assert_eq(self.text(), "proved") }
+        #assert(self.proved())
+        true
+    }
+}
+
+fault_text(fault: Fault, rule: str) : str {
+    when fault {
+        Fault.Invariant => "invariant \"{rule}\""
+        Fault.Deadlock => "deadlock, no action is possible"
+        Fault.Stuck => "\"{rule}\" can no longer be reached"
+        Fault.Never => "\"{rule}\" never happens"
+        Fault.Empty => "the model has no initial state"
+    }
+}
+
+/// An invariant.
+Rule[S] = {
+    name: str
+    holds: Fn[S, bool]
+}
+
+/// A promise about what happens later.
+Goal[S] = {
+    name: str
+    /// `Fault.Stuck` for a goal that must stay possible, `Fault.Never` for one that must come.
+    fault: Fault
+    /// Only the initial states have to lead to the goal, and not those for which `since` holds.
+    from_start: bool = false
+    since: Fn[S, bool]
+    goal: Fn[S, bool]
+}
+
+/// The visited part of a model. States have numbers in the order in which they were found, the
+/// initial ones first.
+Graph[S, A] = {
+    starts: i64 = 0
+    states: [S] = []
+    /// Of each state that is not initial, the state it was found from and the action, moved down
+    /// by `starts`.
+    parent: [i64] = []
+    via: [A] = []
+    depth: [i64] = []
+    /// Where the successors of a state begin in `next`; one more entry than states at the end.
+    first: [i64] = []
+    next: [i64] = []
+    /// Does a step lead from here to a state that a limit left out?
+    open: [bool] = []
+
+    /// The path on which state `at` was found.
+    path(self, at: i64) : Trace[S, A] {
+        order: [i64] = []
+        while at >= self.starts {
+            @order.push(at)
+            at = self.parent[at - self.starts]
+        }
+        steps: [TraceStep[S, A]] = []
+        for order.reversed() { @steps.push(TraceStep[S, A]{action: self.via[it - self.starts], state: self.states[it]}) }
+        Trace[S, A]{start: self.states[at], steps}
+    }
+
+    /// How many successors state `at` has.
+    out_count(self, at: i64) : i64 => self.first[at + 1] - self.first[at]
+
+    /// Has state `at` no action at all?
+    ends(self, at: i64) : bool => self.out_count(at) == 0 && !self.open[at]
+}
+
+/// Edges sorted by their target: where the sources of a state begin in `from`.
+Back = {
+    first: [i64] = []
+    from: [i64] = []
+
+    of(n: i64, first: [i64], next: [i64]) : Back {
+        start = [0; n + 1]
+        for next { start[it + 1] += 1 }
+        for 0..n { start[it + 1] += start[it] }
+        fill = start.take(n)
+        from = [0; len(next)]
+        for at in 0..n {
+            for edge in first[at]..first[at + 1] {
+                to = next[edge]
+                from[fill[to]] = at
+                fill[to] += 1
+            }
+        }
+        Back{first: start, from}
+    }
+}
+
+/// States, actions and rules. Every method that adds a rule gives a new model.
++Model[S, A] = {
+    -starts: [S]
+    -actions: Fn[S, [A]]
+    -step: Fn[S, A, S]
+    -rules: [Rule[S]] = []
+    -goals: [Goal[S]] = []
+    -end_ok: Fn[S, bool]
+    -max_states: i64 = MODEL_MAX_STATES
+    -max_depth: i64 = -1
+
+    /// A model that starts in one of `starts`. `actions` lists what may happen in a state, and
+    /// `step` gives the state after one of these. A state without actions is a deadlock, see
+    /// `may_end`.
+    new(starts: [S], actions: Fn[S, [A]], step: Fn[S, A, S]) : Model[S, A] {
+        Model[S, A]{starts, actions, step, end_ok: |_s| => false}
+    }
+
+    /// `holds` must be true in every reachable state.
+    invariant(self, name: str, holds: Fn[S, bool]) : Model[S, A] {
+        out = self
+        @out.rules.push(Rule[S]{name, holds})
+        out
+    }
+
+    /// From every reachable state some path must lead to a state for which `goal` holds. This does
+    /// not say that the system takes this path: a client may retry for ever.
+    can_reach(self, name: str, goal: Fn[S, bool]) : Model[S, A] {
+        out = self
+        @out.goals.push(Goal[S]{name, fault: Fault.Stuck, since: |_s| => true, goal})
+        out
+    }
+
+    /// Every path from an initial state must come to a state for which `goal` holds, whatever is
+    /// chosen on the way. A path that goes round in a circle for ever breaks this, also if another
+    /// action would be possible all the time: the checker does not assume that choices are fair.
+    eventually(self, name: str, goal: Fn[S, bool]) : Model[S, A] {
+        out = self
+        @out.goals.push(Goal[S]{name, fault: Fault.Never, from_start: true, since: |_s| => true, goal})
+        out
+    }
+
+    /// Whenever `since` holds, every path from there must come to a state for which `goal` holds,
+    /// as in `eventually`. A state for which both hold is fine.
+    leads_to(self, name: str, since: Fn[S, bool], goal: Fn[S, bool]) : Model[S, A] {
+        out = self
+        @out.goals.push(Goal[S]{name, fault: Fault.Never, since, goal})
+        out
+    }
+
+    /// States for which `done` holds may have no actions; any other state without is a deadlock.
+    may_end(self, done: Fn[S, bool]) : Model[S, A] {
+        out = self
+        out.end_ok = done
+        out
+    }
+
+    /// Store at most `count` states, at least one. A search that finds more gives `Bounded`.
+    limit_states(self, count: i64) : Model[S, A] {
+        out = self
+        out.max_states = count < 1 ? 1 : count
+        out
+    }
+
+    /// Go at most `steps` actions away from the start. A search that would find a new state farther
+    /// out gives `Bounded`. Below 0 there is no such limit.
+    limit_depth(self, steps: i64) : Model[S, A] {
+        out = self
+        out.max_depth = steps
+        out
+    }
+
+    /// Visit every reachable state, breadth first, within the limits. Takes memory for each state.
+    ///
+    /// The trace to a broken invariant, a deadlock or a state that is stuck is one of the shortest.
+    /// The one that never comes to its goal has the shortest way to where it begins, and then goes
+    /// on to an end or a circle that need not be the nearest.
+    check(self) : Verdict[S, A] {
+        if len(self.starts) == 0 { return no_start[S, A]() }
+        actions, step, end_ok = self.actions, self.step, self.end_ok
+        // A variable of its own for each part, so that a push works in place.
+        ids: Dict[S, i64] = Dict[S, i64].new()
+        states: [S] = []
+        parent: [i64] = []
+        via: [A] = []
+        depth: [i64] = []
+        first: [i64] = []
+        next: [i64] = []
+        open: [bool] = []
+        edges = 0
+        limit = ""
+        for s in self.starts {
+            continue if ids.has(s)
+            if len(states) >= self.max_states {
+                limit = state_limit(self.max_states)
+                break
+            }
+            _ = @ids.put(s, len(states))
+            @states.push(s)
+            @depth.push(0)
+        }
+        starts = len(states)
+        at = 0
+        while at < len(states) {
+            s = states[at]
+            broken = self.broken_rule(s)
+            choices = actions(s)
+            if broken != "" || len(choices) == 0 && !end_ok(s) {
+                stats = SearchStats{states: len(states), edges, depth: depth[len(depth) - 1]}
+                trace = Graph[S, A]{starts, states, parent, via}.path(at)
+                fault = broken != "" ? Fault.Invariant : Fault.Deadlock
+                return Verdict[S, A].Violated(stats, fault, broken, trace)
+            }
+            @first.push(len(next))
+            missing = false
+            for a in choices {
+                edges += 1
+                t = step(s, a)
+                to = ids.get(t) or -1
+                if to < 0 {
+                    full = len(states) >= self.max_states
+                    if full || depth[at] == self.max_depth {
+                        limit = full ? state_limit(self.max_states) : "a depth of {self.max_depth}"
+                        missing = true
+                        continue
+                    }
+                    to = len(states)
+                    _ = @ids.put(t, to)
+                    @states.push(t)
+                    @parent.push(at)
+                    @via.push(a)
+                    @depth.push(depth[at] + 1)
+                }
+                @next.push(to)
+            }
+            @open.push(missing)
+            at += 1
+        }
+        @first.push(len(next))
+        stats = SearchStats{states: len(states), edges, depth: depth[len(depth) - 1]}
+        if len(self.goals) > 0 {
+            graph = Graph[S, A]{starts, states, parent, via, depth, first, next, open}
+            back = Back.of(len(states), first, next)
+            for goal in self.goals {
+                bad = goal.fault == Fault.Stuck ? stuck_state[S, A](goal, graph, back) : self.endless(goal, graph, back)
+                trace = bad or continue
+                return Verdict[S, A].Violated(stats, goal.fault, goal.name, trace)
+            }
+        }
+        if limit != "" { return Verdict[S, A].Bounded(stats, limit) }
+        Verdict[S, A].Proved(stats)
+    }
+
+    /// The name of the first invariant that `s` breaks, or "".
+    -broken_rule(self, s: S) : str {
+        for self.rules {
+            holds = it.holds
+            if !holds(s) { return it.name == "" ? "unnamed" : it.name }
+        }
+        ""
+    }
+
+    /// A path on which the goal never comes, or `none`. Only steps that were seen count, so that
+    /// this is a fault also when a limit left out others.
+    -endless(self, goal: Goal[S], graph: Graph[S, A], back: Back) : Trace[S, A]? {
+        n = len(graph.states)
+        reached, since = goal.goal, goal.since
+        // What is left at the end can avoid the goal for ever: all others are taken out once they
+        // have no way to a state that is left.
+        left = [true; n]
+        ways = [0; n]
+        out: [i64] = []
+        for at in 0..n {
+            ways[at] = graph.out_count(at)
+            if reached(graph.states[at]) || ways[at] == 0 && graph.open[at] {
+                left[at] = false
+                @out.push(at)
+            }
+        }
+        head = 0
+        while head < len(out) {
+            gone = out[head]
+            head += 1
+            for edge in back.first[gone]..back.first[gone + 1] {
+                source = back.from[edge]
+                ways[source] -= 1
+                if left[source] && ways[source] == 0 {
+                    left[source] = false
+                    @out.push(source)
+                }
+            }
+        }
+        begins = goal.from_start ? graph.starts : n
+        for at in 0..begins {
+            if left[at] && since(graph.states[at]) { return self.follow(at, graph, left) }
+        }
+        none
+    }
+
+    /// The path to state `at`, and on from there through states that are `left` until one has no
+    /// action or comes again.
+    -follow(self, at: i64, graph: Graph[S, A], left: [bool]) : Trace[S, A] {
+        trace = graph.path(at)
+        actions, step = self.actions, self.step
+        place: Dict[i64, i64] = Dict[i64, i64].new()
+        while true {
+            _ = @place.put(at, len(trace.steps))
+            to = -1
+            for edge in graph.first[at]..graph.first[at + 1] {
+                if to < 0 && left[graph.next[edge]] { to = graph.next[edge] }
+            }
+            if to < 0 { return trace }
+            state = graph.states[to]
+            for a in actions(graph.states[at]) {
+                if step(graph.states[at], a) == state {
+                    @trace.steps.push(TraceStep[S, A]{action: a, state})
+                    break
+                }
+            }
+            seen = place.get(to) or -1
+            if seen >= 0 {
+                trace.loop_to = seen
+                return trace
+            }
+            at = to
+        }
+        trace
+    }
+
+    /// Take `walks` random paths of at most `steps` actions and test invariants and deadlocks on
+    /// them, for models with too many states for `check`. The result is `Bounded` or `Violated`,
+    /// never `Proved`, and says nothing about the rules on what happens later. Walk `n` depends on
+    /// `seed` and `n` alone, and `random_walk(seed, n, steps)` repeats it. The trace of a fault has
+    /// no detours that come back to the same state, but need not be the shortest.
+    walk(self, seed: i64, walks: i64, steps: i64) : Verdict[S, A] {
+        if len(self.starts) == 0 { return no_start[S, A]() }
+        stats = SearchStats{}
+        for n in 0..walks {
+            trace = self.random_walk(seed, n, steps)
+            stats.states += trace.len() + 1
+            stats.edges += trace.len()
+            if trace.len() > stats.depth { stats.depth = trace.len() }
+            verdict = self.judge(trace.without_detours(), stats) or continue
+            return verdict
+        }
+        Verdict[S, A].Bounded(stats, "{walks} random walks of up to {steps} steps from seed {seed}")
+    }
+
+    /// Random walk number `n` from `seed`: it stops after `steps` actions, in a state without
+    /// actions, or in one that breaks an invariant.
+    random_walk(self, seed: i64, n: i64, steps: i64) : Trace[S, A] {
+        if len(self.starts) == 0 { return Trace[S, A]{} }
+        actions, step = self.actions, self.step
+        rng = Philox4x32.with_stream(seed, n)
+        s = self.starts[@rng.range(0, len(self.starts))]
+        trace = Trace[S, A]{start: s}
+        for 0..steps {
+            break if self.broken_rule(s) != ""
+            choices = actions(s)
+            break if len(choices) == 0
+            a = choices[@rng.range(0, len(choices))]
+            s = step(s, a)
+            @trace.steps.push(TraceStep[S, A]{action: a, state: s})
+        }
+        trace
+    }
+
+    /// Follow `path` from the initial state number `start`, for example the actions of a recorded
+    /// trace after the model was changed. `Bounded` if no invariant is broken on the way and the
+    /// last state is no deadlock. Fails if there is no such state, or if an action is not possible
+    /// where its turn comes.
+    replay(self, start: i64, path: [A]) : Verdict[S, A]! {
+        ensure start >= 0 && start < len(self.starts) else { fail "model: no initial state {start}" }
+        actions, step = self.actions, self.step
+        s = self.starts[start]
+        trace = Trace[S, A]{start: s}
+        for a in path {
+            break if self.broken_rule(s) != ""
+            ensure actions(s).contains(a) else { fail "model: step {index + 1}, {a}, is not possible in {s}" }
+            s = step(s, a)
+            @trace.steps.push(TraceStep[S, A]{action: a, state: s})
+        }
+        stats = SearchStats{states: trace.len() + 1, edges: trace.len(), depth: trace.len()}
+        self.judge(trace, stats) or Verdict[S, A].Bounded(stats, "one given path")
+    }
+
+    /// The verdict on the last state of `trace` if it breaks an invariant or is a deadlock.
+    -judge(self, trace: Trace[S, A], stats: SearchStats) : Verdict[S, A]? {
+        s = trace.last() or return none
+        broken = self.broken_rule(s)
+        if broken != "" { return Verdict[S, A].Violated(stats, Fault.Invariant, broken, trace) }
+        actions, end_ok = self.actions, self.end_ok
+        if len(actions(s)) == 0 && !end_ok(s) { return Verdict[S, A].Violated(stats, Fault.Deadlock, "", trace) }
+        none
+    }
+}
+
+state_limit(count: i64) : str => "a limit of {count} states"
+
+no_start[S, A]() : Verdict[S, A] => Verdict[S, A].Violated(SearchStats{}, Fault.Empty, "", Trace[S, A]{})
+
+/// The path to the nearest state from which the goal cannot be reached, or `none`. A state that a
+/// limit cut off counts as leading there, since nobody has looked.
+stuck_state[S, A](goal: Goal[S], graph: Graph[S, A], back: Back) : Trace[S, A]? {
+    n = len(graph.states)
+    reached = goal.goal
+    fine = [false; n]
+    todo: [i64] = []
+    for at in 0..n {
+        if graph.open[at] || reached(graph.states[at]) {
+            fine[at] = true
+            @todo.push(at)
+        }
+    }
+    while len(todo) > 0 {
+        at = @todo.pop() or break
+        for edge in back.first[at]..back.first[at + 1] {
+            source = back.from[edge]
+            if !fine[source] {
+                fine[source] = true
+                @todo.push(source)
+            }
+        }
+    }
+    at = fine.index_of(false)
+    if at < 0 { return none }
+    graph.path(at)
+}
+
+// --- linearizability ----------------------------------------------------------------
+
+/// One call of a recorded history. The times only have to be in the order in which things
+/// happened, on one clock.
++HistoryCall[O, R] = {
+    /// Who made the call. A client has one call at a time.
+    client: i64 = 0
+    op: O
+    /// What the call gave, or `none` while there is no answer.
+    result: R? = none
+    start: i64 = 0
+    /// When the answer came, or -1 while there is none. Such a call may have had its effect or not.
+    end: i64 = -1
+}
+
+/// What an operation does to the state of a sequential model.
++Outcome[S, R] = {
+    state: S
+    result: R
+}
+
+/// The answer of `History.check`.
++Linear = {
+    /// The calls can be put in this order, given by their numbers. Calls without an answer that
+    /// need not have happened are left out.
+    Yes(order: [i64])
+    /// No order explains the results. `order` is one of the longest that begin well; `stuck` are
+    /// the calls of which one had to come next.
+    No(order: [i64], stuck: [i64])
+    /// The search ended after this many steps without an answer.
+    Unknown(steps: i64)
+
+    /// Was an order found?
+    ok(self) : bool {
+        when self {
+            Linear.Yes { order } => len(order) >= 0
+            else => false
+        }
+    }
+}
+
+/// Calls of concurrent clients, to be tested against a sequential model:
+///
+///   h = History[i64, Op, i64].new(0, |s, op| => register(s, op))
+///   a = @h.begin(1, Op.Write(5))
+///   b = @h.begin(2, Op.Read)
+///   @h.end(b, 5)
+///   @h.end(a, 0)
+///   h.check().ok()
+///
+/// `begin` and `end` number the events in the order in which they are recorded. Tasks that cannot
+/// share a history send their calls with times of one clock through a channel to one that calls `add`.
++History[S, O, R] = {
+    /// The calls, in the order in which they were recorded.
+    calls: [HistoryCall[O, R]] = []
+    -clock: i64 = 0
+    -start: S
+    -apply: Fn[S, O, Outcome[S, R]]
+
+    /// An empty history with its sequential model: the state at the beginning, and what an
+    /// operation gives and leaves behind when nothing else runs.
+    new(start: S, apply: Fn[S, O, Outcome[S, R]]) : History[S, O, R] => .{start, apply}
+
+    /// `client` calls `op` now. Gives the number of the call.
+    begin(@self, client: i64, op: O) : i64 {
+        self.clock += 1
+        @self.calls.push(HistoryCall[O, R]{client, op, start: self.clock})
+        len(self.calls) - 1
+    }
+
+    /// Call number `call` gave `result` now. False if there is no such call or it had ended.
+    end(@self, call: i64, result: R) : bool {
+        ensure call >= 0 && call < len(self.calls) && self.calls[call].end < 0 else { return false }
+        self.clock += 1
+        self.calls[call].result = result
+        self.calls[call].end = self.clock
+        true
+    }
+
+    /// Add a call with its own times. Fails for one that ends before it starts, has a time below
+    /// zero, or has an end without a result or the other way round.
+    add(@self, call: HistoryCall[O, R]) : i64! {
+        ensure call.start >= 0 && (call.end >= call.start || call.end == -1) else { fail "model: a call ends before it starts" }
+        ensure (call.end >= 0) == (call.result != none) else { fail "model: a call has either both an end and a result, or neither" }
+        if call.start > self.clock { self.clock = call.start }
+        if call.end > self.clock { self.clock = call.end }
+        @self.calls.push(call)
+        len(self.calls) - 1
+    }
+
+    /// Is the history linearizable? Tries up to a million operations, see `check_within`.
+    check(self) : Linear => self.check_within(1000000)
+
+    /// `check` with a limit on the number of operations tried. In the worst case the work grows
+    /// exponentially with the number of calls that overlap, not with the length of the history.
+    check_within(self, max_steps: i64) : Linear {
+        apply = self.apply
+        n = len(self.calls)
+        ended = self.calls.count(|c| => c.end >= 0)
+        done = [0; n / 62 + 1]
+        // The calls taken so far, the state before each, and where to go on looking after it.
+        order: [i64] = []
+        before: [S] = []
+        state = self.start
+        try = 0
+        taken = 0
+        tried = 0
+        // A set of calls with the state after them has the same future in whatever order they came.
+        seen = Set.new()
+        best: [i64] = []
+        while taken < ended {
+            limit = self.first_end(done)
+            chosen = -1
+            while try < n && chosen < 0 {
+                call = self.calls[try]
+                if !word_has(done[try / 62], try % 62) && call.start <= limit {
+                    if tried >= max_steps { return Linear.Unknown(tried) }
+                    tried += 1
+                    after = apply(state, call.op)
+                    if call.end < 0 || call.result == after.result {
+                        mark = done
+                        mark[try / 62] = word_set(mark[try / 62], try % 62)
+                        if @seen.add({mark, state: after.state}) {
+                            chosen = try
+                            @before.push(state)
+                            state = after.state
+                            done = mark
+                        }
+                    }
+                }
+                try += 1
+            }
+            if chosen >= 0 {
+                @order.push(chosen)
+                if self.calls[chosen].end >= 0 { taken += 1 }
+                if len(order) > len(best) { best = order }
+                try = 0
+                continue
+            }
+            last = @order.pop() or { return Linear.No(best, self.next_calls(best)) }
+            state = @before.pop() or state
+            done[last / 62] = done[last / 62] ^ (1 << (last % 62))
+            if self.calls[last].end >= 0 { taken -= 1 }
+            try = last + 1
+        }
+        Linear.Yes(order)
+    }
+
+    /// The earliest end among the ended calls that are not in `done`: a call that starts later
+    /// cannot come next.
+    -first_end(self, done: [i64]) : i64 {
+        least = 9223372036854775807
+        for self.calls {
+            if it.end >= 0 && it.end < least && !word_has(done[index / 62], index % 62) { least = it.end }
+        }
+        least
+    }
+
+    /// The calls that may follow after those of `order`.
+    -next_calls(self, order: [i64]) : [i64] {
+        done = [0; len(self.calls) / 62 + 1]
+        for order { done[it / 62] = word_set(done[it / 62], it % 62) }
+        limit = self.first_end(done)
+        out: [i64] = []
+        for self.calls { if it.start <= limit && !word_has(done[index / 62], index % 62) { @out.push(index) } }
+        out
+    }
+
+    /// The history and the answer `linear` for a reader.
+    text(self, linear: Linear) : str {
+        out = str_builder(256)
+        when linear {
+            Linear.Yes { order } => { @out.lit("linearizable: {order.join(\", \")}\n") }
+            Linear.No { order, stuck } => { @out.lit("not linearizable: after {order} none of {stuck} gives its result\n") }
+            Linear.Unknown { steps } => { @out.lit("undecided after {steps} steps\n") }
+        }
+        for self.calls {
+            if it.end < 0 {
+                @out.lit("  {index}. client {it.client}: {it.op} from {it.start}, no answer\n")
+            } else {
+                @out.lit("  {index}. client {it.client}: {it.op} from {it.start} to {it.end} -> {it.result}\n")
+            }
+        }
+        @out.finish()
+    }
+}
+
+// --- tests ----------------------------------------------------------------------
+
+/// Two processes that want a lock. In the broken one, looking and taking are two actions.
+LockState = {
+    at: [str] = ["idle", "idle"]
+    held: bool = false
+}
+
+LockAct = {
+    Look(who: i64)
+    Take(who: i64)
+    Leave(who: i64)
+}
+
+lock_model(atomic: bool) : Model[LockState, LockAct] {
+    actions = |s: LockState| {
+        out: [LockAct] = []
+        for who in 0..2 {
+            if s.at[who] == "idle" && !s.held { @out.push(atomic ? LockAct.Take(who) : LockAct.Look(who)) }
+            if s.at[who] == "free" { @out.push(LockAct.Take(who)) }
+            if s.at[who] == "inside" { @out.push(LockAct.Leave(who)) }
+        }
+        out
+    }
+    step = |s: LockState, a: LockAct| {
+        out = s
+        when a {
+            LockAct.Look { who } => { out.at[who] = "free" }
+            LockAct.Take { who } => {
+                out.at[who] = "inside"
+                out.held = true
+            }
+            LockAct.Leave { who } => {
+                out.at[who] = "idle"
+                out.held = false
+            }
+        }
+        out
+    }
+    Model[LockState, LockAct].new([LockState{}], actions, step)
+        .invariant("one inside", |s| => s.at != ["inside", "inside"])
+        .can_reach("free", |s| => !s.held)
+}
+
+test "a lock excludes, and one that looks before it takes does not" {
+    good = lock_model(true).check()
+    good.assert_proved()
+    assert_eq(good.text(), "proved: 3 states, 4 steps, depth 1")
+    assert_eq(good.counterexample(), none)
+    bad = lock_model(false).check()
+    #assert(bad.violated() && !bad.proved())
+    trace = bad.counterexample() or Trace[LockState, LockAct]{}
+    assert_eq(trace.actions(), [LockAct.Look(0), LockAct.Look(1), LockAct.Take(0), LockAct.Take(1)])
+    #assert(contains(bad.text(), "invariant \"one inside\" (after 4 steps"))
+    #assert(contains(bad.text(), "  4. "))
+}
+
+/// Philosophers around a table: each takes a fork on one side, then on the other, eats, and puts
+/// both back. `owner[n]` holds fork `n`, or is -1.
+Table = {
+    owner: [i64]
+    /// 0 thinks, 1 has one fork, 2 eats.
+    stage: [i64]
+}
+
+/// With `ordered`, everybody takes the fork with the lower number first.
+table_model(n: i64, ordered: bool) : Model[Table, i64] {
+    first = |who: i64| => ordered && who == n - 1 ? 0 : who
+    second = |who: i64| => ordered && who == n - 1 ? who : (who + 1) % n
+    actions = |s: Table| {
+        out: [i64] = []
+        for who in 0..n {
+            stage = s.stage[who]
+            if stage == 0 && s.owner[first(who)] < 0 || stage == 1 && s.owner[second(who)] < 0 || stage == 2 { @out.push(who) }
+        }
+        out
+    }
+    step = |s: Table, who: i64| {
+        out = s
+        stage = s.stage[who]
+        out.stage[who] = (stage + 1) % 3
+        if stage == 0 { out.owner[first(who)] = who }
+        if stage == 1 { out.owner[second(who)] = who }
+        if stage == 2 {
+            out.owner[who] = -1
+            out.owner[(who + 1) % n] = -1
+        }
+        out
+    }
+    Model[Table, i64].new([Table{owner: [-1; n], stage: [0; n]}], actions, step)
+        .invariant("neighbours do not eat together", |s| => (0..n).all(s.stage[it] != 2 || s.stage[(it + 1) % n] != 2))
+        .can_reach("somebody eats", |s| => s.stage.contains(2))
+}
+
+test "philosophers starve with a fork each, and do not when the forks are ordered" {
+    verdict = table_model(4, false).check()
+    trace = verdict.counterexample() or Trace[Table, i64]{}
+    assert_eq(trace.len(), 4)
+    assert_eq((trace.last() or Table{owner: [], stage: []}).stage, [1, 1, 1, 1])
+    #assert(contains(verdict.text(), "deadlock"))
+    fixed = table_model(4, true)
+    fixed.check().assert_proved()
+    // The way into the deadlock is not possible any more.
+    #assert_err(fixed.replay(0, trace.actions()))
+    // Nobody makes sure that a certain philosopher eats: the others may go on for ever.
+    hungry = fixed.eventually("the first one eats", |s| => s.stage[0] == 2).check()
+    #assert(hungry.violated())
+    #assert((hungry.counterexample() or Trace[Table, i64]{}).loop_to >= 0)
+}
+
+/// An airlock with two doors and its pressure.
+Airlock = {
+    inner: bool = false
+    outer: bool = false
+    vacuum: bool = false
+}
+
+airlock_model(interlock: bool) : Model[Airlock, str] {
+    actions = |s: Airlock| {
+        out: [str] = []
+        if s.inner { @out.push("close inner") } else if !s.vacuum && (!interlock || !s.outer) { @out.push("open inner") }
+        if s.outer { @out.push("close outer") } else if s.vacuum || !interlock { @out.push("open outer") }
+        if !s.inner && !s.outer { @out.push(s.vacuum ? "fill" : "pump") }
+        out
+    }
+    step = |s: Airlock, a: str| {
+        when a {
+            "open inner" => Airlock{inner: true, outer: s.outer, vacuum: s.vacuum}
+            "close inner" => Airlock{inner: false, outer: s.outer, vacuum: s.vacuum}
+            "open outer" => Airlock{inner: s.inner, outer: true, vacuum: s.vacuum}
+            "close outer" => Airlock{inner: s.inner, outer: false, vacuum: s.vacuum}
+            else => Airlock{inner: s.inner, outer: s.outer, vacuum: a == "pump"}
+        }
+    }
+    Model[Airlock, str].new([Airlock{}], actions, step)
+        .invariant("one door", |s| => !(s.inner && s.outer))
+        .invariant("no vacuum inside", |s| => !(s.inner && s.vacuum))
+        .can_reach("outside", |s| => s.outer)
+        .can_reach("home", |s| => s.inner)
+}
+
+test "an airlock needs its interlock" {
+    airlock_model(true).check().assert_proved()
+    bad = airlock_model(false).check()
+    trace = bad.counterexample() or Trace[Airlock, str]{}
+    assert_eq(trace.actions(), ["open inner", "open outer"])
+    assert_eq(trace.text(), "  0. {Airlock{}}\n  1. open inner -> {Airlock{inner: true}}\n  2. open outer -> {Airlock{inner: true, outer: true}}\n")
+}
+
+/// Two transfers of 10 out of one account. Without a transaction, reading and writing are two
+/// actions, and the second one writes over the first.
+Bank = {
+    from: i64 = 100
+    to: i64 = 0
+    read: [i64] = [-1, -1]
+    done: [bool] = [false, false]
+}
+
+bank_model(atomic: bool) : Model[Bank, i64] {
+    actions = |s: Bank| => [0, 1].keep(!s.done[it])
+    step = |s: Bank, who: i64| {
+        out = s
+        if s.read[who] < 0 { out.read[who] = s.from }
+        if atomic || s.read[who] >= 0 {
+            out.from = out.read[who] - 10
+            out.to += 10
+            out.done[who] = true
+        }
+        out
+    }
+    Model[Bank, i64].new([Bank{}], actions, step)
+        .may_end(|s| => s.done == [true, true])
+        .invariant("no money appears", |s| => s.from + s.to == 100)
+        .eventually("both are done", |s| => s.done == [true, true])
+}
+
+test "a transfer that reads and writes apart makes money" {
+    bank_model(true).check().assert_proved()
+    bad = bank_model(false)
+    trace = bad.check().counterexample() or Trace[Bank, i64]{}
+    assert_eq(trace.len(), 4)
+    // The recorded actions show the same fault again, and none in the model without it.
+    again = bad.replay(0, trace.actions()) or Verdict[Bank, i64].Proved(SearchStats{})
+    #assert(again.violated())
+    assert_eq((again.counterexample() or Trace[Bank, i64]{}).steps, trace.steps)
+    #assert_err(bad.replay(1, []))
+}
+
+/// A counter from 0 that adds one, or starts again where `back` says so.
+counter_model(top: i64, back: Fn[i64, bool]) : Model[i64, str] {
+    actions = |n: i64| {
+        out: [str] = []
+        if n < top { @out.push("up") }
+        if back(n) { @out.push("reset") }
+        out
+    }
+    Model[i64, str].new([0], actions, |n, a| => a == "up" ? n + 1 : 0)
+}
+
+test "limits end a search without a claim about the rest" {
+    m = counter_model(100, |_n| => false).may_end(|n| => n == 100)
+    assert_eq(m.check().text(), "proved: 101 states, 100 steps, depth 100")
+    assert_eq(m.limit_states(10).check().text(), "bounded by a limit of 10 states, no fault in 10 states, 10 steps, depth 9")
+    assert_eq(m.limit_depth(10).check().text(), "bounded by a depth of 10, no fault in 11 states, 11 steps, depth 10")
+    // A limit that leaves nothing out is no limit.
+    #assert(m.limit_states(101).limit_depth(100).check().proved())
+    // What lies behind the limit may lead to the goal, so that nothing is said about it.
+    far = m.can_reach("the end", |n| => n == 100).eventually("the end", |n| => n == 100)
+    #assert(far.check().proved())
+    #assert(!far.limit_states(10).check().violated() && !far.limit_states(10).check().proved())
+    // A fault inside the limits is a fault.
+    #assert(m.invariant("small", |n| => n < 5).limit_states(10).check().violated())
+    #assert(!m.invariant("small", |n| => n < 50).limit_states(10).check().violated())
+}
+
+test "goals: one that stays possible, one that must come, and one that follows" {
+    // Between 0 and 3 one may start again for ever.
+    m = counter_model(5, |n| => n == 3).may_end(|n| => n == 5)
+    #assert(m.can_reach("the end", |n| => n == 5).check().proved())
+    lasso = m.eventually("the end", |n| => n == 5).check().counterexample() or Trace[i64, str]{}
+    assert_eq(lasso.actions(), ["up", "up", "up", "reset"])
+    assert_eq(lasso.loop_to, 0)
+    #assert(contains(lasso.text(), "and again from 0"))
+    #assert(m.leads_to("the end after 4", |n| => n == 4, |n| => n == 5).check().proved())
+    #assert(m.leads_to("the end after 2", |n| => n == 2, |n| => n == 5).check().violated())
+    // Behind 3 there is no way back.
+    stuck = m.can_reach("the start", |n| => n == 0).check()
+    assert_eq((stuck.counterexample() or Trace[i64, str]{}).last(), 4)
+    // A path that ends before the goal never comes to it.
+    ended = m.eventually("six", |n| => n == 6).check()
+    #assert(ended.violated())
+    never = counter_model(2, |_n| => false).may_end(|_n| => true).eventually("three", |n| => n == 3).check()
+    assert_eq((never.counterexample() or Trace[i64, str]{}).loop_to, -1)
+    assert_eq((never.counterexample() or Trace[i64, str]{}).len(), 2)
+}
+
+test "a model without a start proves nothing" {
+    m = Model[i64, i64].new([], |_s| => [], |s, _a| => s).invariant("never", |_s| => false)
+    #assert(!m.check().proved() && m.check().violated() && m.walk(1, 5, 5).violated())
+    #assert(contains(m.check().text(), "no initial state"))
+    #assert_err(m.replay(0, []))
+    // Equal initial states are one.
+    twice = Model[i64, i64].new([1, 1, 2], |_s| => [], |s, _a| => s).may_end(|_s| => true)
+    assert_eq(twice.check().seen().states, 2)
+}
+
+test "random walks find a fault again from their seed, and never claim more than they saw" {
+    bad = lock_model(false)
+    first = bad.walk(7, 200, 30)
+    #assert(first.violated())
+    assert_eq(first.text(), bad.walk(7, 200, 30).text())
+    trace = first.counterexample() or Trace[LockState, LockAct]{}
+    #assert(trace.len() >= 4)
+    again = bad.replay(0, trace.actions()) or Verdict[LockState, LockAct].Proved(SearchStats{})
+    #assert(again.violated())
+    good = lock_model(true).walk(7, 20, 30)
+    #assert(!good.violated() && !good.proved())
+    #assert(contains(good.text(), "20 random walks of up to 30 steps from seed 7"))
+    assert_eq(lock_model(true).random_walk(7, 3, 30).text(), lock_model(true).random_walk(7, 3, 30).text())
+    detour = Trace[i64, str]{start: 0, steps: [["a", 1], ["b", 2], ["c", 1], ["d", 3]].map(|p| => TraceStep[i64, str]{action: p[0], state: p[1]})}
+    assert_eq(detour.without_detours().actions(), ["a", "d"])
+}
+
+/// Operations of a register.
+RegOp = {
+    Read
+    Write(value: i64)
+}
+
+register(state: i64, op: RegOp) : Outcome[i64, i64] {
+    when op {
+        RegOp.Read => Outcome[i64, i64]{state, result: state}
+        RegOp.Write { value } => Outcome[i64, i64]{state: value, result: 0}
+    }
+}
+
+new_register() : History[i64, RegOp, i64] => History[i64, RegOp, i64].new(0, |s, op| => register(s, op))
+
+test "calls that overlap may take effect in either order" {
+    h = new_register()
+    w = @h.begin(1, RegOp.Write(5))
+    r = @h.begin(2, RegOp.Read)
+    #assert(@h.end(r, 5) && @h.end(w, 0))
+    #assert(!@h.end(w, 0) && !@h.end(9, 0) && !@h.end(-1, 0))
+    assert_eq(h.check(), Linear.Yes([0, 1]))
+    old = new_register()
+    w = @old.begin(1, RegOp.Write(5))
+    r = @old.begin(2, RegOp.Read)
+    @old.end(r, 0)
+    @old.end(w, 0)
+    assert_eq(old.check(), Linear.Yes([1, 0]))
+}
+
+test "a value that was there cannot go away again" {
+    h = new_register()
+    w = @h.begin(1, RegOp.Write(5))
+    a = @h.begin(2, RegOp.Read)
+    @h.end(a, 5)
+    b = @h.begin(2, RegOp.Read)
+    @h.end(b, 0)
+    @h.end(w, 0)
+    answer = h.check()
+    #assert(!answer.ok())
+    assert_eq(answer, Linear.No([0, 1], [2]))
+    #assert(contains(h.text(answer), "after [0, 1] none of [2]"))
+    #assert(contains(h.text(answer), "  1. client 2: {RegOp.Read} from 2 to 3 -> 5"))
+}
+
+test "a call without an answer may have happened or not" {
+    for seen in [0, 5] {
+        h = new_register()
+        _ = @h.begin(1, RegOp.Write(5))
+        r = @h.begin(2, RegOp.Read)
+        @h.end(r, seen)
+        #assert(h.check().ok())
+        #assert(contains(h.text(h.check()), "no answer"))
+    }
+    h = new_register()
+    _ = @h.begin(1, RegOp.Write(5))
+    r = @h.begin(2, RegOp.Read)
+    @h.end(r, 7)
+    #assert(!h.check().ok())
+    #assert(new_register().check().ok())
+}
+
+test "histories with times of their own" {
+    h = new_register()
+    call = HistoryCall[RegOp, i64]{op: RegOp.Read, result: 0, start: 10, end: 20}
+    assert_eq(@h.add(call) or -1, 0)
+    // It started after the other had ended, but one that begins at the same moment overlaps.
+    assert_eq(@h.add(HistoryCall[RegOp, i64]{op: RegOp.Write(3), result: 0, start: 20, end: 30}) or -1, 1)
+    #assert(h.check().ok())
+    #assert_err(@h.add(HistoryCall[RegOp, i64]{op: RegOp.Read, result: 0, start: 10, end: 9}))
+    #assert_err(@h.add(HistoryCall[RegOp, i64]{op: RegOp.Read, start: 10, end: 12}))
+    #assert_err(@h.add(HistoryCall[RegOp, i64]{op: RegOp.Read, result: 1, start: 10}))
+    r = @h.begin(3, RegOp.Read)
+    #assert(@h.end(r, 3) && h.calls[2].start > 30 && h.check().ok())
+}
+
+test "a long history of clients in turn is linear work, and a limit is an answer of its own" {
+    h = new_register()
+    for n in 0..100 {
+        w = @h.begin(1, RegOp.Write(n))
+        r = @h.begin(2, RegOp.Read)
+        @h.end(w, 0)
+        @h.end(r, n)
+    }
+    #assert(h.check_within(2000).ok())
+    assert_eq(h.check_within(5), Linear.Unknown(5))
+    #assert(contains(h.text(h.check_within(5)), "undecided after 5 steps"))
+}

@@ -1,0 +1,239 @@
+//! Values of ClickHouse, whose module in the library talks to the server itself: results in the format `JSONCompact`
+//! become values by the types of their columns, and parameters the text that the server reads.
+
+use json.{sys_json_value}
+
+/// The parts of `text` between the commas that stand in no brackets and no quotes.
+parts_of(text: str) : [str] {
+    parts: [str] = []
+    depth = 0
+    from = 0
+    is_quoted = false
+    is_escaped = false
+    size = host.sys_byte_len(text)
+    for 0..size {
+        byte = host.sys_byte_at(text, it)
+        if is_quoted {
+            if byte == 39 && !is_escaped { is_quoted = false }
+            is_escaped = !is_escaped && byte == 92
+            continue
+        }
+        if byte == 39 { is_quoted = true }
+        if byte == 40 { depth += 1 }
+        if byte == 41 { depth -= 1 }
+        if byte == 44 && depth == 0 {
+            @parts.push(trimmed(host.sys_byte_slice(text, from, it)))
+            from = it + 1
+        }
+    }
+    @parts.push(trimmed(host.sys_byte_slice(text, from, size)))
+    parts
+}
+
+trimmed(text: str) : str {
+    from, to = 0, host.sys_byte_len(text)
+    while from < to && host.sys_byte_at(text, from) == 32 { from += 1 }
+    while to > from && host.sys_byte_at(text, to - 1) == 32 { to -= 1 }
+    host.sys_byte_slice(text, from, to)
+}
+
+begins(text: str, with: str) : bool => host.sys_byte_match_at(text, with, 0)
+
+/// What stands in the brackets of `name(…)`, or none if the type is another one.
+inside(type: str, name: str) : str? {
+    size = host.sys_byte_len(type)
+    is_it = begins(type, name + "(") && host.sys_byte_at(type, size - 1) == 41
+    is_it ? host.sys_byte_slice(type, len(name) + 1, size - 1) : none
+}
+
+Part = {
+    name: str
+    type: str
+}
+
+/// The types in a tuple, with their names if they have some.
+tuple_of(inner: str) : [Part] {
+    parts: [Part] = []
+    for parts_of(inner) {
+        at = host.sys_byte_find(it, " ", 0)
+        name = at < 0 ? "" : host.sys_byte_slice(it, 0, at)
+        if at < 0 || host.sys_byte_find(name, "(", 0) >= 0 {
+            @parts.push(Part{name: "", type: it})
+            continue
+        }
+        if begins(name, "`") { name = host.sys_byte_slice(name, 1, host.sys_byte_len(name) - 1) }
+        @parts.push(Part{name, type: host.sys_byte_slice(it, at + 1, host.sys_byte_len(it))})
+    }
+    parts
+}
+
+/// The second of the types with commas between them, or "".
+second(types: str) : str {
+    parts = parts_of(types)
+    len(parts) > 1 ? parts[1] : ""
+}
+
+/// The value with that type. Whole numbers and decimals arrive as texts, so none has lost digits.
+typed_as(value: _, type: str) : _ {
+    kind = host.__kind(value)
+    if kind == "none" { return none }
+    inner = inside(type, "Nullable") or inside(type, "LowCardinality") or ""
+    if inner != "" { return typed_as(value, inner) }
+    summed = inside(type, "SimpleAggregateFunction")
+    if summed != none { return typed_as(value, second(summed)) }
+    if kind == "str" {
+        if begins(type, "Int") || begins(type, "UInt") { return whole(value) }
+        if begins(type, "Float") {
+            when value {
+                "nan" => return 0.0 / 0.0
+                "inf" => return 1.0 / 0.0
+                "-inf" => return -1.0 / 0.0
+                else => {}
+            }
+            x = host.sys_parse_float(value)
+            return x == none ? value : 1.0 * x
+        }
+        return value
+    }
+    if kind == "i64" && (begins(type, "Float") || type == "BFloat16") { return 1.0 * value }
+    if kind == "array" {
+        found = []
+        element = inside(type, "Array")
+        types = tuple_of(inside(type, "Tuple") or "")
+        for value { @found.push(typed_as(it, element or (index < len(types) ? types[index].type : ""))) }
+        return found
+    }
+    if kind == "map" {
+        found = {}
+        of_map = inside(type, "Map")
+        types = tuple_of(inside(type, "Tuple") or "")
+        for name in value.keys() {
+            inner = of_map != none ? second(of_map) : ""
+            for types { if it.name == name { inner = it.type } }
+            found[name] = typed_as(value[name], inner)
+        }
+        return found
+    }
+    value
+}
+
+/// The number that the text stands for, or the text if there is no such number here.
+whole(text: str) : _ {
+    // JSON knows the same limits.
+    n = sys_json_value(text) or return text
+    host.__kind(n) == "i64" ? n : text
+}
+
+Reply = {
+    names: [str]
+    rows: _
+}
+
+read(text: str) : Reply! {
+    bad = "clickhouse: the reply is not JSONCompact"
+    all = sys_json_value(text) or err { fail "clickhouse: " + host.sys_byte_slice(err, 6, host.sys_byte_len(err)) }
+    ensure host.__kind(all) == "map" else { fail bad }
+    columns = all["meta"]
+    data = all["data"]
+    ensure host.__kind(columns) == "array" && host.__kind(data) == "array" else { fail bad }
+    names: [str] = []
+    types: [str] = []
+    for columns {
+        ensure host.__kind(it) == "map" else { fail bad }
+        name, type = it["name"] or "", it["type"] or ""
+        ensure host.__kind(name) == "str" && host.__kind(type) == "str" else { fail bad }
+        @names.push(name)
+        @types.push(type)
+    }
+    rows = []
+    for row in data {
+        ensure host.__kind(row) == "array" else { fail bad }
+        cells = []
+        for row { if index < len(types) { @cells.push(typed_as(it, types[index])) } }
+        @rows.push(cells)
+    }
+    Reply{names, rows}
+}
+
++sys_clickhouse_query(text: str) : _! {
+    reply = read(text) or err { fail err }
+    rows = []
+    for row in reply.rows {
+        named = {}
+        for row { named[reply.names[index]] = it }
+        @rows.push(named)
+    }
+    rows
+}
+
++sys_clickhouse_table(text: str) : _! {
+    reply = read(text) or err { fail err }
+    {cols: reply.names, rows: reply.rows, affected: 0, last_id: 0}
+}
+
+// --- parameters ---
+
+/// What has a meaning in a text of the server, and how it is written there.
+ESCAPES = {"92": "\\\\", "39": "\\'", "9": "\\t", "10": "\\n", "13": "\\r", "0": "\\0"}
+
+escaped(text: str) : str {
+    parts = []
+    from = 0
+    size = host.sys_byte_len(text)
+    for 0..size {
+        byte = host.sys_byte_at(text, it)
+        if byte > 39 && byte != 92 { continue }
+        by = ESCAPES["{byte}"] or ""
+        if by != "" {
+            @parts.push(host.sys_byte_slice(text, from, it))
+            @parts.push(by)
+            from = it + 1
+        }
+    }
+    @parts.push(host.sys_byte_slice(text, from, size))
+    parts.join("")
+}
+
+/// A value as the server reads it for `{name:Type}`. Texts have quotes inside of others.
+written(value: _, is_inside: bool) : str! {
+    when host.__kind(value) {
+        "none" => return is_inside ? "NULL" : "\\N"
+        "bool" => return value ? "true" : "false"
+        "i64" => return "{value}"
+        "f64" => return value != value ? "nan" : value - value != 0.0 ? (value > 0.0 ? "inf" : "-inf") : host.sys_json_encode(value)
+        "str" => return is_inside ? "'{escaped(value)}'" : escaped(value)
+        "array" => {
+            parts = []
+            for value {
+                text = written(it, true) or err { fail err }
+                @parts.push(text)
+            }
+            return "[" + parts.join(",") + "]"
+        }
+        "map" => {
+            parts = []
+            for name in value.keys() {
+                text = written(value[name], true) or err { fail err }
+                @parts.push("'{escaped(name)}':{text}")
+            }
+            return "\{" + parts.join(",") + "\}"
+        }
+        "struct" => return written(host.__map(value), is_inside)
+        else => {}
+    }
+    fail "clickhouse: this kind of value cannot be a parameter"
+}
+
+/// Names and texts of parameters, one after the other, in the order of the names.
++sys_clickhouse_params(params: _) : _! {
+    found: [str] = []
+    if params == none { return found }
+    named = host.__map(params)
+    ensure host.__kind(named) == "map" else { fail "clickhouse: parameters are a map, as in \{id: 7\}" }
+    for name in named.keys() {
+        text = written(named[name], false) or err { fail err }
+        @found.push("param_{name}")
+        @found.push(text)
+    }
+    found
+}

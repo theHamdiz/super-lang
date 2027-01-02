@@ -1,0 +1,385 @@
+//! A header for C and C++ with what a file exports: constants, types, and functions to call through a
+//! `SuperEngine`.
+
+use program
+use std.core.str.{chr, is_ascii_alnum, replace, to_upper}
+use text.{unescaped}
+use token
+use tree
+
+NL = "\n"
+
+/// A type as C sees it.
+Form = {
+    Void
+    /// What C has a word for: the word, and the name of the type in a signature.
+    Plain(c: str, name: str, size: i64)
+    Struct(name: str, size: i64, align: i64, members: _)
+    Sum(name: str, size: i64, align: i64, cases: _)
+    /// Nothing that C could have.
+    Other(name: str)
+
+    size(self) : i64 {
+        when self {
+            Form.Plain { size } => size
+            Form.Struct { size } => size
+            Form.Sum { size } => size
+            else => 0
+        }
+    }
+
+    align(self) : i64 {
+        when self {
+            Form.Plain { size } => size
+            Form.Struct { align } => align
+            Form.Sum { align } => align
+            else => 1
+        }
+    }
+
+    /// Is there a value of it in C?
+    is_there(self) : bool {
+        when self {
+            Form.Void => false
+            Form.Other { name: _ } => false
+            else => true
+        }
+    }
+
+    /// The type, ready for a name to follow.
+    c(self) : str {
+        when self {
+            Form.Plain { c } => c
+            Form.Struct { name } => "Super{name} "
+            Form.Sum { name } => "Super{name} "
+            else => "void "
+        }
+    }
+
+    /// The type in a signature.
+    described(self) : str {
+        when self {
+            Form.Plain { name } => name
+            Form.Struct { name, size } => "{name}:{size}"
+            Form.Sum { name, size } => "{name}:{size}"
+            Form.Other { name } => name
+            Form.Void => "void"
+        }
+    }
+}
+
+/// A field, and where it is in its struct or case.
+Member = {
+    name: str
+    form: Form
+}
+
+/// A case of a sum.
+Case = {
+    name: str
+    members: _
+}
+
+FORMS = {
+    bool: Form.Plain("bool ", "bool", 1), i8: Form.Plain("int8_t ", "i8", 1), u8: Form.Plain("uint8_t ", "u8", 1)
+    i16: Form.Plain("int16_t ", "i16", 2), u16: Form.Plain("uint16_t ", "u16", 2), i32: Form.Plain("int32_t ", "i32", 4)
+    u32: Form.Plain("uint32_t ", "u32", 4), i64: Form.Plain("int64_t ", "i64", 8), int: Form.Plain("int64_t ", "i64", 8)
+    u64: Form.Plain("uint64_t ", "u64", 8), f32: Form.Plain("float ", "f32", 4), f64: Form.Plain("double ", "f64", 8)
+    str: Form.Plain("const char *", "str", 8), void: Form.Void
+}
+
+/// What means something else in C or C++.
+TAKEN = {
+    _Alignas: true, _Alignof: true, _Atomic: true, _BitInt: true, _Bool: true, _Complex: true, _Decimal128: true, _Decimal32: true
+    _Decimal64: true, _Float128: true, _Float128x: true, _Float16: true, _Float32: true, _Float32x: true, _Float64: true
+    _Float64x: true, _Generic: true, _Imaginary: true, _Noreturn: true, _Static_assert: true, _Thread_local: true, alignas: true
+    alignof: true, auto: true, bool: true, "break": true, case: true, char: true, const: true, constexpr: true, "continue": true
+    default: true, do: true, double: true, "else": true, enum: true, extern: true, "false": true, float: true, "for": true
+    goto: true, "if": true, inline: true, int: true, long: true, nullptr: true, register: true, restrict: true, "return": true
+    short: true, signed: true, sizeof: true, static: true, static_assert: true, struct: true, switch: true, thread_local: true
+    "true": true, typedef: true, typeof: true, typeof_unqual: true, union: true, unsigned: true, void: true, volatile: true
+    "while": true, and: true, catch: true, class: true, delete: true, explicit: true, export: true, friend: true, mutable: true
+    namespace: true, new: true, not: true, operator: true, "or": true, private: true, protected: true, public: true, template: true
+    this: true, throw: true, try: true, typename: true, using: true, virtual: true, xor: true, engine: true
+}
+
+in_c(name: str) : str => TAKEN.has(name) ? name + "_" : name
+
+up_to(offset: i64, align: i64) : i64 => (offset + align - 1) / align * align
+
+/// The size and alignment of members one after the other, from `start` on.
+extent(members: _, start: i64, align: i64) : _ {
+    end = start
+    for members {
+        end = up_to(end, it.form.align()) + it.form.size()
+        if it.form.align() > align { align = it.form.align() }
+    }
+    [end, align]
+}
+
+/// The type `type` in the file `unit`. `around` has the types that it is a part of: one that holds itself has no
+/// size.
+form_of(program: Program, unit: i64, type: TypeExpr, around: _) : Form {
+    when type.kind {
+        TypeKind.Named { name } => form_called(program, unit, name, around)
+        TypeKind.Path { names } => form_called(program, unit, names.join("."), around)
+        TypeKind.Apply { name, args } => {
+            if name != "Fn" || len(args) == 0 { return Form.Other(unmarked_text(type.text())) }
+            names = args.map(unmarked_text(it.text()))
+            last = len(names) - 1
+            Form.Other("(" + names.take(last).join(", ") + ") → " + names[last])
+        }
+        else => Form.Other(unmarked_text(type.text()))
+    }
+}
+
+form_called(program: Program, unit: i64, name: str, around: _) : Form {
+    when program.named(unit, name) {
+        Meaning.Type { id } => { return own_form(program, id, around) }
+        Meaning.Conditional { id } => {
+            entry = program.conditionals[id]
+            return form_of(program, entry.unit, entry.item.base, around)
+        }
+        else => {}
+    }
+    FORMS[name] or Form.Other(unmarked(name))
+}
+
+own_form(program: Program, id: i64, around: _) : Form {
+    entry = program.types[id]
+    if around.has("{id}") || len(entry.generics) > 0 { return Form.Other(entry.name) }
+    inner = around
+    inner["{id}"] = true
+    if !entry.is_sum {
+        members = entry.fields.map(Member{name: it.name, form: form_of(program, entry.unit, it.type, inner)})
+        if !members.all(it.form.is_there()) { return Form.Other(entry.name) }
+        found = extent(members, 0, 1)
+        return Form.Struct(entry.name, up_to(found[0], found[1]), found[1], members)
+    }
+    cases = entry.cases.map(|case| => Case{
+        name: case.name,
+        members: case.fields.map(Member{name: it[0], form: form_of(program, entry.unit, it[1], inner)})
+    })
+    if !cases.all(|case| => case.members.all(it.form.is_there())) { return Form.Other(entry.name) }
+    align = 4
+    for cases { align = extent(it.members, 0, align)[1] }
+    size = 4
+    for cases {
+        end = extent(it.members, up_to(4, align), align)[0]
+        if end > size { size = end }
+    }
+    Form.Sum(entry.name, up_to(size, align), align, cases)
+}
+
+Header = {
+    program: Program
+    /// The name of the file, as a part of names in C.
+    stem: str
+    lines: [str]
+    wrappers: [str] = []
+    /// Types that are written already.
+    known: _ = {}
+
+    line(@self, text: str) { @self.lines.push(text) }
+
+    /// Writes the type `form`, after the types of its fields.
+    declare(@self, form: Form) {
+        when form {
+            Form.Struct { name, size, align: _, members } => {
+                if self.known.has(name) { return }
+                self.known[name] = true
+                for members { @self.declare(it.form) }
+                @self.line("typedef struct Super{name} \{")
+                if len(members) == 0 { @self.line("  char unused_;") }
+                for members { @self.line("  {it.form.c()}{in_c(it.name)};") }
+                @self.line("} Super{name};")
+                if len(members) > 0 { @self.check_size(name, size) }
+                @self.line("")
+            }
+            Form.Sum { name, size, align: _, cases } => {
+                if self.known.has(name) { return }
+                self.known[name] = true
+                for case in cases { for case.members { @self.declare(it.form) } }
+                @self.sum(name, cases)
+                @self.check_size(name, size)
+                @self.line("")
+            }
+            else => {}
+        }
+    }
+
+    sum(@self, name: str, cases: _) {
+        @self.line("enum \{")
+        for cases { @self.line("  Super{name}_{it.name} = {index},") }
+        @self.line("};")
+        @self.line("typedef struct Super{name} \{")
+        @self.line("  uint32_t tag;")
+        full = cases.keep(len(it.members) > 0)
+        if len(full) > 0 {
+            @self.line("  union \{")
+            for case in full {
+                @self.line("    struct \{")
+                for case.members { @self.line("      {it.form.c()}{in_c(it.name)};") }
+                @self.line("    } {in_c(case.name)};")
+            }
+            @self.line("  } as;")
+        }
+        @self.line("} Super{name};")
+    }
+
+    check_size(@self, name: str, size: i64) {
+        @self.line("static_assert(sizeof(Super{name}) == {size}, \"Super{name} has another size\");")
+    }
+
+    function(@self, f: Function) {
+        if self.program.units[0].tree.items.count(is_function(it, f.name)) > 1 {
+            @self.line("/* {f.name} has several versions, which C cannot tell apart. */")
+            @self.line("")
+            return
+        }
+        args = f.params.map(form_of(self.program, 0, it.type, {}))
+        result = result_of(self.program, f.result)
+        for args + [result] {
+            when it {
+                Form.Other { name } => {
+                    @self.line("/* {f.name}: `{name}` has no C form. */")
+                    @self.line("")
+                    return
+                }
+                else => {}
+            }
+        }
+        for args + [result] { @self.declare(it) }
+        names = f.params.map(in_c(it.name))
+        params, passed = "SuperEngine *engine", "engine"
+        for args {
+            params += ", {it.c()}{names[index]}"
+            passed += ", {names[index]}"
+        }
+        out = "NULL"
+        if result.is_there() {
+            out = "out_"
+            params += ", {result.c()}*out_"
+            passed += ", out_"
+        }
+        name = "super_{self.stem}_{f.name}"
+        @self.line("/* 0, or -1 and super_last_error. */")
+        @self.line("static inline int {name}({params}) \{")
+        if len(args) > 0 {
+            @self.line("  struct \{")
+            for args { @self.line("    {it.c()}{names[index]};") }
+            @self.line("  } args_;")
+            for names { @self.line("  args_.{it} = {it};") }
+        }
+        given = len(args) > 0 ? "&args_" : "NULL"
+        signature = args.map(it.described()).join(",") + "->" + result.described()
+        @self.line("  return super_call_sig(engine, \"{self.stem}\", \"{f.name}\", {given}, {out}, \"{signature}\");")
+        @self.line("}")
+        @self.line("")
+        @self.wrappers.push("inline int {in_c(f.name)}({params}) \{ return ::{name}({passed}); }")
+    }
+}
+
+is_function(item: Item, name: str) : bool {
+    when item {
+        Item.Fn { item: f } => f.owner == none && f.name == name
+        else => false
+    }
+}
+
+/// C learns of an error, or that there is nothing, from the status.
+result_of(program: Program, type: TypeExpr?) : Form {
+    if type == none { return Form.Void }
+    when type.kind {
+        TypeKind.Optional { inner } => result_of(program, inner)
+        TypeKind.Fallible { inner } => result_of(program, inner)
+        else => form_of(program, 0, type, {})
+    }
+}
+
+/// The header for the first file of `program`, which is called `name`.
++declarations(program: Program, name: str) : str {
+    stem = ""
+    for 0..len(name) { stem += is_ascii_alnum(name[it]) ? name[it] : "_" }
+    guard = "SUPER_BINDGEN_{to_upper(stem)}_H"
+    h = Header{program, stem, lines: [
+        "/* Auto-generated by `super bindgen`: do not edit. */", "#ifndef {guard}", "#define {guard}", "", "#include <assert.h>",
+        "#include <stdbool.h>", "#include <stddef.h>", "#include <stdint.h>", "#include \"super.h\"", "", "#ifdef __cplusplus",
+        "extern \"C\" \{", "#endif", "",
+    ]}
+    items = program.units[0].tree.items
+    for items {
+        when it {
+            Item.Bind { item } => {
+                value = item.exported ? literal(item.value) : none
+                if value != none { @h.line("#define SUPER_{to_upper(item.name)} {value}") }
+            }
+            else => {}
+        }
+    }
+    @h.line("")
+    for items {
+        name = exported_type(it)
+        if name == "" { continue }
+        form = form_called(program, 0, name, {})
+        if !form.is_there() {
+            @h.line("/* {name} holds values that have no C form. */")
+            @h.line("")
+        }
+        @h.declare(form)
+    }
+    for items {
+        when it {
+            Item.Fn { item } => {
+                if item.exported && item.owner == none { @h.function(item) }
+            }
+            else => {}
+        }
+    }
+    (h.lines + ["#ifdef __cplusplus", "} /* extern \"C\" */", "", "namespace super \{ namespace {stem} \{"] + h.wrappers + [
+        "} } // namespace super::{stem}", "#endif", "", "#endif /* {guard} */", "",
+    ]).join(NL)
+}
+
+/// The name of the type that this is, if the file exports it and it is one.
+/// `Box[T]` is none yet.
+exported_type(item: Item) : str {
+    when item {
+        Item.Struct { item: type } => type.exported && len(type.generics) == 0 ? type.name : ""
+        Item.Sum { item: type } => type.exported && len(type.generics) == 0 ? type.name : ""
+        else => ""
+    }
+}
+
+/// `text` as a string of C.
+c_text(text: str) : str {
+    out = ""
+    for host.sys_str_to_bytes(text) {
+        // `?` too: two of them can start a trigraph.
+        if it < 32 || it > 126 || it == 63 {
+            out += "\\{it / 64}{it / 8 % 8}{it % 8}"
+        } else {
+            out += (it == 34 || it == 92 ? "\\" : "") + chr(it)
+        }
+    }
+    "\"{out}\""
+}
+
+/// A constant as C writes it, or none.
+literal(value: Expr) : str? {
+    when value.kind {
+        ExprKind.Int { value: n } => n == -9223372036854775807 - 1 ? "INT64_MIN" : n < 0 ? "({n})" : "{n}"
+        ExprKind.Float { text } => replace(text, "_", "")
+        ExprKind.Bool { value: is } => "{is}"
+        ExprKind.Text { raw } => c_text(unescaped(raw))
+        ExprKind.Unary { op, value: of } => {
+            if op != "-" { return none }
+            when of.kind {
+                ExprKind.Int { value: _ } => "(-" + (literal(of) or return none) + ")"
+                ExprKind.Float { text: _ } => "(-" + (literal(of) or return none) + ")"
+                else => none
+            }
+        }
+        else => none
+    }
+}

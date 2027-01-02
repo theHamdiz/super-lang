@@ -1,0 +1,527 @@
+//! Projects, which are called Pods: what `Pod.toml` says, where the packages are that it depends on, and the
+//! commands that make a Pod or change it.
+//!
+//! A dependency is a directory, a git repository or a package of a registry, which is a directory too. `Pod.lock`
+//! says which commit or version was taken, so that everybody gets the same.
+
+use std.core.str.{byte_find, byte_len, byte_slice, contains, ends_with, is_ascii_alnum, replace, split, starts_with, trim}
+use std.fmt.toml.{toml_array_items, toml_encode, toml_parse, toml_quote, toml_table, toml_unquote, TomlDoc}
+use std.sys.env.{env_get}
+use std.sys.fs
+use std.sys.path
+use std.sys.proc.{proc_ok, proc_run_with}
+use std.sys.time.{wall_clock_ns}
+use versions
+
+NL = "\n"
+MANIFEST = "Pod.toml"
+LOCK = "Pod.lock"
+/// What of a Pod is not part of its sources.
+OTHERS = [".git", "target", "vendor"]
+
+Dependency = {
+    name: str
+    /// A directory, seen from the one of the Pod.
+    path: str = ""
+    /// The address of a repository.
+    git: str = ""
+    /// What of it is wanted: a tag, a branch or a commit.
+    tag: str = ""
+    branch: str = ""
+    rev: str = ""
+    /// The versions that fit, if it comes from the registry.
+    version: str = ""
+    features: [str] = []
+    optional: bool = false
+    /// The services that it may use.
+    uses: [str] = []
+}
+
++Pod = {
+    /// The directory of `Pod.toml`.
+    root: str
+    name: str
+    version: str
+    /// `bin`, `lib`, `macro`, or nothing.
+    kind: str
+    members: [str]
+    registry: str
+    -dependencies: [Dependency]
+}
+
+/// A package that was found.
++Package = {
+    /// What `use` calls it.
+    name: str
+    root: str
+    /// Where its modules are.
+    sources: str
+    /// The services that the first Pod lets it use, if that is the one that names it.
+    uses: [str]?
+    /// Its entry in `Pod.lock`.
+    -entry: [str]
+}
+
+/// What the `Pod.toml` in the directory `root` says.
++pod_in(root: str) : Pod! {
+    path = path_join(root, MANIFEST)
+    doc = toml_parse(fs_read_str(path) or err { fail err }) or err { fail "parse {path}: {err}" }
+    dependencies: [Dependency] = []
+    for name in names_in(doc, "dependencies") {
+        entry = entry_of(doc, name) or err { fail "{path}: `{name}`: {err}" }
+        @dependencies.push(entry)
+    }
+    Pod{
+        root, name: doc.get_str("pod.name") or "", version: doc.get_str("pod.version") or "", kind: doc.get_str("pod.kind") or ""
+        members: texts(doc.get_raw("workspace.members") or ""), registry: doc.get_str("registry.path") or "", dependencies
+    }
+}
+
+texts(list: str) : [str] {
+    found: [str] = []
+    for toml_array_items(list) { @found.push(toml_unquote(it)) }
+    found
+}
+
+/// The names of the entries in the table `table`, in the order of the alphabet.
+names_in(doc: TomlDoc, table: str) : [str] {
+    found = {}
+    for key in doc.keys {
+        if !starts_with(key, table + ".") { continue }
+        rest = byte_slice(key, byte_len(table) + 1, byte_len(key))
+        end = starts_with(rest, "\"") ? byte_find(byte_slice(rest, 1, byte_len(rest)), "\"") + 2 : byte_find(rest, ".")
+        found[end > 0 ? byte_slice(rest, 0, end) : rest] = true
+    }
+    found.keys().sorted()
+}
+
+entry_of(doc: TomlDoc, key: str) : Dependency! {
+    at = "dependencies.{key}"
+    name = toml_unquote(key)
+    raw = doc.get_raw(at)
+    if raw != none && !starts_with(raw, "\{") {
+        text = doc.get_str(at) or ""
+        ensure text != "" else { fail "a path, an address or a version is missing" }
+        return is_address(text) ? Dependency{name, git: text} : Dependency{name, version: text}
+    }
+    entry, prefix = doc, at + "."
+    if raw != none { entry, prefix = toml_table(raw) or err { fail err }, "" }
+    found = Dependency{
+        name, path: entry.get_str(prefix + "path") or "", git: entry.get_str(prefix + "git") or "", tag: entry.get_str(prefix + "tag") or ""
+        branch: entry.get_str(prefix + "branch") or "", rev: entry.get_str(prefix + "rev") or ""
+        version: entry.get_str(prefix + "version") or "", features: texts(entry.get_raw(prefix + "features") or "")
+        optional: entry.get_bool(prefix + "optional") or false, uses: texts(entry.get_raw(prefix + "uses") or "")
+    }
+    ensure [found.path, found.git, found.version].any(it != "") else { fail "`path`, `git` or `version` is missing" }
+    ensure len([found.tag, found.branch, found.rev].keep(it != "")) < 2 else { fail "git dependency must set exactly one of tag, branch, or rev" }
+    found
+}
+
+is_address(text: str) : bool => contains(text, "/") || starts_with(text, "git@") || ends_with(text, ".git")
+
+/// The file that a Pod begins with.
++entry_in(root: str) : str? {
+    pod = pod_in(root) or Pod{root, name: "", version: "", kind: "", members: [], registry: "", dependencies: []}
+    first = when pod.kind {
+        "bin" => ["src/main.sr", "main.sr"]
+        "lib" => ["src/lib.sr", "lib.sr"]
+        "macro" => ["src/macros.sr", "src/lib.sr", "macros.sr", "lib.sr"]
+        else => []
+    }
+    for first + ["src/main.sr", "src/macros.sr", "src/lib.sr", "main.sr", "macros.sr", "lib.sr"] {
+        if fs_is_file(path_join(root, it)) { return path_join(root, it) }
+    }
+    for folder in [path_join(root, "src"), root] {
+        files = fs_is_dir(folder) ? fs_list_dir(folder).keep(ends_with(it, ".sr")) : []
+        if len(files) == 1 { return path_join(folder, files[0]) }
+        if len(files) > 1 { return none }
+    }
+    none
+}
+
+// --- where the packages are ----------------------------------------------------------------------------------
+
+Search = {
+    /// The Pod that all begins with.
+    first: str
+    /// The address of the registry.
+    registry: str
+    /// Take the newest versions instead of those in the lock file.
+    renews: bool
+    /// The entries of the lock file.
+    lock: TomlDoc
+    found: [Package] = []
+    /// Directories of Pods: `true` while their dependencies are looked for, and then `false`.
+    seen: _ = {}
+
+    /// Finds what the Pod in `root` needs, and what that needs.
+    whole(@self, root: str) : bool! {
+        here = path_normalize(root)
+        state = self.seen[here]
+        ensure state != true else { fail "dependency cycle detected at {path_join(root, MANIFEST)}" }
+        if state == false { return true }
+        self.seen[here] = true
+        pod = pod_in(root) or err { fail err }
+        for wanted in pod.dependencies {
+            if wanted.optional { continue }
+            package = self.package(root, wanted) or err { fail "`{wanted.name}`: {err}" }
+            if here == path_normalize(self.first) { package.uses = wanted.uses }
+            if !self.found.any(it.name == package.name) { @self.found.push(package) }
+            if fs_is_file(path_join(package.root, MANIFEST)) { _ = @self.whole(package.root) or err { fail err } }
+        }
+        self.seen[here] = false
+        true
+    }
+
+    package(self, root: str, wanted: Dependency) : Package! {
+        entry: [str] = [line("name", wanted.name)]
+        folder = ""
+        if wanted.path != "" {
+            folder = path_is_abs(wanted.path) ? wanted.path : path_join(root, wanted.path)
+            ensure fs_is_dir(folder) else { fail "there is no directory {folder}" }
+            @entry.push(line("source", "path+{wanted.path}"))
+        } else if wanted.git != "" {
+            commit = self.renews ? "" : self.locked(wanted.name, "commit")
+            folder = checked_out(wanted, commit, self.renews) or err { fail err }
+            commit = git(folder, ["rev-parse", "HEAD"]) or err { fail err }
+            @entry.push(line("source", "git+{wanted.git}"))
+            @entry.push(line("commit", commit))
+        } else {
+            shelf = path_join(self.registry, wanted.name)
+            version = self.renews ? "" : self.locked(wanted.name, "version")
+            if version == "" || !(fits(wanted.version, version_of(version) or err { fail err }) or err { fail err }) {
+                index = path_join(shelf, "index.toml")
+                ensure fs_is_file(index) else { fail "no published versions" }
+                doc = toml_parse(fs_read_str(index) or err { fail err }) or err { fail "parse {index}: {err}" }
+                version = newest(wanted.version, names_in(doc, "versions").map(toml_unquote(it))) or err { fail err } or ""
+                ensure version != "" else { fail "no version satisfies `{wanted.version}`" }
+            }
+            folder = path_join(shelf, version)
+            ensure fs_is_dir(folder) else { fail "registry package `{wanted.name}` {version} is missing at {folder}" }
+            @entry.push(line("source", "registry+{wanted.name}@{version}"))
+            @entry.push(line("version", version))
+            if len(wanted.features) > 0 { @entry.push((["features = ["] + wanted.features.map("    {toml_quote(it)},") + ["]"]).join(NL)) }
+        }
+        sources = path_join(folder, "src")
+        Package{name: wanted.name, root: folder, sources: fs_is_dir(sources) ? sources : folder, uses: none, entry}
+    }
+
+    /// What the lock file says about the package `name`.
+    locked(self, name: str, key: str) : str {
+        for 0..self.lock.table_count("package") {
+            if self.lock.get_str("package.{it}.name") == name { return self.lock.get_str("package.{it}.{key}") or "" }
+        }
+        ""
+    }
+}
+
+line(key: str, value: str) : str => "{key} = {toml_quote(value)}"
+
+/// The packages that the Pod in `root` needs. With `renews`, the newest that fit.
++packages_of(root: str, renews: bool) : [Package]! {
+    pod = pod_in(root) or err { fail err }
+    if len(pod.dependencies) == 0 { return [] }
+    lock = toml_parse(fs_read_str(path_join(root, LOCK)) or "") or TomlDoc.new()
+    search = Search{first: root, registry: registry_of(pod), renews, lock}
+    _ = @search.whole(root) or err { fail err }
+    search.found
+}
+
+home() : str => env_get("HOME") or env_get("USERPROFILE") or "."
+
+registry_of(pod: Pod) : str => pod.registry != "" ? pod.registry : path_join(home(), ".super/registry")
+
+/// The copy of a repository, at the commit that is wanted. All Pods share it.
+checked_out(wanted: Dependency, commit: str, renews: bool) : str! {
+    // `git` takes what begins with a dash for an option, and some options start programs.
+    for [wanted.git, wanted.tag, wanted.branch, wanted.rev, commit] {
+        ensure !starts_with(it, "-") else { fail "`{it}` cannot be an address or a name in git" }
+    }
+    shelf = path_join(home(), ".super/cache/git")
+    fs_mkdir_all(shelf) or err { fail err }
+    folder = path_join(shelf, hashed(wanted.git))
+    if !fs_is_dir(path_join(folder, ".git")) {
+        name = wanted.tag != "" ? wanted.tag : wanted.branch
+        git("", ["clone", "--depth", "1"] + (name != "" ? ["--branch", name] : []) + [wanted.git, folder]) or err { fail err }
+    } else if renews {
+        git(folder, ["fetch", "--depth", "1", "origin"]) or err { fail err }
+    }
+    name = commit != "" ? commit : wanted.branch != "" ? wanted.branch : wanted.rev != "" ? wanted.rev : wanted.tag
+    if name == "" {
+        if renews { git(folder, ["checkout", "--detach", "origin/HEAD"]) or err { fail err } }
+        return folder
+    }
+    // A commit that is there already needs no network.
+    if commit != "" {
+        at = git(folder, ["checkout", "--detach", commit]) or none
+        if at != none { return folder }
+    }
+    git(folder, ["fetch", "--depth", "1", "origin", name]) or err { fail err }
+    git(folder, ["checkout", "--detach", "FETCH_HEAD"]) or err { fail err }
+    folder
+}
+
+git(folder: str, args: [str]) : str! {
+    done = proc_run_with("git", args, "", folder, {}) or err { fail "run git: {err}" }
+    ensure proc_ok(done) else { fail trim(done.stderr) }
+    trim(done.stdout)
+}
+
+// --- commands ------------------------------------------------------------------------------------------------
+
+/// The Pod in `root`, and the other ones of its workspace.
++member_folders(root: str) : [str]! {
+    pod = pod_in(root) or err { fail err }
+    found = pod.name != "" ? [root] : []
+    for pod.members {
+        member = path_join(root, it)
+        ensure fs_is_file(path_join(member, MANIFEST)) else { fail "workspace member `{it}` has no {MANIFEST}" }
+        ensure (pod_in(member) or err { fail err }).name != "" else { fail "workspace member `{it}` has no [pod] table" }
+        @found.push(member)
+    }
+    ensure len(found) > 0 else { fail "{path_join(root, MANIFEST)} has neither [pod] nor [workspace] members" }
+    found
+}
+
+/// Finds all packages and writes what was taken to the lock files. Gives how many there are.
++fetched(root: str, renews: bool) : i64! {
+    names = {}
+    for folder in member_folders(root) or err { fail err } {
+        found = packages_of(folder, renews) or err { fail err }
+        entries = found.map([it.name, "[[package]]\n{it.entry.join(NL)}\n"]).sorted_by(|a, b| => a[0] < b[0])
+        text = len(entries) == 0 ? "version = 1\npackage = []\n" : "version = 1\n\n" + entries.map(it[1]).join(NL)
+        fs_write_str(path_join(folder, LOCK), text) or err { fail err }
+        for found { names[it.name] = true }
+    }
+    len(names)
+}
+
+/// Adds the package at `place`, a directory or an address, to the Pod. Gives its name.
++added(root: str, place: str) : str! {
+    near = path_join(root, place)
+    folder = fs_exists(near) ? near : place
+    if fs_exists(folder) {
+        ensure fs_is_file(path_join(folder, MANIFEST)) else { fail "{folder} has no {MANIFEST}" }
+        name = (pod_in(folder) or err { fail err }).name
+        ensure name != "" else { fail "manifest has no [pod] table" }
+        _ = changed(root, name, in_braces([line("path", place)])) or err { fail err }
+        return name
+    }
+    url, tag = place, ""
+    for [["github:", "https://github.com/"], ["gitlab:", "https://gitlab.com/"]] {
+        if !starts_with(place, it[0]) { continue }
+        parts = split(byte_slice(place, byte_len(it[0]), byte_len(place)), "@")
+        if len(split(parts[0], "/")) == 2 { url, tag = "{it[1]}{parts[0]}.git", parts.skip(1).join("@") }
+    }
+    last = path_basename(path_trim_end(url))
+    name = ends_with(last, ".git") ? byte_slice(last, 0, byte_len(last) - 4) : last
+    ensure name != "" else { fail "cannot derive package name from `{url}`" }
+    fields = [line("git", url)] + (tag == "" ? [] : [line("tag", tag)])
+    _ = changed(root, name, in_braces(fields)) or err { fail err }
+    name
+}
+
+/// Lets the dependency `name` use `services`.
++granted(root: str, name: str, services: [str]) : bool! {
+    doc = toml_parse(fs_read_str(path_join(root, MANIFEST)) or err { fail err }) or err { fail err }
+    entry = toml_table(doc.get_raw("dependencies.{key_for(name)}") or "") or err { fail err }
+    _ = @entry.put("uses", "[" + services.map(toml_quote(it)).join(", ") + "]")
+    changed(root, name, in_braces((0..entry.count()).map("{entry.keys[it]} = {entry.vals[it]}"))) or err { fail err }
+}
+
+in_braces(fields: [str]) : str => "\{ " + fields.join(", ") + " }"
+
++removed(root: str, name: str) : bool! {
+    pod = pod_in(root) or err { fail err }
+    ensure pod.dependencies.any(it.name == name) else { fail "dependency `{name}` is not present" }
+    changed(root, name, "") or err { fail err }
+}
+
+/// `name` as a key: in quotes where it has other characters than letters, digits, `-` and `_`.
+key_for(name: str) : str {
+    plain = name != ""
+    for name { if !is_ascii_alnum(it) && it != "-" && it != "_" { plain = false } }
+    plain ? name : toml_quote(name)
+}
+
+/// Gives the dependency `name` the entry `entry`, or none. If the packages are not found then, `Pod.toml` stays as
+/// it was.
+changed(root: str, name: str, entry: str) : bool! {
+    path = path_join(root, MANIFEST)
+    before = fs_read_str(path) or err { fail err }
+    fs_write_str(path, with_entry(before, key_for(name), entry)) or err { fail err }
+    _ = fetched(root, false) or err {
+        why = "{err}"
+        fs_write_str(path, before) or err { fail err }
+        fail why
+    }
+    true
+}
+
+/// The text of a `Pod.toml` where `key` has the value `entry` below `[dependencies]`. Everything else stays.
+with_entry(text: str, key: str, entry: str) : str {
+    lines = split(ends_with(text, NL) ? byte_slice(text, 0, byte_len(text) - 1) : text, NL)
+    kept: [str] = []
+    section, at, is_put, skips = "", -1, entry == "", false
+    for line in lines {
+        plain = trim(line)
+        if starts_with(plain, "[") && !skips {
+            section = trim(split(plain, "#")[0])
+        }
+        if section == "[dependencies.{key}]" { continue }
+        if section == "[dependencies]" {
+            // An entry goes on until its brackets are closed.
+            if skips || starts_with(replace(plain, " ", ""), key + "=") {
+                open = (skips ? "\{" : "") + plain
+                skips = len(split(open, "\{")) > len(split(open, "}"))
+                if !is_put {
+                    @kept.push("{key} = {entry}")
+                    is_put = true
+                    at = len(kept)
+                }
+                continue
+            }
+            if plain != "" { at = len(kept) + 1 }
+        }
+        @kept.push(line)
+    }
+    if is_put { return kept.join(NL) + NL }
+    line = "{key} = {entry}"
+    if at < 0 { return kept.join(NL) + "\n\n[dependencies]\n{line}\n" }
+    (kept.take(at) + [line] + kept.skip(at)).join(NL) + NL
+}
+
+/// Copies all packages to `vendor`. Gives how many there are.
++vendored(root: str) : i64! {
+    found = packages_of(root, false) or err { fail err }
+    for package in found {
+        name = (pod_in(package.root) or Pod{root, name: "", version: "", kind: "", members: [], registry: "", dependencies: []}).name
+        target = path_join(path_join(root, "vendor"), name != "" ? name : package.name)
+        _ = copied(package.root, target, [".git"]) or err { fail err }
+    }
+    len(found)
+}
+
+/// Copies a directory without what is called one of `others`.
+copied(from: str, to: str, others: [str]) : bool! {
+    fs_mkdir_all(to) or err { fail err }
+    for name in fs_list_dir(from) {
+        if others.contains(name) { continue }
+        source, target = path_join(from, name), path_join(to, name)
+        if fs_is_dir(source) { _ = copied(source, target, others) or err { fail err } } else { fs_copy(source, target) or err { fail err } }
+    }
+    true
+}
+
+/// Puts the Pod into the registry. Says where.
++published(root: str) : str! {
+    pod = pod_in(root) or err { fail err }
+    ensure pod.name != "" else { fail "manifest has no [pod] table" }
+    _ = version_of(pod.version) or err { fail err }
+    shelf = path_join(registry_of(pod), pod.name)
+    target = path_join(shelf, pod.version)
+    ensure !fs_exists(target) else { fail "{pod.name} {pod.version} is already published at {target}" }
+    _ = copied(root, target, OTHERS) or err { fail err }
+    path = path_join(shelf, "index.toml")
+    index = toml_parse(fs_read_str(path) or "") or err { fail "parse {path}: {err}" }
+    _ = @index.put("versions.{toml_quote(pod.version)}.published", toml_quote("{wall_clock_ns() / 1000000000}"))
+    fs_write_str(path, toml_encode(index)) or err { fail err }
+    "published {pod.name} {pod.version} → {target}"
+}
+
+/// Removes what was built: all of `target` for `all`, and otherwise the part for `debug` or `release`. Says what.
++cleaned(root: str, part: str) : str! {
+    names = when part {
+        "debug" => ["target/dev", "target/debug"]
+        "release" => ["target/release"]
+        else => ["target"]
+    }
+    lines: [str] = []
+    whole = 0
+    for pod in member_folders(root) or err { fail err } {
+        for name in names {
+            path = path_join(pod, name)
+            if !fs_exists(path) { continue }
+            size = size_of(path)
+            fs_remove_all(path) or err { fail "remove {path}: {err}" }
+            whole += size
+            @lines.push("removed {path} ({in_units(size)})")
+        }
+    }
+    count = len(lines)
+    ensure count > 0 else { return "nothing to clean ({part})" }
+    (lines + [count == 1 ? "cleaned 1 directory ({part}, {in_units(whole)})" : "cleaned {count} directories ({part}, {in_units(whole)})"]).join(NL)
+}
+
+/// The bytes in all files of a directory.
+size_of(path: str) : i64 {
+    if !fs_is_dir(path) { return fs_file_size(path) or 0 }
+    fs_list_dir(path).map(size_of(path_join(path, it))).sum()
+}
+
+/// `1.5 KiB`.
+in_units(bytes: i64) : str {
+    if bytes < 1024 { return "{bytes} B" }
+    size = bytes * 1.0
+    unit = ""
+    for ["KiB", "MiB", "GiB", "TiB"] {
+        if size < 1024.0 { break }
+        size /= 1024.0
+        unit = it
+    }
+    "{size.fixed(1)} {unit}"
+}
+
+/// Makes a new Pod in the directory `root`. Files that are there already stay, and are an error.
++founded(root: str, name: str, kind: str) : bool! {
+    first = when kind {
+        "lib" => ["lib.sr", "/// Returns a friendly greeting.\n+greet(name: str) => \"Hello, \{name}!\"\n"]
+        "macro" => ["macros.sr", MACROS]
+        else => ["main.sr", "+main() \{\n    print(\"Hello from Super!\")\n}\n"]
+    }
+    files = [
+        [MANIFEST, MANIFEST_TEXT.replace("NAME", toml_quote(name)).replace("KIND", toml_quote(kind))], ["assets/.gitkeep", ""],
+        ["src/{first[0]}", first[1]], [".gitignore", "/target\n/vendor\n"]
+    ]
+    for file in files { ensure !fs_exists(path_join(root, file[0])) else { fail "{path_join(root, file[0])} already exists" } }
+    for file in files {
+        path = path_join(root, file[0])
+        fs_mkdir_all(path_dirname(path)) or err { fail err }
+        fs_write_str(path, file[1]) or err { fail err }
+    }
+    true
+}
+
+MACROS = embed "new_macros.txt"
+MANIFEST_TEXT = embed "new_pod.txt"
+
+test "an entry takes its place in Pod.toml" {
+    text = "[pod]\nname = \"a\"\n\n[dependencies]\nb = \{ path = \"../b\" } # near\nc = \"1.0\"\n\n[lint]\nallow = []\n"
+    assert_eq(with_entry(text, "d", "\"2\""), text.replace("c = \"1.0\"\n", "c = \"1.0\"\nd = \"2\"\n"))
+    assert_eq(with_entry(text, "b", "\"2\""), text.replace("b = \{ path = \"../b\" } # near\n", "b = \"2\"\n"))
+    assert_eq(with_entry(text, "b", ""), text.replace("b = \{ path = \"../b\" } # near\n", ""))
+    assert_eq(with_entry("[pod]\nname = \"a\"\n", "b", "\"1\""), "[pod]\nname = \"a\"\n\n[dependencies]\nb = \"1\"\n")
+    long = "[dependencies.b]\ngit = \"x/y\"\n\n[dependencies]\nc = \"1\"\n"
+    assert_eq(with_entry(long, "b", ""), "[dependencies]\nc = \"1\"\n")
+}
+
+test "a dependency in all its forms" {
+    doc = toml_parse("[dependencies]\na = \"1.2\"\nb = \{ path = \"../b\", uses = [\"net\", \"files\"] }\n[dependencies.c]\ngit = \"https://e.org/c.git\"\ntag = \"v1\"\n") or err { panic err }
+    assert_eq(names_in(doc, "dependencies"), ["a", "b", "c"])
+    a, b, c = entry_of(doc, "a") or err { panic err }, entry_of(doc, "b") or err { panic err }, entry_of(doc, "c") or err { panic err }
+    #assert(a.version == "1.2" && b.path == "../b" && b.uses == ["net", "files"] && c.git == "https://e.org/c.git" && c.tag == "v1")
+    twice = toml_parse("[dependencies]\na = \{ git = \"x/y\", tag = \"v1\", rev = \"abc\" }\n") or err { panic err }
+    why = ""
+    _ = entry_of(twice, "a") or err { why = "{err}" }
+    #assert(contains(why, "exactly one"))
+}
+
+test "what git would take for an option is no address" {
+    why = ""
+    _ = checked_out(Dependency{name: "a", git: "x/y", rev: "--upload-pack=touch"}, "", false) or err { why = "{err}" }
+    #assert(contains(why, "cannot be"))
+}
+
+test "sizes in units" {
+    assert_eq([12, 1536, 5 * 1024 * 1024, 3 << 40].map(in_units(it)), ["12 B", "1.5 KiB", "5.0 MiB", "3.0 TiB"])
+}

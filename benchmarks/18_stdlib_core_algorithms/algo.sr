@@ -1,0 +1,358 @@
+// 18_stdlib_core_algorithms - one checksum from four kernels:
+// (A) KMP-automaton field extraction over 3000 generated log lines,
+// (B) strict UTF-8 validation/counting over 60 documents (some corrupted),
+// (C) filter / group-by / order-by-limit over 6000 rows x 24 queries,
+// (D) type unification (union-find, iterative) over 8504 type nodes.
+use std.core.{bytes, str}
+use std.math.core
+
+MOD = 1000000007
+P = 2147483647
+LANES = 32 // random numbers drawn side by side
+NLINES = 3000
+NDOC = 60
+PERDOC = 200
+NR = 6000
+NQ = 24
+NDEPT = 16
+NVARS = 2500
+NCONST = 4
+NTOT = 8504
+NCON = 5000
+
+LEVELS = ["INFO", "WARN", "ERROR", "DEBUG"]
+CODES = [200, 201, 204, 301, 400, 401, 404, 500, 503]
+BAD_BYTES = [128, 192, 193, 245, 255, 224]
+LEAD = [0, 192, 224, 240]
+
+// a * b modulo P = 2^31 - 1: the bits above the 31st count once more from below.
+#inline
+mulmod(a: i64, b: i64) : i64 {
+    r = (a * b & P) + (a * b >> 31)
+    if r < (P) { r } else { r - P }
+}
+
+// The numbers at hand, then how many of them are used up, then the factor that leads to those after them.
+seed(s: i64) : [i64] {
+    rng = [0; LANES + 2]
+    jump = 1
+    for l in 0..LANES {
+        s = mulmod(s, 48271)
+        rng[l] = s
+        jump = mulmod(jump, 48271)
+    }
+    rng[LANES + 1] = jump
+    rng
+}
+
+refill(@rng: [i64]) {
+    jump = rng[LANES + 1]
+    for l in 0..LANES { rng[l] = mulmod(rng[l], jump) }
+    rng[LANES] = 0
+}
+
+#inline
+roll(@rng: [i64]) : i64 {
+    if rng[LANES] == LANES { refill(@rng) }
+    at = rng[LANES]
+    rng[LANES] = at + 1
+    rng[at]
+}
+
+#inline
+fold(@cs: [i64], v: i64) {
+    cs[0] = (cs[0] * 131 + v) % MOD
+}
+
+// ---- (A) log extraction ----
+// The KMP automaton of `needle`. A state is the place of its 6 bits in a row, and the row of a byte holds the next
+// state for every state: row >> state. The last state, reached by the whole needle, is never left.
+automaton(needle: str) : [i64] {
+    n = byte_len(needle)
+    next = [0; n * 256]
+    next[byte_at(needle, 0)] = 1
+    x = 0
+    for j in 1..n {
+        for c in 0..256 { next[j * 256 + c] = next[x * 256 + c] }
+        b = byte_at(needle, j)
+        next[j * 256 + b] = j + 1
+        x = next[x * 256 + b]
+    }
+    rows = [6 * n << 6 * n; 256]
+    for j in 0..n {
+        for c in 0..256 { rows[c] = rows[c] | (6 * next[j * 256 + c] << 6 * j) }
+    }
+    rows
+}
+
+// The number behind the first match in line[0..e] that has one, or -1. `last` is the final state.
+// Takes 8 bytes at a time, so 8 zeros follow the line.
+extract(line, e: i64, rows: [i64], last: i64) : i64 {
+    st, i = 0, 0
+    while i < e {
+        before = st
+        for k in 0..8 { st = rows[line[i + k]] >> (st & 63) }
+        if (st & 63) == last {
+            at = i + 1 // the needle ends in these 8 bytes; where?
+            for k in 0..8 {
+                before = rows[line[i + k]] >> (before & 63)
+                at += if (before & 63) == last { 0 } else { 1 }
+            }
+            v, start = 0, at
+            while line[at] >= 48 && line[at] <= 57 {
+                v = v * 10 + line[at] - 48
+                at += 1
+            }
+            return v if at > start
+            st, i = 0, at - 8
+        }
+        i += 8
+    }
+    -1
+}
+
+#inline
+put(@line: [u8], at: i64, s: str) : i64 {
+    for i in 0..byte_len(s) { line[at + i] = byte_at(s, i) }
+    at + byte_len(s)
+}
+
+#inline
+put2(@line: [u8], at: i64, v: i64) {
+    line[at], line[at + 1] = 48 + v / 10, 48 + v % 10
+}
+
+#inline
+put_int(@line: [u8], at: i64, v: i64) : i64 {
+    digits = if v < 10 { 1 } else if v < 100 { 2 } else if v < 1000 { 3 } else if v < 10000 { 4 } else { 5 }
+    for i in 0..digits {
+        line[at + digits - 1 - i] = 48 + v % 10
+        v = v / 10
+    }
+    at + digits
+}
+
+log_lines(@rng: [i64], @cs: [i64]) {
+    status, took, user = automaton("status="), automaton("took="), automaton("user=")
+    classes = [0; 8]
+    took_sum, took_max, took_n, user_sum, bad, length = 0, 0, 0, 0, 0, 0
+    line = bytes_fixed(160)
+    put(@line, 0, "2026-mm-dd hh:mm:ss ")
+    for i in 0..NLINES {
+        put2(@line, 5, 1 + roll(@rng) % 12)
+        put2(@line, 8, 1 + roll(@rng) % 28)
+        put2(@line, 11, roll(@rng) % 24)
+        put2(@line, 14, roll(@rng) % 60)
+        put2(@line, 17, roll(@rng) % 60)
+        n = put(@line, 20, LEVELS[roll(@rng) % 4])
+        n = put(@line, n, " svc-")
+        put2(@line, n, roll(@rng) % 100)
+        n = put(@line, n + 2, " user=")
+        n = put_int(@line, n, roll(@rng) % 100000)
+        code, ms = CODES[roll(@rng) % 9], roll(@rng) % 3000
+        n = put(@line, n, " status=")
+        n = if i % 13 == 5 { put(@line, n, "abc") } else { put_int(@line, n, code) }
+        if i % 17 != 3 {
+            n = put(@line, n, " took=")
+            n = put_int(@line, n, ms)
+            n = put(@line, n, "ms")
+        }
+        for k in 0..8 { line[n + k] = 0 }
+        st, tk = extract(line, n, status, 42), extract(line, n, took, 30)
+        if st < 0 { bad += 1 } else { classes[st / 100] += 1 }
+        if tk >= 0 {
+            took_sum += tk
+            took_n += 1
+            took_max = i_max(took_max, tk)
+        }
+        user_sum += extract(line, n, user, 30)
+        length += n + 1
+    }
+    for classes { fold(@cs, it) }
+    for [took_sum, took_max, took_n, user_sum, bad, length] { fold(@cs, it) }
+}
+
+// ---- (B) UTF-8 ----
+// All bits set if lo <= b <= hi, else 0. Without a branch, so that many bytes are judged at once.
+#inline
+within(b: i64, lo: i64, hi: i64) : i64 => ((lo - 1 - b) & (b - hi - 1)) >> 63
+
+// The number of code points in the text of n bytes from doc[3] on, or -1 if it is not strict UTF-8. Every byte is
+// judged by itself and the three before it; 3 zeros stand before and after the text.
+count_utf8(doc, n: i64) : i64 {
+    bad, count = 0, 0
+    for i in 3..n + 6 {
+        b, b1, b2, b3 = doc[i], doc[i - 1], doc[i - 2], doc[i - 3]
+        cont = within(b, 128, 191)
+        due = within(b1, 192, 255) | within(b2, 224, 255) | within(b3, 240, 255)
+        never = within(b, 192, 193) | within(b, 245, 255)
+        low = (within(b1, 224, 224) & within(b, 0, 159)) | (within(b1, 240, 240) & within(b, 0, 143)) // too long
+        high = (within(b1, 237, 237) & within(b, 160, 255)) | (within(b1, 244, 244) & within(b, 144, 255))
+        bad = bad | (cont ^ due) | never | low | high // high: surrogates, too large
+        count += 1 + cont
+    }
+    if bad == 0 { count - 3 } else { -1 }
+}
+
+documents(@rng: [i64], @cs: [i64]) {
+    doc = bytes_fixed(3 + PERDOC * 4 + 4)
+    valid_docs, points = 0, 0
+    for d in 0..NDOC {
+        n = 0
+        for 0..PERDOC {
+            cat, r = roll(@rng) % 4, roll(@rng)
+            ascii, two, three, four = r % 128, 128 + r % 1920, 2048 + r % 53248, 65536 + r % 1048576
+            cp = if cat < 2 { if cat == 0 { ascii } else { two } } else { if cat == 2 { three } else { four } }
+            // Writes 4 bytes, of which as many count as the code point has.
+            more = -((127 - cp >> 63) + (2047 - cp >> 63) + (65535 - cp >> 63))
+            sixes = cp << 6 * (3 - more)
+            doc[n + 3] = LEAD[more] | (sixes >> 18)
+            doc[n + 4] = 128 | (sixes >> 12 & 63)
+            doc[n + 5] = 128 | (sixes >> 6 & 63)
+            doc[n + 6] = 128 | (sixes & 63)
+            n += more + 1
+        }
+        for k in 3..6 { doc[n + k] = 0 }
+        if d % 5 == 2 {
+            at = roll(@rng) % n
+            doc[at + 3] = BAD_BYTES[roll(@rng) % 6]
+        }
+        count = count_utf8(doc, n)
+        ok = if count >= 0 { 1 } else { 0 }
+        fold(@cs, ok)
+        fold(@cs, count * ok)
+        fold(@cs, n)
+        valid_docs += ok
+        points += count * ok
+    }
+    fold(@cs, valid_docs)
+    fold(@cs, points)
+}
+
+// ---- (C) queries ----
+queries(@rng: [i64], @cs: [i64]) {
+    // A row in one number: salary, then from bit 17 the age, from bit 24 the department, from bit 28 active or not.
+    rows: [u32] = [0; NR]
+    for i in 0..NR {
+        dept, age, salary = roll(@rng) % NDEPT, 18 + roll(@rng) % 50, 30000 + roll(@rng) % 90000
+        active = if roll(@rng) % 10 != 0 { 1 } else { 0 }
+        rows[i] = salary | (age << 17) | (dept << 24) | (active << 28)
+    }
+    min_age, max_salary, need = [0; NQ], [0; NQ], [0; NQ]
+    for q in 0..NQ {
+        min_age[q], max_salary[q], need[q] = 18 + roll(@rng) % 30, 40000 + roll(@rng) % 80000, roll(@rng) % 2
+    }
+    // One pass over the rows answers all queries side by side; `hit` has all bits set for a row that counts. The sum
+    // has the count from bit 40 on.
+    sums, oldest = [0; NDEPT * NQ], [0; NDEPT * NQ]
+    for row in rows {
+        salary, age, group, active = row & 131071, row >> 17 & 127, (row >> 24 & 15) * NQ, row >> 28
+        for q in 0..NQ {
+            hit = ((min_age[q] - 1 - age) & (salary - max_salary[q]) & (need[q] - 1 - active)) >> 63
+            sums[group + q] += (salary + 1099511627776) & hit
+            seen = age & hit
+            oldest[group + q] = if seen > oldest[group + q] { seen } else { oldest[group + q] }
+        }
+    }
+    for q in 0..NQ {
+        taken = 0
+        for 0..3 {
+            best, best_sum = -1, -1
+            for g in 0..NDEPT {
+                total = sums[g * NQ + q]
+                if total >> 40 >= 5 && (taken >> g & 1) == 0 && (total & 1099511627775) > best_sum {
+                    best, best_sum = g, total & 1099511627775
+                }
+            }
+            if best < 0 {
+                fold(@cs, 999)
+            } else {
+                taken += 1 << best
+                fold(@cs, best)
+                fold(@cs, sums[best * NQ + q] >> 40)
+                fold(@cs, best_sum)
+                fold(@cs, oldest[best * NQ + q])
+                fold(@cs, best_sum / ((best + 1) * 1000))
+            }
+        }
+    }
+}
+
+// ---- (D) unification ----
+// Goes two steps at a time, which most often is all it takes, and shortens the path.
+#inline
+root(@parent: [u16], x: i64) : i64 {
+    while true {
+        up = parent[parent[x]]
+        parent[x] = up
+        x = up
+        break if parent[x] == x
+    }
+    x
+}
+
+// A type in one number: 0 for a variable, 1 for a constant, 2 for an arrow; from bit 2 and 16 its two parts.
+// Returns the number of unions, or minus that and 1 when the types do not fit.
+unify(types: [u32], @parent: [u16], @work: [u32], x: i64, y: i64) : i64 {
+    work[0] = x | (y << 16)
+    sp, unions = 1, 0
+    while sp > 0 {
+        sp -= 1
+        rx, ry = root(@parent, work[sp] & 65535), root(@parent, work[sp] >> 16)
+        if rx != ry {
+            tx, ty = types[rx], types[ry]
+            kx, ky = tx & 3, ty & 3
+            if kx == 0 {
+                parent[rx] = ry
+            } else {
+                return -1 - unions if ky != 0 && (kx != ky || (kx == 1 && tx != ty))
+                parent[ry] = rx
+                if ky == 2 {
+                    work[sp] = (tx >> 2 & 16383) | ((ty >> 2 & 16383) << 16)
+                    work[sp + 1] = (tx >> 16) | (ty >> 16 << 16)
+                    sp += 2
+                }
+            }
+            unions += 1
+        }
+    }
+    unions
+}
+
+unification(@rng: [i64], @cs: [i64]) {
+    types: [u32] = [0; NTOT]
+    parent: [u16] = [0; NTOT]
+    work: [u32] = [0; NTOT + 2]
+    for i in 0..NTOT { parent[i] = i }
+    for c in 0..NCONST { types[NVARS + c] = 1 | (c << 2) }
+    for i in NVARS + NCONST..NTOT {
+        left = roll(@rng) % i
+        types[i] = 2 | (left << 2) | (roll(@rng) % i << 16)
+    }
+    fails, unions = 0, 0
+    for 0..NCON {
+        pick, r = roll(@rng) % 2, roll(@rng)
+        x = if pick == 0 { r % NVARS } else { r % NTOT }
+        made = unify(types, @parent, @work, x, roll(@rng) % NTOT)
+        if made < 0 { fails += 1 }
+        unions += if made < 0 { -1 - made } else { made }
+    }
+    fold(@cs, fails)
+    fold(@cs, unions)
+    classes = 0
+    for i in 0..NTOT {
+        r = root(@parent, i)
+        if r == i { classes += 1 }
+        fold(@cs, r * 3 + (types[r] & 3))
+    }
+    fold(@cs, classes)
+}
+
++main() {
+    rng, cs = seed(18018), [0]
+    log_lines(@rng, @cs)
+    documents(@rng, @cs)
+    queries(@rng, @cs)
+    unification(@rng, @cs)
+    print("CHECKSUM={cs[0]}")
+}

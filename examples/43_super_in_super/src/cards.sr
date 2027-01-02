@@ -1,0 +1,389 @@
+//! What an editor shows about the name, the word or the sign under the pointer, as Markdown.
+
+use std.core.str.{byte_at, byte_len, byte_slice, lines, starts_with, strip_prefix, trim, trim_end, trim_start}
+use std.fmt.json.{json_parse}
+use std.sys.path.{path_stem}
+use facts
+use insight
+use language
+use lexer
+use parser
+use program
+use sights
+use token
+use tree
+use types
+use words
+
+/// Explanations of words, attributes and macros, and what completion offers everywhere.
++WORDS = json_parse(embed "knowledge/words.json") or err { panic err }
+
+/// So many fields, cases and methods are shown.
+MOST_LINES = 12
+
+/// The text for the place `at`.
++card_at(view: Insight, at: i64) : str {
+    comment = comment_at(view.source, at)
+    if comment != "" { return comment }
+    number = word_at(view.words, at)
+    if number < 0 {
+        sign = sign_card(view.source, at)
+        return sign == "" ? type_card(view, at) : sign
+    }
+    word = view.words[number]
+    sense = view.sense(number)
+    if word.hashed && is_unknown(sense) { return hashed_card(word.text) }
+    known = WORDS["keywords"][word.text]
+    when sense {
+        Sense.Variable { key } => {
+            // `it` has a type, but is no name that someone chose.
+            if !view.placed.has(key) && known != none { return in_fence("{word.text}: " + view.types.name(view.sights.variables[key].type), known[1]) }
+        }
+        Sense.Unknown => {
+            if !word.member && known != none { return in_fence(known[0], known[1]) }
+            type = WORDS["types"][word.text]
+            if !word.member && type != none { return in_fence(type[0], type[1]) }
+        }
+        else => {}
+    }
+    card = card_of(view, sense, word.text)
+    if card != "" { return card }
+    if LANGUAGE_TRAITS.has(word.text) { return in_fence("{word.text} = trait", "trait of the language: a type declares it as `Name: {word.text} = \{ … }`") }
+    if word.text == "where" {
+        return in_fence("Name = <type> where <condition>", "a type with a condition about `it`, the value: checked while compiling where the value is known, else when the program runs.")
+    }
+    if word.label { return in_fence("{word.text}: …", "label — typed binding, struct field, or unquoted map key") }
+    type = view.sights.ends["{word.hi}"]
+    if type != none && !is_any(type) { return in_fence("{word.text}: " + view.types.name(type), note_of(view, type)) }
+    if word.member { return in_fence(".{word.text}", "the type of what stands before the point is only known when the program runs") }
+    in_fence(word.text, "unresolved symbol in this scope — check spelling, `use`, or `+` export")
+}
+
+/// What is known about something, or nothing.
++card_of(view: Insight, sense: Sense, name: str) : str {
+    program = view.program
+    when sense {
+        Sense.Variable { key } => variable_card(view, key)
+        Sense.Functions { ids } => functions_card(view, ids, name)
+        Sense.Value { id } => {
+            value = program.values[id]
+            type = value_type(view, id)
+            sign = value.is_state ? "state " : value.comptime ? "#" : is_exported(program, value.unit, value.name) ? "+" : ""
+            note = value.comptime ? "compile-time constant" : value.is_state ? "module value that keeps what it holds when the code is replaced" : "module value"
+            documented(in_fence("{sign}{unmarked(value.name)}: {type}", ""), docs_at(program, value.unit, value.lo), "{note} · module `{path_stem(program.units[value.unit].path)}`")
+        }
+        Sense.Type { id } => type_entry_card(view, id)
+        Sense.Conditional { id } => {
+            item = program.conditionals[id].item
+            note = "every value is tested on its way in · `{item.name}.of(value)` tests one"
+            documented(in_fence("{item.name} = {item.base.text()} where {item.written}", ""), item.docs, note)
+        }
+        Sense.Trait { id } => trait_card(program.traits[id].item)
+        Sense.Macro { id } => {
+            item = program.macros[id].item
+            documented(in_fence("#{item.name}", ""), item.docs, "macro · {len(item.rules)} rule" + plural(len(item.rules)))
+        }
+        Sense.Unit { id } => {
+            unit = program.units[id]
+            documented(in_fence("module {path_stem(unit.path)}", ""), unit.tree.docs, "`{unit.path}`")
+        }
+        Sense.Field { type, at } => {
+            entry = program.types[type]
+            field = entry.fields[at]
+            sign = field.private ? "-" : ""
+            note = "field at byte {offset_of(program, type, at)} · `{entry.name}` has {size_of(program, type)} bytes"
+            documented(in_fence("{entry.name}.{sign}{field.name}: {text_of(field.type)}", ""), field.docs, note)
+        }
+        Sense.Case { type, at } => {
+            entry = program.types[type]
+            documented(in_fence("{entry.name}.{case_text(entry.cases[at])}", ""), entry.cases[at].docs, "case of `{entry.name}`")
+        }
+        Sense.Payload { type, case, at } => {
+            entry = program.types[type]
+            field = entry.cases[case].fields[at]
+            in_fence("{field[0]}: {text_of(field[1])}", "in `{entry.name}.{entry.cases[case].name}`")
+        }
+        Sense.Member { type, at } => in_fence(member_text(program.types[type].members[at]), "belongs to `{program.types[type].name}`")
+        Sense.Promise { of, at } => {
+            need = program.traits[of].item.methods[at]
+            documented(in_fence(signature_text(need.name, [], need.params, need.result, none), ""), need.docs, "`{program.traits[of].item.name}` asks for it")
+        }
+        Sense.Parameter { at } => in_fence(view.scopes[at].text, "type parameter of `{view.scopes[at].of}`")
+        Sense.Unknown => ""
+    }
+}
+
+// --- parts of cards -------------------------------------------------------------------------------------------
+
+in_fence(body: str, note: str) : str {
+    card = "```super\n{body}\n```"
+    note == "" ? card : "{card}\n{note}"
+}
+
+/// The card, then the documentation, then the note.
+documented(card: str, docs: str, note: str) : str {
+    text = trim(docs)
+    if text == "" { return note == "" ? card : "{card}\n{note}" }
+    note == "" ? "{card}\n\n{text}" : "{card}\n\n{text}\n\n{note}"
+}
+
+plural(count: i64) : str => count == 1 ? "" : "s"
+
+text_of(type: TypeExpr) : str => unmarked_text(type.text())
+
++variable_type(view: Insight, key: str) : str => view.params[key] or view.types.name(view.sights.variables[key].type)
+
+variable_card(view: Insight, key: str) : str {
+    variable = view.sights.variables[key]
+    at = view.placed[key] or -1
+    sign = at > 0 && byte_at(view.source, at - 1) == 64 ? "@" : ""
+    kind = variable.is_param ? "parameter" : "local"
+    kind += sign == "@" ? " · the variable of the caller itself" : ""
+    docs = at < 0 ? "" : comment_before(view.source, at)
+    documented(in_fence("{sign}{variable.name}: {variable_type(view, key)}", ""), docs, "{kind} · module `{path_stem(view.path)}`")
+}
+
++value_type(view: Insight, id: i64) : str {
+    written = view.program.values[id].type
+    if written != none { return text_of(written) }
+    view.types.name(view.sights.values["{id}"] or Type.Any)
+}
+
+is_exported(program: Program, unit: i64, name: str) : bool => program.units[unit].exported_own.has(name)
+
+/// `+add(a: i64, b: i64): i64`; `inferred` is the result if the source says none.
++signature_text(name: str, generics: _, params: _, result: TypeExpr?, inferred: str?) : str {
+    given = params.map(|param| {
+        sign = param.changes ? "@" : ""
+        type = text_of(param.type)
+        type == "_" || param.name == "self" ? "{sign}{param.name}" : "{sign}{param.name}: {type}"
+    })
+    bounds = generics.map(with_bounds(it))
+    types = len(bounds) == 0 ? "" : "[" + bounds.join(", ") + "]"
+    gives = result == none ? inferred or "" : text_of(result)
+    "{unmarked(name)}{types}(" + given.join(", ") + ")" + (gives == "" || gives == "_" ? "" : " : {gives}")
+}
+
++function_text(view: Insight, id: i64, before: str) : str {
+    entry = view.program.functions[id]
+    item = entry.item
+    sign = item.private ? "-" : item.exported && entry.owner < 0 ? "+" : ""
+    type = view.sights.results[id]
+    inferred = view.types.name(is_any(type) ? view.sights.found["f{id}"] or type : type)
+    sign + before + signature_text(item.name, item.generics, item.params, item.result, inferred == "void" ? "" : inferred)
+}
+
+/// `Stack.` for a method of `Stack`.
++owner_text(view: Insight, id: i64) : str {
+    owner = view.program.functions[id].owner
+    owner < 0 ? "" : strip_prefix(view.program.types[owner].name, "__") + "."
+}
+
+functions_card(view: Insight, ids: _, name: str) : str {
+    if len(ids) > 1 {
+        body = ids.take(MOST_LINES).map(function_text(view, it, owner_text(view, it))).join("\n")
+        return documented(in_fence(body, ""), view.program.functions[ids[0]].item.docs, "the number of arguments says which one is meant")
+    }
+    entry = view.program.functions[ids[0]]
+    notes = []
+    if entry.owner >= 0 { @notes.push("method of `{strip_prefix(view.program.types[entry.owner].name, \"__\")}`") }
+    for entry.item.params { if it.changes { @notes.push("changes `{it.name}` of the caller (`@`)") } }
+    for entry.item.attributes {
+        if it.name != "" && it.raw != "" { @notes.push("`#{it.name}({it.raw})`") }
+    }
+    result = entry.item.result
+    if result != none {
+        when result.kind {
+            TypeKind.Optional { inner: _ } => @notes.push("may give `none`: unwrap with `or`")
+            TypeKind.Fallible { inner: _ } => @notes.push("may fail: unwrap with `or` or `or err`")
+            else => {}
+        }
+    }
+    documented(in_fence(function_text(view, ids[0], owner_text(view, ids[0])), ""), entry.item.docs, notes.join(" · "))
+}
+
+case_text(case: CaseType) : str {
+    fields = case.fields.map("{it[0]}: {text_of(it[1])}")
+    len(fields) == 0 ? case.name : "{case.name}(" + fields.join(", ") + ")"
+}
+
+member_text(member: Member) : str {
+    type = member.type
+    if member.is_type { return type == none ? "{member.name}: type" : "{member.name}: type = {text_of(type)}" }
+    type == none ? "{member.name} = …" : "{member.name}: {text_of(type)}"
+}
+
+/// `[T: Ord]`, or nothing.
++params_text(generics: _) : str => len(generics) == 0 ? "" : "[" + generics.map(with_bounds(it)).join(", ") + "]"
+
+type_entry_card(view: Insight, id: i64) : str {
+    program = view.program
+    entry = program.types[id]
+    rows = entry.members.map("    " + member_text(it))
+    if entry.is_sum {
+        for entry.cases { @rows.push("    " + case_text(it)) }
+    } else {
+        for entry.fields { @rows.push("    " + (it.private ? "-" : "") + "{it.name}: {text_of(it.type)}") }
+    }
+    for name in entry.methods {
+        item = program.functions[entry.methods[name]].item
+        if !item.private { @rows.push("    " + signature_text(item.name, item.generics, item.params, item.result, none)) }
+    }
+    more = len(rows) - MOST_LINES
+    rows = rows.take(MOST_LINES)
+    if more > 0 { @rows.push("    // … {more} more") }
+    traits = entry.traits.map(unmarked(it))
+    sign = is_exported(program, entry.unit, entry.name) || is_exported(program, entry.unit, "type " + entry.name) ? "+" : ""
+    head = sign + entry.name + params_text(entry.generics) + (len(traits) == 0 ? "" : ": " + traits.join(", "))
+    count = entry.is_sum ? len(entry.cases) : len(entry.fields)
+    what = entry.is_sum ? "case" : "field"
+    note = "{count} {what}{plural(count)}" + (len(entry.generics) > 0 ? " · generic" : " · {size_of(program, id)} bytes in the C layout")
+    documented(in_fence("{head} = \{\n" + rows.join("\n") + "\n}", ""), type_docs(program, entry), note)
+}
+
+type_docs(program: Program, entry: TypeEntry) : str {
+    for program.units[entry.unit].tree.items {
+        when it {
+            Item.Struct { item } => { if item.lo == entry.lo { return item.docs } }
+            Item.Sum { item } => { if item.lo == entry.lo { return item.docs } }
+            else => {}
+        }
+    }
+    ""
+}
+
+docs_at(program: Program, unit: i64, lo: i64) : str {
+    for program.units[unit].tree.items {
+        when it {
+            Item.Bind { item } => { if item.lo == lo { return item.docs } }
+            Item.State { item } => { if item.lo == lo { return item.docs } }
+            else => {}
+        }
+    }
+    ""
+}
+
+trait_card(item: Trait) : str {
+    rows = item.members.map("    " + member_text(it))
+    for item.methods { @rows.push("    " + signature_text(it.name, [], it.params, it.result, none)) }
+    documented(in_fence("{item.name}{params_text(item.generics)} = trait \{\n" + rows.join("\n") + "\n}", ""), item.docs, "trait")
+}
+
+/// What is worth saying about a type beside its name.
+note_of(view: Insight, type: Type) : str {
+    when type {
+        Type.Own { id } => len(view.program.types[id].generics) > 0 ? "" : "{size_of(view.program, id)} bytes in the C layout"
+        Type.Optional { of: _ } => "may be `none`: unwrap with `or`"
+        Type.Fallible { of: _ } => "may be an error: unwrap with `or` or `or err`"
+        Type.Chan { of: _ } => "channel between tasks"
+        Type.Task { of: _ } => "task: `await` gives its result"
+        Type.Shared { of: _ } => "value that all tasks see; every change is atomic"
+        else => ""
+    }
+}
+
+/// The type of the expression that ends at `at`.
+type_card(view: Insight, at: i64) : str {
+    type = view.sights.ends["{at}"] or view.sights.ends["{at + 1}"] or return in_fence("<expr>", "move the cursor onto a name, type, keyword, or `@`/`+`/`#` sigil for details")
+    in_fence(view.types.name(type), note_of(view, type))
+}
+
+hashed_card(name: str) : str {
+    known = WORDS["hashes"][name]
+    known == none ? in_fence("#{name}", "attribute or macro of this name is not known") : in_fence(known[0], known[1])
+}
+
++is_form(name: str) : bool => WORDS["hashes"].has(name)
+
+// --- signs and comments ---------------------------------------------------------------------------------------
+
+sign_card(source: str, at: i64) : str {
+    here, next = byte_at(source, at), byte_at(source, at + 1)
+    if here == 64 {
+        return in_fence("@name  |  @expr.method(…)", "in-place mutation / mutable reference. Required to write fields or pass `inout` params.")
+    }
+    if here == 43 && is_name_start(next) { return in_fence("+Name / +fn", "public export. Top-level items are private unless prefixed with `+`.") }
+    if here == 45 && is_name_start(next) { return in_fence("-field", "file-private field — visible inside this module and `test` blocks only.") }
+    if here == 35 {
+        return in_fence("#attr  |  #name = …  |  #\{ … }  |  #if / #for", "compile-time attribute, binding, or block.")
+    }
+    if here == 63 { return in_fence("T?  |  cond ? yes : no", "a `T` or `none`, which has to be unwrapped with `or`; between values, a choice.") }
+    if here == 33 && next != 61 { return in_fence("T!  |  !cond", "a value or an error: unwrap with `or` / `or err`, produce with `fail`; before a condition, its opposite.") }
+    if here == 46 && next == 123 { return in_fence(".\{ field, … }", "inferred struct literal — fills the goal type (return / param / annotated binding).") }
+    ""
+}
+
+/// The documentation comment on the line of `at`, with the lines around it, or nothing.
+comment_at(source: str, at: i64) : str {
+    from = line_start(source, at)
+    row = trim(line_from(source, from))
+    mark = starts_with(row, "///") && !starts_with(row, "////") ? "///" : starts_with(row, "//!") ? "//!" : ""
+    if mark == "" { return "" }
+    while from > 0 {
+        before = line_start(source, from - 1)
+        if !is_comment(line_from(source, before), mark) { break }
+        from = before
+    }
+    rows = []
+    while from < byte_len(source) && is_comment(line_from(source, from), mark) {
+        row = line_from(source, from)
+        @rows.push(without_mark(row, mark))
+        from += byte_len(row) + 1
+    }
+    rows.join("\n")
+}
+
+/// The comment with `///` right above the line of `at`.
+comment_before(source: str, at: i64) : str {
+    rows = []
+    from = line_start(source, at)
+    while from > 0 {
+        from = line_start(source, from - 1)
+        row = line_from(source, from)
+        if !is_comment(row, "///") { break }
+        @rows.push(without_mark(row, "///"))
+    }
+    rows.reversed().join("\n")
+}
+
+is_comment(row: str, mark: str) : bool => starts_with(trim_start(row), mark) && !starts_with(trim_start(row), "////")
+
+without_mark(row: str, mark: str) : str {
+    text = strip_prefix(trim_end(trim_start(row)), mark)
+    starts_with(text, " ") ? byte_slice(text, 1, byte_len(text)) : text
+}
+
++line_start(source: str, at: i64) : i64 {
+    from = at
+    while from > 0 && byte_at(source, from - 1) != 10 { from -= 1 }
+    from
+}
+
+line_from(source: str, from: i64) : str {
+    end = from
+    while end < byte_len(source) && byte_at(source, end) != 10 { end += 1 }
+    byte_slice(source, from, end)
+}
+
+SAMPLE = [
+    "//! Shapes.", "", "/// A place.", "/// In two dimensions.", "+Point = \{", "    x: i64", "    y: u8", "",
+    "    /// Moves it.", "    move(@self, by: i64) \{ self.x += by }", "}", "", "Shape = \{ Dot, Line(to: Point) }", "",
+    "/// The greater one.", "most[T: Ord](a: T, b: T) : T => a > b ? a : b", "", "state seen = 0", "", "+main() \{",
+    "    p = Point\{x: 1, y: 2}", "    @p.move(most(1, 2))", "    for 0..3 \{ seen += it }", "    print(p)", "}", ""
+].join("\n")
+
+card_for(view: Insight, part: str, behind: i64) : str => card_at(view, find_name(SAMPLE, part, 0) + behind)
+
+test "cards say what a name is" {
+    view = insight("/nowhere/shapes.sr", SAMPLE, {})
+    assert_eq(view.troubles.map(it.problem.message), [])
+    assert_eq(card_for(view, "Point", 0), "```super\n+Point = \{\n    x: i64\n    y: u8\n    move(@self, by: i64)\n}\n```\n\nA place.\nIn two dimensions.\n\n2 fields · 16 bytes in the C layout")
+    assert_eq(card_for(view, "move", 0), "```super\nPoint.move(@self, by: i64) : Point\n```\n\nMoves it.\n\nmethod of `Point` · changes `self` of the caller (`@`)")
+    assert_eq(card_for(view, "Line", 1), "```super\nShape.Line(to: Point)\n```\ncase of `Shape`")
+    assert_eq(card_for(view, "most", 0), "```super\nmost[T: Ord](a: T, b: T) : T\n```\n\nThe greater one.")
+    assert_eq(card_for(view, "seen", 0), "```super\nstate seen: i64\n```\nmodule value that keeps what it holds when the code is replaced · module `shapes`")
+    assert_eq(card_for(view, "p", 0), "```super\np: Point\n```\nlocal · module `shapes`")
+    assert_eq(lines(card_for(view, "it }", 0)).take(3), ["```super", "it: i64", "```"])
+    assert_eq(card_for(view, "A", 0), "A place.\nIn two dimensions.")
+    #assert(starts_with(card_for(view, "for", 0), "```super\n"))
+}

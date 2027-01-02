@@ -1,0 +1,368 @@
+//! Signatures by the names of JSON Web Tokens: ECDSA, RSA and Ed25519.
+//!
+//! Private keys are PKCS #8, public ones `SubjectPublicKeyInfo`, both in DER.
+
+use big.{bit_length, from_bytes, is_equal, is_less, is_zero, shifted, sum, to_bytes, widened}
+use curve.{Curve, p256, p384, p521}
+use der.{bits, BITS, FIRST, integer, INTEGER, joined, NAME, NULL, OCTETS, part, Reader, SECOND, sequence, SEQUENCE}
+use ed25519.{is_signed as is_signed_ed, public_of, signed as signed_ed}
+use p256.{base_multiple, multiple, sum_of_multiples}
+use p384.{large_base_multiple, large_multiple, large_sum_of_multiples}
+use p521.{huge_base_multiple, huge_sum_of_multiples}
+use rsa.{hash_of, is_signed as is_signed_rsa, new_key, PrivateKey, PublicKey, read_private, read_public, sign as sign_rsa}
+use words.{data_of, is_same}
+
+/// What an algorithm needs: the names of its keys in DER, and the size of its hash.
++Algorithm = {
+    kind: str
+    curve: str
+    hash_size: i64
+    // How many bytes a coordinate has.
+    size: i64
+    // Is a signature of ECDSA written in DER, as in certificates, and does one of RSA have a salt?
+    is_der: bool
+    is_salted: bool
+}
+
+algorithm(name: str) : Algorithm! {
+    when name {
+        "ES256" => Algorithm{kind: EC, curve: P256, hash_size: 32, size: 32, is_der: false, is_salted: false}
+        "ES384" => Algorithm{kind: EC, curve: P384, hash_size: 48, size: 48, is_der: false, is_salted: false}
+        "ES256/der" => Algorithm{kind: EC, curve: P256, hash_size: 32, size: 32, is_der: true, is_salted: false}
+        "ES384/der" => Algorithm{kind: EC, curve: P384, hash_size: 48, size: 48, is_der: true, is_salted: false}
+        "RS256" => Algorithm{kind: RSA, curve: "", hash_size: 32, size: 0, is_der: false, is_salted: false}
+        "RS384" => Algorithm{kind: RSA, curve: "", hash_size: 48, size: 0, is_der: false, is_salted: false}
+        "RS512" => Algorithm{kind: RSA, curve: "", hash_size: 64, size: 0, is_der: false, is_salted: false}
+        "PS256" => Algorithm{kind: RSA, curve: "", hash_size: 32, size: 0, is_der: false, is_salted: true}
+        "EdDSA" => Algorithm{kind: ED, curve: "", hash_size: 64, size: 0, is_der: false, is_salted: false}
+        else => fail "sign: there is no algorithm `{name}`"
+    }
+}
+
+/// The names of the kinds of keys and of the curves (OIDs).
++EC = "2a8648ce3d0201"
++RSA = "2a864886f70d010101"
++ED = "2b6570"
++P256 = "2a8648ce3d030107"
++P384 = "2b81040022"
++P521 = "2b81040023"
+/// The sizes of a coordinate.
+SIZES = {[P256]: 32, [P384]: 48, [P521]: 66}
+/// The kinds of keys and their curves, for certificates and TLS.
+KINDS = [[EC, P256], [EC, P384], [RSA, ""], [ED, ""], [EC, P521]]
+BAD_KEY = "sign: this is no private key for the algorithm"
+
+curve_of(a: Algorithm) : Curve => a.curve == P256 ? p256() : a.curve == P384 ? p384() : p521()
+
+named(name: str) : _ => part(NAME, host.sys_hex_decode(name))
+
+/// What kind of key follows.
+key_kind(a: Algorithm) : _ {
+    sequence([named(a.kind)] + (a.kind == EC ? [named(a.curve)] : a.kind == RSA ? [part(NULL, host.sys_bytes_new(0))] : []))
+}
+
+/// Reads that. Public keys for RSA may say anything about it.
+read_kind(r: Reader, a: Algorithm, is_public: bool) : bool {
+    name = @r.take(NAME) or return false
+    if host.sys_hex_encode(name.bytes()) != a.kind { return false }
+    if a.kind == EC { return read_curve(r, a) }
+    if a.kind == ED { return r.is_empty() }
+    if is_public { return true }
+    nothing = @r.take(NULL) or return false
+    nothing.is_empty() && r.is_empty()
+}
+
+read_curve(r: Reader, a: Algorithm) : bool {
+    name = @r.take(NAME) or return false
+    host.sys_hex_encode(name.bytes()) == a.curve && r.is_empty()
+}
+
+/// The multiple of the base of the curve that belongs to a secret number.
+public_point(a: Algorithm, secret: [i64]) : _ {
+    count = to_bytes(secret, a.size)
+    uncompressed(
+        a.curve == P256 ? base_multiple(count)
+        : a.curve == P384 ? large_base_multiple(count)
+        : huge_base_multiple(count),
+    )
+}
+
+uncompressed(coordinates: _) : _ {
+    head = host.sys_bytes_new(1)
+    head[0] = 4
+    joined([head, coordinates])
+}
+
+/// The point that bytes stand for, not shortened, or none if the curve does not have it. The first one is 4, or has the lowest bit of
+/// y: then y is left out after 2 and 3, and is there after 6 and 7.
+read_point(c: Curve, data: _, size: i64) : _? {
+    if len(data) == 0 { return none }
+    head = data[0]
+    is_short = head == 2 || head == 3
+    if !is_short && head != 4 && head >>> 1 != 3 || len(data) != (is_short ? 1 + size : 1 + 2 * size) { return none }
+    f = c.field
+    x = from_bytes(data, 1, 1 + size, 1)
+    y = [0]
+    if is_short && is_less(x, f.m) {
+        // The prime is of the form 4k + 3: a root is the power k + 1.
+        y = f.leave(f.power(c.side(f.enter(x)), shifted(sum(f.m, [1]), 2)))
+        if (y[0] & 1) != (head & 1) { y = f.leave(f.minus([0; len(y)], f.enter(y))) }
+    } else if !is_short {
+        y = from_bytes(data, 1 + size, 1 + 2 * size, 1)
+        if head != 4 && (y[0] & 1) != (head & 1) { return none }
+    }
+    if !is_less(x, f.m) || !is_less(y, f.m) || !c.has(x, y) { return none }
+    uncompressed(joined([to_bytes(x, size), to_bytes(y, size)]))
+}
+
+/// A secret number from 1 to the order of the curve.
+random(c: Curve) : [i64] {
+    n = [0]
+    // With 64 bits more than needed no number is likelier than others. A part of a number has less than 7 bytes.
+    size = 7 * len(c.order.m) + 8
+    while is_zero(n) { n = c.order.leave(c.order.enter(from_bytes(host.sys_rand_bytes(size), 0, size, 1))) }
+    n
+}
+
+new_curve_key(a: Algorithm) : _ {
+    c = curve_of(a)
+    secret = random(c)
+    point = public_point(a, secret)
+    sequence([integer([1]), part(OCTETS, to_bytes(secret, a.size)), part(SECOND, bits(point))])
+}
+
++sys_sign_new(name: _) : _! {
+    a = algorithm("{name}") or err { fail err }
+    key = a.kind == EC ? new_curve_key(a) : a.kind == ED ? part(OCTETS, host.sys_rand_bytes(32)) : new_key().written()
+    sequence([integer([0]), key_kind(a), part(OCTETS, key)])
+}
+
+/// The key in PKCS #8, and the public one if that stands behind it.
+Wrapped = {
+    key: Reader
+    public: _
+}
+
+unwrapped(a: Algorithm, data: _) : Wrapped? {
+    outside = Reader.of(data)
+    all = @outside.take(SEQUENCE) or return none
+    version = @all.number() or return none
+    kind = @all.take(SEQUENCE) or return none
+    key = @all.take(OCTETS) or return none
+    if len(version) > 1 || version[0] > 1 || !read_kind(kind, a, false) { return none }
+    if all.begins(FIRST) { _ = @all.take(FIRST) or return none }
+    public = none
+    if version[0] == 1 && all.begins(SECOND) {
+        // These are bits without a tag of their own.
+        content = (@all.take(SECOND) or return none).bytes()
+        if len(content) == 0 || content[0] != 0 || a.kind != ED { return none }
+        public = host.sys_bytes_slice(content, 1, len(content))
+    }
+    all.is_empty() ? Wrapped{key, public} : none
+}
+
+/// The secret number of a key for a curve, if it fits to the point that comes with it.
+curve_secret(a: Algorithm, c: Curve, r: Reader) : [i64]? {
+    list = @r.take(SEQUENCE) or return none
+    version = @list.number() or return none
+    octets = @list.take(OCTETS) or return none
+    if !is_equal(version, [1]) || !r.is_empty() { return none }
+    secret = widened(from_bytes(octets.data, octets.at, octets.end, 1), len(c.order.m))
+    if is_zero(secret) || !is_less(secret, c.order.m) { return none }
+    if list.begins(FIRST) {
+        parameters = @list.take(FIRST) or return none
+        if !read_curve(parameters, a) { return none }
+    }
+    if list.begins(SECOND) {
+        inside = @list.take(SECOND) or return none
+        given = read_point(c, @inside.bits() or return none, a.size) or return none
+        if !inside.is_empty() { return none }
+        if given != public_point(a, secret) { return none }
+    }
+    list.is_empty() ? secret : none
+}
+
+/// The seed of a key for Ed25519.
+seed_of(w: Wrapped) : _? {
+    r = w.key
+    seed = (@r.take(OCTETS) or return none).bytes()
+    if len(seed) != 32 || !r.is_empty() { return none }
+    w.public == none || w.public == public_of(seed) ? seed : none
+}
+
+public_bits(a: Algorithm, w: Wrapped) : _? {
+    if a.kind == RSA { return (read_private(w.key) or return none).public.written() }
+    if a.kind == ED { return public_of(seed_of(w) or return none) }
+    c = curve_of(a)
+    secret = curve_secret(a, c, w.key) or return none
+    public_point(a, secret)
+}
+
++sys_sign_public(name: _, key: _) : _! {
+    a = algorithm("{name}") or err { fail err }
+    w = unwrapped(a, data_of(key)) or { fail BAD_KEY }
+    content = public_bits(a, w) or { fail BAD_KEY }
+    sequence([key_kind(a), bits(content)])
+}
+
+/// The number that is signed for a message.
+hash_number(a: Algorithm, message: _) : [i64] {
+    // Only as many bits as the order of the curve has.
+    from_bytes(hash_of(message, a.hash_size), 0, a.hash_size < a.size ? a.hash_size : a.size, 1)
+}
+
+sign_curve(a: Algorithm, c: Curve, secret: [i64], message: _) : _ {
+    n = c.order
+    hash = n.enter(hash_number(a, message))
+    r = [0]
+    s = [0]
+    while is_zero(r) || is_zero(s) {
+        k = random(c)
+        r = n.leave(n.enter(from_bytes(public_point(a, k), 1, 1 + a.size, 1)))
+        s = n.leave(n.times(n.inverted(n.enter(k)), n.plus(hash, n.times(n.enter(r), n.enter(secret)))))
+    }
+    a.is_der ? sequence([integer(r), integer(s)]) : joined([to_bytes(r, a.size), to_bytes(s, a.size)])
+}
+
++sys_sign(name: _, key: _, message: _) : _! {
+    a = algorithm("{name}") or err { fail err }
+    w = unwrapped(a, data_of(key)) or { fail BAD_KEY }
+    made(a, secret_of(a, w) or { fail BAD_KEY }, data_of(message)) or { fail "sign: the key cannot sign" }
+}
+
+/// The two numbers of a signature with ECDSA.
+read_signature(a: Algorithm, data: _) : [[i64]]? {
+    size = a.size
+    if !a.is_der { return len(data) == 2 * size ? [from_bytes(data, 0, size, 1), from_bytes(data, size, 2 * size, 1)] : none }
+    r = Reader.of(data)
+    list = @r.take(SEQUENCE) or return none
+    first = @list.number() or return none
+    second = @list.number() or return none
+    list.is_empty() && r.is_empty() ? [first, second] : none
+}
+
+is_signed_curve(a: Algorithm, key: _, message: _, signature: _) : bool? {
+    c = curve_of(a)
+    n = c.order
+    point = read_point(c, key, a.size) or return none
+    numbers = read_signature(a, signature) or return none
+    r, s = numbers[0], numbers[1]
+    if is_zero(r) || is_zero(s) || !is_less(r, n.m) || !is_less(s, n.m) { return none }
+    w = n.inverted(n.enter(s))
+    u = n.leave(n.times(n.enter(hash_number(a, message)), w))
+    v = n.leave(n.times(n.enter(r), w))
+    by, times = to_bytes(u, a.size), to_bytes(v, a.size)
+    sum_ = a.curve == P256 ? sum_of_multiples(by, point, 1, times)
+    : a.curve == P384 ? large_sum_of_multiples(by, point, 1, times)
+    : huge_sum_of_multiples(by, point, 1, times)
+    is_equal(n.leave(n.enter(from_bytes(sum_, 0, a.size, 1))), r)
+}
+
+/// What is inside of a public key in DER, or none.
+public_content(a: Algorithm, data: _) : _? {
+    r = Reader.of(data)
+    all = @r.take(SEQUENCE) or return none
+    kind = @all.take(SEQUENCE) or return none
+    content = @all.bits() or return none
+    all.is_empty() && read_kind(kind, a, true) ? content : none
+}
+
+/// The algorithm for a public key (`SubjectPublicKeyInfo`) and a hash, as certificates and TLS use it, or none for
+/// other kinds of keys.
++algorithm_for(key: _, hash_size: i64, is_salted: bool) : Algorithm? {
+    for KINDS {
+        a = Algorithm{kind: it[0], curve: it[1], hash_size, size: SIZES[it[1]] or 0, is_der: true, is_salted}
+        if public_content(a, key) != none { return a }
+    }
+    none
+}
+
+/// Is it the signature of the owner of that key?
++is_signed_with(a: Algorithm, key: _, message: _, signature: _) : bool {
+    is_right(a, public_content(a, key) or return false, message, signature)
+}
+
+/// A private key in PKCS #8 from one block of PEM with that name, for this algorithm or not.
++wrapped_key(label: str, data: _) : _? {
+    if label == "PRIVATE KEY" { return data }
+    if label == "RSA PRIVATE KEY" {
+        return sequence([integer([0]), sequence([named(RSA), part(NULL, host.sys_bytes_new(0))]), part(OCTETS, data)])
+    }
+    // The curve stands inside of the key.
+    r = Reader.of(data)
+    list = @r.take(SEQUENCE) or return none
+    _ = @list.number() or return none
+    _ = @list.take(OCTETS) or return none
+    curve = (@list.take(FIRST) or return none).bytes()
+    sequence([integer([0]), sequence([named(EC), curve]), part(OCTETS, data)])
+}
+
+/// What a private key signs with, or none if it is no key that can be used.
++key_pair(key: _) : KeyPair? {
+    for KINDS {
+        a = Algorithm{kind: it[0], curve: it[1], hash_size: 32, size: SIZES[it[1]] or 0, is_der: true, is_salted: false}
+        w = unwrapped(a, key) or { continue }
+        content = public_bits(a, w) or return none
+        secret = secret_of(a, w) or return none
+        return KeyPair{public: sequence([key_kind(a), bits(content)]), a, secret}
+    }
+    none
+}
+
++KeyPair = {
+    public: _
+    a: Algorithm
+    secret: _
+
+    /// None if the key is too small for that.
+    signed(self, message: _, hash_size: i64, is_salted: bool) : _? {
+        a = self.a
+        a.hash_size = hash_size
+        a.is_salted = is_salted
+        made(a, self.secret, message)
+    }
+}
+
+/// What the algorithm needs of a private key.
+secret_of(a: Algorithm, w: Wrapped) : _? {
+    if a.kind == ED { return seed_of(w) }
+    if a.kind == RSA { return read_private(w.key) }
+    curve_secret(a, curve_of(a), w.key)
+}
+
+made(a: Algorithm, secret: _, message: _) : _? {
+    if a.kind == ED { return signed_ed(secret, message) }
+    if a.kind == RSA { return sign_rsa(secret, message, a.hash_size, a.is_salted) }
+    sign_curve(a, curve_of(a), secret, message)
+}
+
+/// The secret number for an exchange on a curve, and the point for the other side.
++new_exchange(is_large: bool) : [_] {
+    a = algorithm(is_large ? "ES384" : "ES256") or return []
+    secret = random(curve_of(a))
+    [secret, public_point(a, secret)]
+}
+
+/// What both sides know after an exchange, or none if the other one has sent no point.
++exchanged(is_large: bool, secret: _, point: _) : _? {
+    c = is_large ? p384() : p256()
+    size = is_large ? 48 : 32
+    if len(point) == 0 || point[0] != 4 { return none }
+    other = read_point(c, point, size) or return none
+    count = to_bytes(secret, size)
+    host.sys_bytes_slice(is_large ? large_multiple(other, 1, count) : multiple(other, 1, count), 0, size)
+}
+
+is_right(a: Algorithm, content: _, message: _, signature: _) : bool {
+    if a.kind == EC { return is_signed_curve(a, content, message, signature) or false }
+    if a.kind == ED { return is_signed_ed(content, message, signature) }
+    public = read_public(Reader.of(content)) or return false
+    is_signed_rsa(public, message, signature, a.hash_size, a.is_salted)
+}
+
++sys_sign_ok(name: _, key: _, message: _, signature: _) : _! {
+    a = algorithm("{name}") or err { fail err }
+    data = data_of(key)
+    // A key may also stand there alone.
+    is_right(a, public_content(a, data) or data, data_of(message), data_of(signature))
+}

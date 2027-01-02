@@ -1,0 +1,232 @@
+//! std.sec.sign — digital signatures: ECDSA, RSA and Ed25519
+//!
+//! Import with:
+//!   use std.sec.sign
+//!
+//!   key    = SignKey.new("ES256") or err { return }
+//!   sig    = key.sign("the message") or err { return }
+//!   public = key.public() or err { return }
+//!   public.verifies("the message", sig)          // true
+//!
+//! The owner of a private key signs; everyone with the public key can check it. Keys travel as PEM
+//! texts, the way other programs write and read them:
+//!
+//!   key    = SignKey.from_pem("RS256", fs_read_str("private.pem") or "") or err { return }
+//!   public = VerifyKey.from_pem("RS256", fs_read_str("public.pem") or "") or err { return }
+//!
+//! Algorithms go by their names in JSON Web Tokens:
+//!
+//!   ES256  ECDSA with P-256 and SHA-256       RS256 RS384 RS512  RSA PKCS#1 v1.5
+//!   ES384  ECDSA with P-384 and SHA-384       PS256              RSA-PSS with SHA-256
+//!   EdDSA  Ed25519
+//!
+//! An ECDSA signature is the two numbers of RFC 7518. Certificates, passkeys and OpenSSL pack the
+//! same numbers as ASN.1: name the algorithm `ES256/der` or `ES384/der` for those. RSA keys must have
+//! 2048 to 8192 bits. A key belongs to one algorithm, so that nobody who sends a signature can choose
+//! a weaker one.
+
+use std.fmt.json
+use std.sec.encoding
+use std.sec.x509
+
+/// The algorithms of this module.
++SIGN_ALGORITHMS = ["ES256", "ES384", "ES256/der", "ES384/der", "RS256", "RS384", "RS512", "PS256", "EdDSA"]
+
+/// Label of a private key in a PEM file.
+SIGN_PRIVATE = "PRIVATE KEY"
+/// Label of a public key in a PEM file.
+SIGN_PUBLIC = "PUBLIC KEY"
+
+/// Bytes as the host takes them.
+sg_bytes(data: _) : _ => host.sys_bytes_concat(data, "")
+
+/// Bytes as a list, the form of `std.sec.x509`.
+sg_list(data: _) : _ {
+    out = []
+    for 0..host.sys_arr_len(data) { out = host.sys_arr_push(out, data[it]) }
+    out
+}
+
+/// A private key. Printing it shows only the algorithm.
++SignKey: Display, Debug = {
+    alg: str
+    -der: _
+
+    display(self) : str => "SignKey({self.alg}, ***)"
+    debug(self) : str => "SignKey({self.alg}, ***)"
+
+    /// A new key. One for RSA has 3072 bits and takes a moment.
+    new(alg: str) : SignKey! {
+        der = host.sys_sign_new(alg) or err { fail err }
+        SignKey{alg, der}
+    }
+
+    /// The key in a PEM text (PKCS#8, `BEGIN PRIVATE KEY`).
+    from_pem(alg: str, text: str) : SignKey! {
+        der = pem_decode_label(text, SIGN_PRIVATE) or err { fail "sign: {err}" }
+        key = SignKey{alg, der: sg_bytes(der)}
+        _ = key.public() or err { fail err }
+        key
+    }
+
+    /// The key as a PEM text. Whoever reads it can sign.
+    to_pem(self) : str => pem_encode(SIGN_PRIVATE, sg_list(self.der))
+
+    /// The key that checks what this one signs.
+    public(self) : VerifyKey! {
+        der = host.sys_sign_public(self.alg, self.der) or err { fail err }
+        VerifyKey{alg: self.alg, der}
+    }
+
+    /// The signature of a text or of bytes.
+    sign(self, message: _) : _! => host.sys_sign(self.alg, self.der, sg_bytes(message)) or err { fail err }
+}
+
+/// A public key.
++VerifyKey: Display = {
+    alg: str
+    -der: _
+
+    display(self) : str => "VerifyKey({self.alg})"
+
+    /// The key in a PEM text: `BEGIN PUBLIC KEY`, or a certificate.
+    from_pem(alg: str, text: str) : VerifyKey! {
+        ensure SIGN_ALGORITHMS.index_of(alg) >= 0 else { fail "sign: there is no algorithm `{alg}`" }
+        block = pem_decode(text) or err { fail "sign: {err}" }
+        if block.label == "CERTIFICATE" {
+            cert = x509_parse(block.der) or err { fail "sign: {err}" }
+            return VerifyKey.of_certificate(alg, cert) or err { fail err }
+        }
+        ensure block.label == SIGN_PUBLIC else { fail "sign: this is a {block.label}, not a {SIGN_PUBLIC}" }
+        VerifyKey{alg, der: sg_bytes(block.der)}
+    }
+
+    /// The key that a certificate is about. This does not test the certificate.
+    of_certificate(alg: str, cert: X509Cert) : VerifyKey! {
+        VerifyKey.of_parts(alg, cert.key_oid, cert.curve_oid, cert.key_bytes) or err { fail err }
+    }
+
+    /// The key from its algorithm, its curve ("" for none) and its bits.
+    of_parts(alg: str, key_oid: str, curve_oid: str, bits: _) : VerifyKey! {
+        kind = [der_oid(key_oid) or err { fail "sign: {err}" }]
+        if curve_oid != "" { kind = host.sys_arr_push(kind, der_oid(curve_oid) or err { fail "sign: {err}" }) }
+        if key_oid == "1.2.840.113549.1.1.1" { kind = host.sys_arr_push(kind, der_null()) }
+        VerifyKey{alg, der: sg_bytes(der_seq([der_seq(kind), der_bits(bits, 0)]))}
+    }
+
+    /// The key in a JSON Web Key (RFC 7517), as the `jwks_uri` of a sign-in service lists them. The
+    /// member `alg` counts, or else what the kind of key says.
+    from_jwk(text: str) : VerifyKey! {
+        part = |name| => sg_list(base64_decode_bytes(json_get_str(text, name) or "") or [])
+        curve = json_get_str(text, "crv") or ""
+        alg = json_get_str(text, "alg") or ""
+        when json_get_str(text, "kty") or "" {
+            "RSA" => {
+                n, e = part("n"), part("e")
+                ensure len(n) > 0 && len(e) > 0 else { fail "sign: an RSA key needs n and e" }
+                if alg == "" { alg = "RS256" }
+                ensure alg[0..2] == "RS" || alg == "PS256" else { fail "sign: an RSA key for `{alg}`" }
+                VerifyKey.of_parts(alg, "1.2.840.113549.1.1.1", "", der_seq([der_int_bytes(n), der_int_bytes(e)])) or err { fail err }
+            }
+            "EC" => {
+                size = curve == "P-256" ? 32 : 48
+                want = curve == "P-256" ? "ES256" : "ES384"
+                ensure curve == "P-256" || curve == "P-384" else { fail "sign: no support for the curve `{curve}`" }
+                ensure alg == "" || alg == want else { fail "sign: a {curve} key for `{alg}`" }
+                x, y = part("x"), part("y")
+                ensure len(x) == size && len(y) == size else { fail "sign: x and y of a {curve} key have {size} bytes" }
+                oid = curve == "P-256" ? "1.2.840.10045.3.1.7" : "1.3.132.0.34"
+                VerifyKey.of_parts(want, "1.2.840.10045.2.1", oid, der_join([[4], x, y])) or err { fail err }
+            }
+            "OKP" => {
+                x = part("x")
+                ensure curve == "Ed25519" && len(x) == 32 else { fail "sign: no support for the curve `{curve}`" }
+                VerifyKey.of_parts("EdDSA", "1.3.101.112", "", x) or err { fail err }
+            }
+            else => fail "sign: no JSON Web Key with a public key"
+        }
+    }
+
+    /// The key as a PEM text.
+    to_pem(self) : str => pem_encode(SIGN_PUBLIC, sg_list(self.der))
+
+    /// The same key for another algorithm, for example `ES256/der`.
+    with_alg(self, alg: str) : VerifyKey => VerifyKey{alg, der: self.der}
+
+    /// Did the owner of the private key sign exactly this message?
+    verifies(self, message: _, signature: _) : bool {
+        host.sys_sign_ok(self.alg, self.der, sg_bytes(message), sg_bytes(signature)) or false
+    }
+}
+
+/// Did the holder of `parent` sign `child`? This tests the signature alone; `x509_issued_by` tests
+/// whether `parent` may sign certificates.
++sign_certificate_ok(child: X509Cert, parent: X509Cert) : bool {
+    alg = when child.sig_oid {
+        "1.2.840.10045.4.3.2" => "ES256/der"
+        "1.2.840.10045.4.3.3" => "ES384/der"
+        "1.2.840.113549.1.1.11" => "RS256"
+        "1.2.840.113549.1.1.12" => "RS384"
+        "1.2.840.113549.1.1.13" => "RS512"
+        "1.3.101.112" => "EdDSA"
+        else => return false
+    }
+    key = VerifyKey.of_certificate(alg, parent) or err { return false }
+    key.verifies(child.tbs, child.sig_bytes)
+}
+
+test "every algorithm signs, and accepts nothing else" {
+    for SIGN_ALGORITHMS {
+        key = SignKey.new(it) or err { panic err }
+        public = key.public() or err { panic err }
+        sig = key.sign("message") or err { panic err }
+        #assert(public.verifies("message", sig))
+        #assert(public.verifies([109, 101, 115, 115, 97, 103, 101], sig))
+        #assert(!public.verifies("Message", sig) && !public.verifies("message", "") && !public.verifies("message", "message"))
+        #assert(!((SignKey.new(it) or err { panic err }).public() or err { panic err }).verifies("message", sig))
+        // Through the text form.
+        again = SignKey.from_pem(it, key.to_pem()) or err { panic err }
+        read = VerifyKey.from_pem(it, public.to_pem()) or err { panic err }
+        #assert(read.verifies("m2", again.sign("m2") or ""))
+        assert_eq("{key} {public}", "SignKey({it}, ***) VerifyKey({it})")
+    }
+    #assert_err(SignKey.new("none"), "sign: there is no algorithm `none`")
+    #assert(host.__is_err(SignKey.from_pem("ES256", (SignKey.new("EdDSA") or err { panic err }).to_pem())))
+    #assert(host.__is_err(VerifyKey.from_pem("ES256", "")) && host.__is_err(VerifyKey.from_pem("HS256", "")))
+}
+
+test "a published signature with Ed25519 (RFC 8037)" {
+    jwk = "\{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\"}"
+    key = VerifyKey.from_jwk(jwk) or err { panic err }
+    sig = base64_decode_bytes("hgyY0il_MGCjP0JzlnLWG1PPOt7-09PGcvMg3AIbQR6dWbhijcNR4ki4iylGjg5BhVsPt9g7sVvpAr_MuM0KAg") or []
+    #assert(key.verifies("eyJhbGciOiJFZERTQSJ9.RXhhbXBsZSBvZiBFZDI1NTE5IHNpZ25pbmc", sig))
+}
+
+test "published signatures with ECDSA and RSA (RFC 7515)" {
+    ec = VerifyKey.from_jwk("\{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU\",\"y\":\"x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0\"}") or err { panic err }
+    payload = "eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ"
+    sig = base64_decode_bytes("DtEhU3ljbEg8L38VWAfUAqOyKAM6-Xx-F4GawxaepmXFCgfTjDxw5djxLa8ISlSApmWQxfKTUJqPP3-Kg6NU1Q") or []
+    #assert(ec.verifies("eyJhbGciOiJFUzI1NiJ9.{payload}", sig) && !ec.verifies("eyJhbGciOiJFUzI1NiJ9.{payload}x", sig))
+    n = "ofgWCuLjybRlzo0tZWJjNiuSfb4p4fAkd_wWJcyQoTbji9k0l8W26mPddxHmfHQp-Vaw-4qPCJrcS2mJPMEzP1Pt0Bm4d4QlL-yRT-SFd2lZS-pCgNMsD1W_YpRPEwOWvG6b32690r2jZ47soMZo9wGzjb_7OMg0LOL-bSf63kpaSHSXndS5z5rexMdbBYUsLA9e-KXBdQOS-UTo7WTBEMa2R2CapHg665xsmtdVMTBQY4uDZlxvb3qCo5ZwKh9kG4LT6_I5IhlJH7aGhyxXFvUK-DWNmoudF8NAco9_h9iaGNj8q2ethFkMLs91kzk2PAcDTW9gb54h4FRWyuXpoQ"
+    rsa = VerifyKey.from_jwk("\{\"kty\":\"RSA\",\"n\":\"{n}\",\"e\":\"AQAB\"}") or err { panic err }
+    rs = base64_decode_bytes("cC4hiUPoj9Eetdgtv3hF80EGrhuB__dzERat0XF9g2VtQgr9PJbu3XOiZj5RZmh7AAuHIm4Bh-0Qc_lF5YKt_O8W2Fp5jujGbds9uJdbF9CUAr7t1dnZcAcQjbKBYNX4BAynRFdiuB--f_nZLgrnbyTyWzO75vRK5h6xBArLIARNPvkSjtQBMHlb1L07Qe7K0GarZRmB_eSN9383LcOLn6_dO--xi12jzDwusC-eOkHWEsqtFZESc6BfI7noOPqvhJ1phCnvWh6IeYI2w9QOYEUipUTI8np6LbgGY9Fs98rqVt5AXLIhWkWywlVmtVrBp0igcN_IoypGlUPQGe77Rw") or []
+    #assert(rsa.verifies("eyJhbGciOiJSUzI1NiJ9.{payload}", rs))
+}
+
+test "keys from JSON that make no sense" {
+    for ["", "{}", "{\"kty\":\"oct\",\"k\":\"AA\"}", "{\"kty\":\"RSA\",\"n\":\"AQ\"}", "{\"kty\":\"EC\",\"crv\":\"P-521\"}", "{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"AA\",\"y\":\"AA\"}", "{\"kty\":\"OKP\",\"crv\":\"X25519\",\"x\":\"AA\"}", "{\"kty\":\"RSA\",\"n\":\"AQ\",\"e\":\"AQ\",\"alg\":\"HS256\"}"] {
+        #assert(host.__is_err(VerifyKey.from_jwk(it)))
+    }
+}
+
+SG_ROOT = "-----BEGIN CERTIFICATE-----\nMIIB4TCCAWagAwIBAgIBBzAKBggqhkjOPQQDAzAnMRAwDgYDVQQKDAdSb290IENB\nMRMwEQYDVQQDDApTdXBlciBSb290MB4XDTI1MDYxNTEyMDAwMFoXDTQ1MDYxNTEy\nMDAwMFowJzEQMA4GA1UECgwHUm9vdCBDQTETMBEGA1UEAwwKU3VwZXIgUm9vdDB2\nMBAGByqGSM49AgEGBSuBBAAiA2IABJl1A4aqqUfginpW3Rm4Ry/yaB81YpReICRD\nJWnAyH2oM9jTzIwMYkjimJauHoUCg1Z9pUHCX6/+MOvhaUrjhWcyR1hbn7j/uVWb\nV+m9Mq1gnqbcwWM/owQ58AgQ0GFYhqNmMGQwEgYDVR0TAQH/BAgwBgEB/wIBAjAO\nBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFIS3boUO2fptg/uNZ6IBJUumgZ+9MB8G\nA1UdIwQYMBaAFIS3boUO2fptg/uNZ6IBJUumgZ+9MAoGCCqGSM49BAMDA2kAMGYC\nMQCGJOQTbWk9B1tknV3flWVD4pzpsMFw1Nj/12C/cMF+HGyY91zJAW+YGjThHF7w\nzEwCMQCTH5NNskIAD1h8uYomIW51v7dm8t3Ra6PRQBh5YHAd+FJymcPEg2zkWlIc\nd0g9J7M=\n-----END CERTIFICATE-----\n"
+
+test "the signature of a certificate" {
+    root = x509_parse_pem(SG_ROOT) or err { panic err }
+    #assert(sign_certificate_ok(root, root) && x509_issued_by(root, root))
+    changed = root
+    changed.tbs[20] = changed.tbs[20] ^ 1
+    #assert(!sign_certificate_ok(changed, root))
+    key = VerifyKey.from_pem("ES384/der", SG_ROOT) or err { panic err }
+    #assert(key.verifies(root.tbs, root.sig_bytes) && !key.verifies(root.tbs, ""))
+}

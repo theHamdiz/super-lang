@@ -1,0 +1,486 @@
+//! std.ai.mcp_client -- the client side of the Model Context Protocol
+//!
+//! Import: use std.ai.mcp_client
+//!
+//! An MCP server offers tools, resources and prompts to a program that talks to a language model.
+//! The client starts one and speaks to it over its input and output, or reaches one by HTTP:
+//!
+//!   c = McpClient.stdio("super", ["mcp"]) or err { return }     // or McpClient.http(url)
+//!   _ = @c.initialize() or err { return }
+//!   for @c.list_tools() or [] { print("{it.name}: {it.description}") }
+//!   answer = @c.call_tool("echo", "\{\"text\":\"hi\"}") or err { return }
+//!   print(mcp_text(answer))
+//!   @c.close()
+//!
+//! `initialize` comes first. Results are JSON texts for `std.fmt.json`; `mcp_text` takes the text
+//! out of one. A call fails when the server answers with an error, says nothing for `timeout_ms`,
+//! or ends. The answer of a tool that failed at its work is a result too: see `mcp_is_error`.
+//!
+//! `McpClient.mock()` is a session without a server, for tests: it answers from the tools and results
+//! registered with `add_mock_tool` and `set_mock_result`.
+
+use std.core.str
+use std.fmt.json
+use std.net.http
+use std.net.jsonrpc
+use std.net.sse
+use std.sys.proc
+
+/// The version of the protocol that `initialize` offers.
++MCP_VERSION = "2025-06-18"
+
+/// The versions that a server may choose instead.
+MCP_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+
+/// How the client reaches its server.
+McpTransport = {
+    Stdio
+    Http
+    /// No server: for tests.
+    Mock
+}
+
+/// A tool that a server offers.
++McpTool = {
+    name: str = ""
+    description: str = ""
+    /// JSON Schema of the arguments.
+    input_schema: str = "{}"
+}
+
+/// Something that a server lets a client read.
++McpResource = {
+    uri: str = ""
+    name: str = ""
+    description: str = ""
+    mime_type: str = ""
+}
+
+/// A prompt that a server has prepared.
++McpPrompt = {
+    name: str = ""
+    description: str = ""
+}
+
+/// A session with one server. It ends with its last holder, or with `close`.
++McpClient = {
+    -transport: McpTransport = McpTransport.Mock
+    /// Longest wait for an answer, in milliseconds.
+    timeout_ms: i64 = 60000
+    /// What the server sent last on `notifications/…`, as method names, at most 100.
+    notifications: [str] = []
+    closed: bool = false
+    -calls: RpcCalls = RpcCalls.new()
+    -child: ProcChild? = none
+    -decoder: RpcDecoder = RpcDecoder.new(RpcFraming.Lines, RPC_MAX_MESSAGE)
+    -web: Client? = none
+    -url: str = ""
+    -headers: [str] = []
+    -session: str = ""
+    -version: str = ""
+    -mock_tools: [McpTool] = []
+    -mock_results: {str: str} = {}
+
+    /// Start `program` and talk to it over its input and output. Its error messages go to the ones
+    /// of this program.
+    stdio(program: str, args: [str]) : McpClient! {
+        McpClient.over(ProcCommand{program, args}) or err { fail err }
+    }
+
+    /// `stdio` for a command with a directory or environment of its own.
+    over(command: ProcCommand) : McpClient! {
+        command.stdin = ProcStream.Pipe
+        command.stdout = ProcStream.Pipe
+        child = command.start() or err { fail "mcp: {err}" }
+        McpClient{transport: McpTransport.Stdio, child}
+    }
+
+    /// The server at `url` (streamable HTTP).
+    http(url: str) : McpClient => McpClient{transport: McpTransport.Http, url, web: Client.new()}
+
+    /// Send this header with every request over HTTP, for example `Authorization`.
+    add_header(@self, name: str, value: str) {
+        @self.headers.push(name)
+        @self.headers.push(value)
+    }
+
+    /// A session without a server.
+    mock() : McpClient => McpClient{}
+
+    /// Offer a tool in a `mock` session.
+    add_mock_tool(@self, name: str, description: str) {
+        @self.mock_tools.push(McpTool{name, description})
+    }
+
+    /// What a tool of a `mock` session answers from now on, as JSON.
+    set_mock_result(@self, name: str, result_json: str) { self.mock_results[name] = result_json }
+
+    /// Open the session: tell the server what this client is, and learn what the server can do.
+    /// Gives its answer: `protocolVersion`, `capabilities`, `serverInfo`.
+    initialize(@self) : str! {
+        hello = "\{\"protocolVersion\":{json_quote(MCP_VERSION)},\"capabilities\":\{},\"clientInfo\":\{\"name\":\"super\",\"version\":\"0.1.0\"}}"
+        answer = @self.ask("initialize", hello) or err { fail err }
+        version = json_get_str(answer, "protocolVersion") or ""
+        if MCP_VERSIONS.index_of(version) < 0 {
+            @self.close()
+            fail "mcp: the server speaks version `{version}`"
+        }
+        self.version = version
+        _ = @self.tell("notifications/initialized", "") or err { fail err }
+        answer
+    }
+
+    /// Every tool of the server.
+    list_tools(@self) : [McpTool]! {
+        items = @self.pages("tools/list", "tools") or err { fail err }
+        out: [McpTool] = []
+        for items {
+            @out.push(McpTool{name: mcp_str(it, "name"), description: mcp_str(it, "description"), input_schema: json_get_raw_or(it, "inputSchema", "{}")})
+        }
+        out
+    }
+
+    /// Call a tool with a JSON object of arguments, or "" for none.
+    call_tool(@self, name: str, args_json: str) : str! {
+        args = args_json == "" ? "{}" : args_json
+        ensure json_type(args) == "object" && json_valid(args) else {
+            fail "mcp: arguments of {name} are not a JSON object"
+        }
+        @self.ask("tools/call", "\{\"name\":{json_quote(name)},\"arguments\":{args}}") or err { fail err }
+    }
+
+    /// Everything that the server lets this client read.
+    list_resources(@self) : [McpResource]! {
+        items = @self.pages("resources/list", "resources") or err { fail err }
+        out: [McpResource] = []
+        for items {
+            @out.push(McpResource{uri: mcp_str(it, "uri"), name: mcp_str(it, "name"), description: mcp_str(it, "description"), mime_type: mcp_str(it, "mimeType")})
+        }
+        out
+    }
+
+    /// The contents of a resource, as the JSON list `contents`.
+    read_resource(@self, uri: str) : str! {
+        ensure uri != "" else { fail "mcp: empty uri" }
+        answer = @self.ask("resources/read", "\{\"uri\":{json_quote(uri)}}") or err { fail err }
+        json_get_raw_or(answer, "contents", "[]")
+    }
+
+    /// Every prompt that the server has prepared.
+    list_prompts(@self) : [McpPrompt]! {
+        items = @self.pages("prompts/list", "prompts") or err { fail err }
+        out: [McpPrompt] = []
+        for items { @out.push(McpPrompt{name: mcp_str(it, "name"), description: mcp_str(it, "description")}) }
+        out
+    }
+
+    /// A prompt with its arguments filled in (a JSON object of texts, or ""), as the JSON list
+    /// `messages`.
+    get_prompt(@self, name: str, args_json: str) : str! {
+        args = args_json == "" ? "{}" : args_json
+        ensure json_type(args) == "object" && json_valid(args) else {
+            fail "mcp: arguments of {name} are not a JSON object"
+        }
+        answer = @self.ask("prompts/get", "\{\"name\":{json_quote(name)},\"arguments\":{args}}") or err { fail err }
+        json_get_raw_or(answer, "messages", "[]")
+    }
+
+    /// Is the server still there?
+    ping(@self) : bool! {
+        _ = @self.ask("ping", "") or err { fail err }
+        true
+    }
+
+    /// End the session. A server that this client started is asked to stop, and stopped if it does
+    /// not.
+    close(@self) {
+        if self.closed { return }
+        self.closed = true
+        child = self.child
+        if child != none {
+            _ = child.close_input() or false
+            if (child.wait_within(2000) or none) == none { _ = child.kill() or false }
+            self.child = none
+        }
+        if self.session != "" {
+            _ = @self.send_web("DELETE", "") or none
+            self.session = ""
+        }
+        self.web = none
+    }
+
+    /// Every item of a list that may come in pages.
+    -pages(@self, method: str, name: str) : [str]! {
+        out: [str] = []
+        cursor = ""
+        for 0..10000 {
+            params = cursor == "" ? "" : "\{\"cursor\":{json_quote(cursor)}}"
+            answer = @self.ask(method, params) or err { fail err }
+            for json_array_items(json_get_raw_or(answer, name, "[]")) { @out.push(it) }
+            next = json_get_str(answer, "nextCursor") or ""
+            if next == "" || next == cursor { return out }
+            cursor = next
+        }
+        fail "mcp: {method} has no end"
+    }
+
+    /// Call `method` and wait for the result.
+    -ask(@self, method: str, params: str) : str! {
+        ensure !self.closed else { fail "mcp: client closed" }
+        if self.transport == McpTransport.Mock { return self.mock_answer(method, params) or err { fail err } }
+        call = @self.calls.call(method, params)
+        id = self.calls.last_id()
+        text = call.encode() or err { fail "mcp: {err}" }
+        answer = if self.transport == McpTransport.Http { @self.ask_web(text, id) } else { @self.ask_child(text, id) }
+        answer or err {
+            _ = @self.calls.give_up(id)
+            fail err
+        }
+    }
+
+    /// Send a notification.
+    -tell(@self, method: str, params: str) : bool! {
+        if self.transport == McpTransport.Mock { return true }
+        text = RpcMessage.Notification(method, params).encode() or err { fail "mcp: {err}" }
+        @self.send(text) or err { fail err }
+    }
+
+    -send(@self, text: str) : bool! {
+        if self.transport == McpTransport.Http {
+            _ = @self.send_web("POST", text) or err { fail err }
+            return true
+        }
+        child = self.child or fail "mcp: client closed"
+        child.write(text + "\n") or err { fail "mcp: the server does not read: {err}" }
+    }
+
+    -ask_child(@self, request: str, id: i64) : str! {
+        _ = @self.send(request) or err { fail err }
+        child = self.child or fail "mcp: client closed"
+        end = host.sys_mono_ns() + self.timeout_ms * 1000000
+        loop {
+            when @self.decoder.take() {
+                RpcFrame.Message { text } => {
+                    answer = @self.take_in(text, id) or err { fail err }
+                    if answer != none { return answer }
+                }
+                RpcFrame.Bad { reason } => fail "mcp: {reason}"
+                RpcFrame.More => {
+                    left = (end - host.sys_mono_ns()) / 1000000
+                    ensure left > 0 else { fail "mcp: no answer within {self.timeout_ms} ms" }
+                    data = child.read_within(65536, left) or err { fail "mcp: {err}" }
+                    if data != none {
+                        ensure len(data) > 0 else { fail "mcp: the server has ended" }
+                        @self.decoder.push(data)
+                    }
+                }
+            }
+        }
+    }
+
+    -ask_web(@self, text: str, id: i64) : str! {
+        res = @self.send_web("POST", text) or err { fail err }
+        messages = [res.body]
+        if starts_with(to_lower(res.content_type), "text/event-stream") {
+            messages = []
+            for split(replace(res.body, "\r\n", "\n"), "\n\n") {
+                data = sse_parse_block(it).data
+                if data != "" { @messages.push(data) }
+            }
+        }
+        for messages {
+            answer = @self.take_in(it, id) or err { fail err }
+            if answer != none { return answer }
+        }
+        fail "mcp: the server did not answer"
+    }
+
+    -send_web(@self, method: str, text: str) : Response! {
+        web = self.web or fail "mcp: client closed"
+        web.timeout_ms = self.timeout_ms
+        headers = ["Content-Type", "application/json", "Accept", "application/json, text/event-stream"]
+        if self.session != "" { headers += ["Mcp-Session-Id", self.session] }
+        if self.version != "" { headers += ["MCP-Protocol-Version", self.version] }
+        res = @web.fetch(method, self.url, headers + self.headers, text) or err { fail "mcp: {err}" }
+        self.web = web
+        // A server answers with the error in JSON too, which says more than the status.
+        if res.status >= 400 && json_get_raw_or(res.body, "error", "") == "" { fail "mcp: the server answered {res.status}" }
+        given = header_of(res, "Mcp-Session-Id") or ""
+        if given != "" { self.session = given }
+        res
+    }
+
+    /// What one text from the server means: the result of call `id`, or none for everything else.
+    -take_in(@self, text: str, id: i64) : str?! {
+        found: str? = none
+        for rpc_parse(text).messages {
+            message = it
+            when message {
+                RpcMessage.Response { result } => {
+                    if (@self.calls.settle(message) or 0) == id { found = result }
+                }
+                RpcMessage.Failure { id: whose, error } => {
+                    settled = @self.calls.settle(message) or 0
+                    if settled == id || whose == RpcId.Null { fail "mcp: {error.message} ({error.code})" }
+                }
+                RpcMessage.Request { id: whose, method } => {
+                    // A server may ask back. This client offers nothing, and says so.
+                    reply = if method == "ping" { RpcMessage.Response(whose, "{}") } else { RpcMessage.Failure(whose, RpcError.method_not_found(method)) }
+                    line = reply.encode() or err { fail "mcp: {err}" }
+                    _ = @self.send(line) or err { fail err }
+                }
+                RpcMessage.Notification { method } => {
+                    if len(self.notifications) >= 100 { self.notifications = self.notifications[1..100] }
+                    @self.notifications.push(method)
+                }
+                RpcMessage.Invalid { error } => fail "mcp: the server sent no valid message: {error.data}"
+            }
+        }
+        found
+    }
+
+    -mock_answer(self, method: str, params: str) : str! {
+        when method {
+            "initialize" => "\{\"protocolVersion\":{json_quote(MCP_VERSION)},\"capabilities\":\{},\"serverInfo\":\{\"name\":\"mock\",\"version\":\"0.0.1\"}}"
+            "tools/list" => {
+                items = self.mock_tools.map(|t| => "\{\"name\":{json_quote(t.name)},\"description\":{json_quote(t.description)},\"inputSchema\":{t.input_schema}}")
+                all = items.join(",")
+                "\{\"tools\":[{all}]}"
+            }
+            "tools/call" => {
+                name = mcp_str(params, "name")
+                known = false
+                for self.mock_tools { if it.name == name { known = true } }
+                ensure known else { fail "mcp: unknown tool {name}" }
+                args = json_get_raw_or(params, "arguments", "{}")
+                self.mock_results[name] or "\{\"ok\":true,\"args\":{args}}"
+            }
+            "resources/read" => "\{\"contents\":[]}"
+            else => "{}"
+        }
+    }
+}
+
+mcp_str(object: str, key: str) : str => json_get_str(object, key) or ""
+
+/// The texts in the answer of a tool, one below the other. Pictures and other contents are left out.
++mcp_text(result: str) : str {
+    out: [str] = []
+    for json_array_items(json_get_raw_or(result, "content", "[]")) {
+        if mcp_str(it, "type") == "text" { @out.push(mcp_str(it, "text")) }
+    }
+    out.join("\n")
+}
+
+/// Did the tool say that it failed?
++mcp_is_error(result: str) : bool => json_get_bool(result, "isError") or false
+
+test "mock initialize lists and calls tools without leaks" {
+    c = McpClient.mock()
+    @c.add_mock_tool("echo", "echo args")
+    @c.set_mock_result("echo", "{\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}")
+    init = @c.initialize() or ""
+    #assert(host.sys_str_find(init, "protocolVersion") >= 0)
+    tools = @c.list_tools() or []
+    assert_eq(host.sys_arr_len(tools), 1)
+    assert_eq(tools[0].name, "echo")
+    out = @c.call_tool("echo", "{\"x\":1}") or ""
+    assert_eq(mcp_text(out), "hi")
+    #assert(host.__is_err(@c.call_tool("missing", "{}")))
+    #assert(@c.ping() or false)
+    @c.close()
+    #assert(host.__is_err(@c.list_tools()))
+}
+
+test "the last result set for a tool counts and arguments must be an object" {
+    c = McpClient.mock()
+    @c.add_mock_tool("t", "")
+    assert_eq(@c.call_tool("t", "") or "", "{\"ok\":true,\"args\":{}}")
+    for ["{", "1", "[]"] { #assert(host.__is_err(@c.call_tool("t", it))) }
+    @c.set_mock_result("t", "1")
+    @c.set_mock_result("t", "2")
+    assert_eq(@c.call_tool("t", "{}") or "", "2")
+}
+
+/// A server with two pages of tools. It asks back, and tells something, before it answers a call.
+mt_methods() : RpcMethods {
+    methods = RpcMethods.new()
+    _ = @methods.on("initialize", |params| => RpcReply.ok({protocolVersion: "2025-03-26", got: mcp_str(params, "protocolVersion")}))
+    _ = @methods.on("tools/list", |params| {
+        if mcp_str(params, "cursor") == "" {
+            return RpcReply.Done("\{\"tools\":[\{\"name\":\"one\",\"inputSchema\":\{\"type\":\"object\"}}],\"nextCursor\":\"p2\"}")
+        }
+        RpcReply.Done("\{\"tools\":[\{\"name\":\"two\",\"description\":\"second\"}]}")
+    })
+    _ = @methods.on("tools/call", |params| {
+        if mcp_str(params, "name") != "one" { return RpcReply.Fail(RpcError{code: -32602, message: "Unknown tool"}) }
+        text = json_quote(json_get_raw_or(params, "arguments", ""))
+        RpcReply.Done("\{\"content\":[\{\"type\":\"text\",\"text\":{text}},\{\"type\":\"image\"},\{\"type\":\"text\",\"text\":\"end\"}],\"isError\":false}")
+    })
+    methods
+}
+
+mt_session(@c: McpClient) {
+    hello = @c.initialize() or err { panic err }
+    assert_eq(mcp_str(hello, "got"), MCP_VERSION)
+    tools = @c.list_tools() or err { panic err }
+    assert_eq("{tools[0].name} {tools[0].input_schema} {tools[1].name} {tools[1].description}", "one \{\"type\":\"object\"} two second")
+    out = @c.call_tool("one", "{\"a\":1}") or err { panic err }
+    assert_eq(mcp_text(out), "{\"a\":1}\nend")
+    #assert(!mcp_is_error(out))
+    #assert_err(@c.call_tool("two", ""), "mcp: Unknown tool (-32602)")
+    #assert(host.__is_err(@c.list_prompts()))
+    @c.close()
+    #assert(host.__is_err(@c.call_tool("one", "")))
+}
+
+mt_serve(srv: Server, seen: chan[str]) {
+    methods = mt_methods()
+    loop {
+        conn = @srv.accept() or err { break }
+        req = @conn.read_request() or err { break }
+        session, key = req_header(req, "Mcp-Session-Id") or "-", req_header(req, "Authorization") or "-"
+        seen.send("{req.method} {session} {key}")
+        answer = methods.handle(req.body) or ""
+        res = with_header(ok(answer), "Mcp-Session-Id", "s1")
+        if answer == "" { res = accepted("") }
+        if contains(req.body, "tools/call") {
+            // The same as a stream, with a message before the answer.
+            note = "\{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}"
+            res = response(200, sse_event("message", note, "", 0) + sse_event("message", answer, "", 0), "text/event-stream")
+        }
+        _ = @conn.write_response(req, with_header(res, "Connection", "close")) or -1
+        _ = @conn.finish()
+        if req.method == "DELETE" { break }
+    }
+    _ = @srv.shutdown()
+    seen.close()
+}
+
+test "a session over HTTP" {
+    srv = Server.listen("127.0.0.1:0") or err { panic err }
+    c = McpClient.http("http://127.0.0.1:{srv.port()}/mcp")
+    @c.add_header("Authorization", "Bearer t")
+    seen = chan[str](100)
+    spawn { mt_serve(srv, seen) }
+    mt_session(@c)
+    assert_eq(c.notifications, ["notifications/progress", "notifications/progress"])
+    lines: [str] = []
+    for seen { @lines.push(it) }
+    assert_eq(lines[0], "POST - Bearer t")
+    assert_eq(lines[1], "POST s1 Bearer t")
+    assert_eq(lines[len(lines) - 1], "DELETE s1 Bearer t")
+}
+
+test "a server that is not there, and one that ends" {
+    #assert(host.__is_err(McpClient.stdio("super-no-such-program", [])))
+    if host.sys_os_name() == "windows" { return }
+    c = McpClient.stdio("sh", ["-c", "read line; echo '{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{}}'"]) or err { panic err }
+    #assert_err(@c.initialize(), "mcp: the server has ended")
+    slow = McpClient.stdio("sleep", ["5"]) or err { panic err }
+    slow.timeout_ms = 50
+    #assert_err(@slow.initialize(), "mcp: no answer within 50 ms")
+    old = McpClient.stdio("sh", ["-c", "read line; echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"1999-01-01\"}}'; cat > /dev/null"]) or err { panic err }
+    #assert_err(@old.initialize(), "mcp: the server speaks version `1999-01-01`")
+    #assert(old.closed)
+}

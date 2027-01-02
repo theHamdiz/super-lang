@@ -1,0 +1,304 @@
+//! std.db.sql — SQL text: identifiers, literals, statement builders
+//!
+//! Import with:
+//!   use std.db.sql
+//!
+//!   q = sql_select("users", ["id", "name"], "active")       // SELECT id, name FROM users WHERE active
+//!   sql_ident("order")                                      // "order"
+//!   sql_redact_url("postgres://app:secret@db/shop")         // postgres://app:***@db/shop
+//!
+//! Text only: nothing here talks to a database. The clients are `std.db.sqlite`,
+//! `std.db.postgres`, `std.db.mysql`, `std.db.clickhouse` and `std.db.redis`. Give them values as
+//! parameters (`db.query("… WHERE id = ?", [id])`); the literal helpers are for writing SQL files.
+
+use std.core.str
+use std.core.collections
+
+/// `SQL_NULL` is `"NULL"`.
++SQL_NULL = "NULL"
+/// `SQL_TRUE` is `"TRUE"`.
++SQL_TRUE = "TRUE"
+/// `SQL_FALSE` is `"FALSE"`.
++SQL_FALSE = "FALSE"
+/// `SQL_DIGITS` is `"0123456789"`.
++SQL_DIGITS = "0123456789"
+
+// --- small helpers --------------------------------------------------------------------------------
+
+/// Length of `s`.
++sql_len(s: str) : i64 => host.sys_str_len(s)
+
+/// How many times the value occurs in `a`.
++sql_count(a: _) : i64 {
+    n = 0
+    for a { n += 1 }
+    n
+}
+
+/// `rows`, an array of maps, with each one decoded as the struct `t`. Fails on the first value
+/// that does not fit, with its place: `row 3.age: expected i64, found str`.
++sql_decode_rows(t: type, rows: _) : _! {
+    out = []
+    for rows {
+        item = t(it, "row {index}") or err { fail "{err}" }
+        out = arr_push(out, item)
+    }
+    out
+}
+
+/// True when `c` is a digit.
++sql_digit(c: str) : i64 {
+    found = -1
+    for 0..10 {
+        if found < 0 && SQL_DIGITS[it] == c { found = it }
+    }
+    found
+}
+
+/// Join text items with a separator.
++sql_join(items: _, sep: str) : str {
+    out = ""
+    for items {
+        if index == 0 {
+            out = "{it}"
+        } else {
+            out = "{out}{sep}{it}"
+        }
+    }
+    out
+}
+
+// --- literals --------------------------------------------------------------------------------------------
+
+/// 'text' with embedded quotes doubled.
++sql_quote(s: str) : str => "'" + replace(s, "'", "''") + "'"
+
+/// "identifier" with embedded double quotes doubled.
++sql_ident(name: str) : str => "\"" + replace(name, "\"", "\"\"") + "\""
+
+/// `schema.table` with each part quoted.
++sql_ident_path(path: str) : str => sql_join(split(path, ".").map(sql_ident(it)), ".")
+
+/// SQL integer literal for `n`.
++sql_int(n: i64) : str => "{n}"
+/// The first of `rows`; fails with `missing` when there is none.
++sql_first(rows: _, missing: str) : _! {
+    ensure sql_count(rows) > 0 else { fail missing }
+    rows[0]
+}
+
+/// The first column of the first of `rows`, which are arrays; fails with `missing` when there is none.
++sql_first_value(rows: _, missing: str) : _! {
+    row = sql_first(rows, missing) or err { fail err }
+    row[0]
+}
+
+/// SQL float literal for `x`, always with a decimal point: `1` would make `1 / 2` an integer
+/// division. NaN and the infinities have no literal; they become `NULL`.
++sql_float(x: f64) : str {
+    ensure x - x == 0.0 else { return SQL_NULL }
+    text = "{x}"
+    contains(text, ".") ? text : text + ".0"
+}
+
+/// SQL boolean literal for `b`.
++sql_bool(b: bool) : str {
+    if b { return SQL_TRUE }
+    SQL_FALSE
+}
+
+// --- parameter binding -------------------------------------------------------------------------------
+
+/// SQL literal for parameter `params`, or fail.
++sql_param_lit(params: _, num: i64, have: bool) : str! {
+    ensure have else {
+        fail "sql: `$` without a parameter number"
+    }
+    ensure num >= 1 && num <= sql_count(params) else {
+        fail "sql: parameter ${num} out of range"
+    }
+    params[num - 1]
+}
+
+/// Replace `$1`, `$2`, ... with ready-made literals. A `$` inside quoted text, a quoted identifier
+/// or a comment is left alone.
++sql_bind(query: str, params: _) : str! {
+    n = sql_len(query)
+    out = ""
+    at = 0
+    while at < n {
+        stop = sql_skip(query, at)
+        if stop == at && query[at] == "$" {
+            stop = at + 1
+            while stop < n && sql_digit(query[stop]) >= 0 { stop += 1 }
+            // A number too large for `i64` is out of range whatever it is.
+            num = to_i64(query[(at + 1)..stop]) or 9223372036854775807
+            lit = sql_param_lit(params, num, stop > at + 1) or err { fail err }
+            out = "{out}{lit}"
+        } else {
+            if stop == at { stop = at + 1 }
+            out = out + query[at..stop]
+        }
+        at = stop
+    }
+    out
+}
+
+/// Where the quoted text, quoted identifier or comment that starts at `at` ends; `at` when none
+/// starts there. Unclosed ones run to the end.
+sql_skip(query: str, at: i64) : i64 {
+    end = ""
+    for ["'", "\"", "`"] {
+        if query[at] == it { end = it }
+    }
+    if match_at(query, "--", at) { end = "\n" }
+    if match_at(query, "/*", at) { end = "*/" }
+    ensure end != "" else { return at }
+    stop = find_from(query, end, at + sql_len(end))
+    stop < 0 ? sql_len(query) : stop + sql_len(end)
+}
+
+// --- statement builders --------------------------------------------------------------------------------
+
+/// SELECT statement built from the table, columns, and predicate.
++sql_select(table: str, cols: _, where: str) : str {
+    list = "*"
+    if sql_count(cols) > 0 { list = sql_join(cols, ", ") }
+    base = "SELECT {list} FROM {table}"
+    if where == "" { return base }
+    "{base} WHERE {where}"
+}
+
+/// Values must already be literals (sql_quote / sql_int / ...).
++sql_insert(table: str, cols: _, vals: _) : str {
+    cs = sql_join(cols, ", ")
+    vs = sql_join(vals, ", ")
+    "INSERT INTO {table} ({cs}) VALUES ({vs})"
+}
+
+/// UPDATE statement built from the table, assignments, and predicate.
++sql_update(table: str, cols: _, vals: _, where: str) : str {
+    sets = []
+    for cols {
+        v = vals[index]
+        sets = arr_push(sets, "{it} = {v}")
+    }
+    list = sql_join(sets, ", ")
+    base = "UPDATE {table} SET {list}"
+    if where == "" { return base }
+    "{base} WHERE {where}"
+}
+
+/// DELETE statement built from the table and predicate.
++sql_delete(table: str, where: str) : str {
+    base = "DELETE FROM {table}"
+    if where == "" { return base }
+    "{base} WHERE {where}"
+}
+
+// --- urls ------------------------------------------------------------------------------------------------
+
+/// A connection url that is safe to log: the password becomes `***`, and so does every setting whose
+/// name ends in `password`. The password is taken to reach the last `@`, so one that should have been
+/// percent-encoded is hidden whole.
++sql_redact_url(url: str) : str {
+    start = find(url, "://")
+    ensure start >= 0 else { return url }
+    start = start + 3
+    out = url
+    colon = find_from(url, ":", start)
+    if colon >= 0 && colon < find_from(url, "@", start) {
+        out = url[0..(colon + 1)] + "***" + url[find_last(url, "@")..char_count(url)]
+    }
+    parts = str_cut(out, "?")
+    ensure parts.found else { return out }
+    settings = split(parts.tail, "&").map(sql_redact_setting(it))
+    "{parts.head}?{sql_join(settings, \"&\")}"
+}
+
+/// `name=value` with the value hidden when it is a password.
+sql_redact_setting(pair: str) : str {
+    name = str_cut(pair, "=").head
+    ends_with(to_lower(name), "password") ? name + "=***" : pair
+}
+
+// --- tests -----------------------------------------------------------------------------------------------------
+
+/// Test that literals are escaped.
+test "literals are escaped" {
+    assert_eq(sql_quote("abc"), "'abc'")
+    assert_eq(sql_quote("O'Hara"), "'O''Hara'")
+    assert_eq(sql_quote("''"), "''''''")
+    assert_eq(sql_quote(""), "''")
+    assert_eq(sql_ident("users"), "\"users\"")
+    assert_eq(sql_ident("we\"ird"), "\"we\"\"ird\"")
+    assert_eq(sql_int(42), "42")
+    assert_eq(sql_float(1.0), "1.0")
+    assert_eq(sql_float(-2.5), "-2.5")
+    assert_eq(sql_float(0.0 / 0.0), "NULL")
+    assert_eq(sql_bool(true), "TRUE")
+    assert_eq(sql_bool(false), "FALSE")
+    assert_eq(SQL_NULL, "NULL")
+}
+
+/// Test that join.
+test "join" {
+    assert_eq(sql_join([], ", "), "")
+    assert_eq(sql_join(["a"], ", "), "a")
+    assert_eq(sql_join(["a", "b", "c"], ", "), "a, b, c")
+}
+
+/// Test that bind replaces numbered placeholders.
+test "bind replaces numbered placeholders" {
+    q = sql_bind("SELECT * FROM t WHERE id = $1 AND name = $2", [sql_int(7), sql_quote("Amy")]) or "?"
+    assert_eq(q, "SELECT * FROM t WHERE id = 7 AND name = 'Amy'")
+    again = sql_bind("$1 $1 $1", ["x"]) or "?"
+    assert_eq(again, "x x x")
+    swapped = sql_bind("$2,$1", ["a", "b"]) or "?"
+    assert_eq(swapped, "b,a")
+}
+
+/// Test that bind handles multi-digit parameters and quoted dollars.
+test "bind handles multi-digit parameters and quoted dollars" {
+    params = ["p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9", "p10"]
+    assert_eq(sql_bind("$10-$1", params) or "?", "p10-p1")
+    assert_eq(sql_bind("'cost: $1' $1", ["z"]) or "?", "'cost: $1' z")
+    assert_eq(sql_bind("no params", []) or "?", "no params")
+    assert_eq(sql_bind("\"it's\" = $1 -- don't $2", ["7"]) or "?", "\"it's\" = 7 -- don't $2")
+    assert_eq(sql_bind("/* it's $9 */ $1", ["7"]) or "?", "/* it's $9 */ 7")
+}
+
+/// Test that bind rejects bad references.
+test "bind rejects bad references" {
+    assert_eq(sql_bind("$3", ["a"]) or "ERR", "ERR")
+    assert_eq(sql_bind("$0", ["a"]) or "ERR", "ERR")
+    assert_eq(sql_bind("a $ b", ["a"]) or "ERR", "ERR")
+    assert_eq(sql_bind("trailing $", ["a"]) or "ERR", "ERR")
+    assert_eq(sql_bind("$18446744073709551617", ["a"]) or "ERR", "ERR")
+}
+
+/// Test that statement builders.
+test "statement builders" {
+    assert_eq(sql_select("users", [], ""), "SELECT * FROM users")
+    assert_eq(sql_select("users", ["id", "name"], "id = 1"), "SELECT id, name FROM users WHERE id = 1")
+    assert_eq(sql_insert("users", ["id", "name"], ["1", "'Amy'"]), "INSERT INTO users (id, name) VALUES (1, 'Amy')")
+    assert_eq(sql_update("users", ["name", "age"], ["'Bo'", "3"], "id = 1"), "UPDATE users SET name = 'Bo', age = 3 WHERE id = 1")
+    assert_eq(sql_update("users", ["a"], ["1"], ""), "UPDATE users SET a = 1")
+    assert_eq(sql_delete("users", "id = 2"), "DELETE FROM users WHERE id = 2")
+    assert_eq(sql_delete("users", ""), "DELETE FROM users")
+}
+
+test "identifier paths" {
+    assert_eq(sql_ident_path("users"), "\"users\"")
+    assert_eq(sql_ident_path("shop.users"), "\"shop\".\"users\"")
+}
+
+test "passwords never reach a log" {
+    assert_eq(sql_redact_url("postgres://app:secret@db:5432/shop?sslmode=require"), "postgres://app:***@db:5432/shop?sslmode=require")
+    assert_eq(sql_redact_url("mysql://app:p@ss:w@db/x"), "mysql://app:***@db/x")
+    assert_eq(sql_redact_url("postgres://db/x?user=a&password=b&sslmode=disable"), "postgres://db/x?user=a&password=***&sslmode=disable")
+    assert_eq(sql_redact_url("mysql://app:p/w@db/x"), "mysql://app:***@db/x")
+    assert_eq(sql_redact_url("mysql://db/x?sslPassword=a&password=b"), "mysql://db/x?sslPassword=***&password=***")
+    assert_eq(sql_redact_url("redis://localhost"), "redis://localhost")
+    assert_eq(sql_redact_url("postgres://app@db/a:b@c"), "postgres://app@db/a:b@c")
+}

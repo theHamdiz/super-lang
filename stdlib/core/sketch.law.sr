@@ -1,0 +1,232 @@
+//! Laws for `std.core.sketch`: the promised bounds against exact counts, and that merging, order and
+//! saving change nothing.
+
+law_next(random: i64) : i64 => (random * 1103515245 + 12345) % 2147483648
+
+/// `n` texts out of `kinds` different ones, the first ones more often.
+law_stream(seed: i64, n: i64, kinds: i64) : [str] {
+    out: [str] = []
+    r = seed & 0x7FFFFFFF
+    for 0..n {
+        r = law_next(r)
+        a = (r >> 8) % kinds
+        r = law_next(r)
+        b = (r >> 8) % kinds
+        @out.push("k{a < b ? a : b}")
+    }
+    out
+}
+
+law_times(items: [str], item: str) : i64 => items.count(it == item)
+
+/// The bytes with one of them changed, or none if `value` is what stood there.
+law_changed(bytes: [i64], place: i64, value: i64) : [i64] {
+    out = bytes
+    out[(place & 0x7FFFFFFF) % len(bytes)] = value
+    out
+}
+
+#law("every float has its bits, and all bits but those of NaN are the bits of a float")
+sketch_float_bits(bits: i64) {
+    if ((bits >>> 52) & 0x7FF) == 0x7FF && (bits & 0xF_FFFF_FFFF_FFFF) != 0 { return }
+    #assert(bits_of(float_of(bits)) == bits)
+}
+
+#law("mixing loses nothing: different words stay different")
+sketch_mixing(word: i64) {
+    // Each step backwards, with the inverse factors.
+    a = mixed(word)
+    b = a ^ (a >>> 31) ^ (a >>> 62)
+    c = b * 3573116690164977347
+    d = c ^ (c >>> 27) ^ (c >>> 54)
+    e = d * -7575587736534282103
+    #assert((e ^ (e >>> 30) ^ (e >>> 60)) == word)
+}
+
+#law("a drawn number is below the bound")
+sketch_draws(state: i64, n: i64) {
+    ensure n > 0 else { return }
+    random = state
+    x = draw_below(@random, n)
+    #assert(x >= 0 && x < n)
+}
+
+#law("the count of different items depends neither on their order nor on repeats, nor on how they were split")
+sketch_distinct_parts(seed: i64, split: u8) {
+    items = law_stream(seed, 60, 40)
+    empty = HyperLogLog.new(5) or panic "a valid precision"
+    whole, a, b = empty, empty, empty
+    for items {
+        @whole.add(it)
+        if index < split { @a.add(it) } else { @b.add(it) }
+    }
+    ab, ba = a, b
+    #assert(@ab.absorb(b) or false)
+    #assert(@ba.absorb(a) or false)
+    #assert(ab == whole && ba == whole)
+    #assert(@ab.absorb(b) or false)
+    #assert(ab == whole)
+    back = empty
+    for items.reversed() { @back.add(it) }
+    #assert(back == whole)
+    #assert((HyperLogLog.from_bytes(whole.to_bytes()) or empty) == whole)
+}
+
+#law("few different items are counted within a tenth")
+sketch_distinct_estimate(seed: i64) {
+    h = HyperLogLog.new(12) or panic "a valid precision"
+    n = (seed & 0xFFFF) % 200
+    for 0..n { @h.add("{seed} {it}") }
+    wrong = h.count() - n
+    #assert(wrong * 10 <= n + 9 && -wrong * 10 <= n + 9)
+}
+
+#law("a count is never too low and never above the total, and parts add up")
+sketch_counts(seed: i64, split: u8, width: u8) {
+    items = law_stream(seed, 50, 12)
+    empty = CountMin.new(1 + width % 16, 3) or panic "a valid size"
+    whole, a, b = empty, empty, empty
+    for items {
+        @whole.add(it)
+        if index < split { @a.add(it) } else { @b.add(it) }
+    }
+    #assert(@a.absorb(b) or false)
+    #assert(a == whole && whole.total_count() == 50)
+    for items { #assert(whole.count(it) >= law_times(items, it) && whole.count(it) <= 50) }
+    #assert((CountMin.from_bytes(whole.to_bytes()) or empty) == whole)
+}
+
+/// Do all bounds of a `TopK` hold for these items?
+law_top_is_right(s: TopK, items: [str], capacity: i64) : bool {
+    kept = s.top(1000)
+    if s.total_count() != len(items) || len(kept) > capacity { return false }
+    for kept {
+        real = law_times(items, it.item)
+        if real > it.count || real < it.count - it.excess || it.excess * capacity > len(items) { return false }
+        if index > 0 && kept[index - 1].count < it.count { return false }
+    }
+    for items.unique() {
+        found = s.count(it)
+        if law_times(items, it) > found.count { return false }
+        if law_times(items, it) * capacity > len(items) && !kept.map(it.item).contains(found.item) { return false }
+    }
+    true
+}
+
+#law("the bounds of frequent items hold for a stream, for parts put together and after saving")
+sketch_frequent_items(seed: i64, split: u8, size: u8) {
+    items = law_stream(seed, 60, 20)
+    capacity = 1 + size % 24
+    empty = TopK.new(capacity) or panic "a valid capacity"
+    whole, a, b = empty, empty, empty
+    for items {
+        @whole.add(it)
+        if index < split { @a.add(it) } else { @b.add(it) }
+    }
+    #assert(law_top_is_right(whole, items, capacity))
+    #assert(@a.absorb(b) or false)
+    #assert(law_top_is_right(a, items, capacity))
+    for [whole, a] {
+        back = TopK.from_bytes(it.to_bytes()) or empty
+        #assert(back.top(99) == it.top(99) && back.total_count() == 60)
+    }
+}
+
+/// Numbers from 0 to 99 in a random order, some of them several times.
+law_numbers(seed: i64, n: i64) : [f64] {
+    out: [f64] = []
+    r = seed & 0x7FFFFFFF
+    for 0..n {
+        r = law_next(r)
+        @out.push(host.sys_to_float((r >> 8) % 100))
+    }
+    out
+}
+
+#law("as long as all numbers fit, quantiles and ranks are exact")
+sketch_exact_quantiles(seed: i64, share: u8) {
+    n = 1 + (seed & 0xFFFF) % 60
+    numbers = law_numbers(seed, n)
+    s = Quantiles.new(64, seed) or panic "a valid size"
+    for numbers { #assert(@s.add(it)) }
+    ranked = numbers.sorted()
+    #assert((s.smallest() or -1.0) == ranked[0] && (s.largest() or -1.0) == ranked[n - 1] && s.count() == n)
+    // The first number at which the share is reached.
+    place = 0
+    while host.sys_to_float(place + 1) < share / 256.0 * n { place += 1 }
+    #assert((s.quantile(share / 256.0) or -1.0) == ranked[place])
+    #assert(s.rank(ranked[place]) == host.sys_to_float(numbers.count(it <= ranked[place])) / n)
+}
+
+#law("quantiles of a long stream rise with the share, stay within the numbers and close to the true ranks")
+sketch_close_quantiles(seed: i64, split: u8) {
+    numbers = law_numbers(seed, 256)
+    a = Quantiles.new(32, seed) or panic "a valid size"
+    b = Quantiles.new(32, seed + 1) or panic "a valid size"
+    for numbers { _ = if index < split { @a.add(it) } else { @b.add(it) } }
+    #assert(@a.absorb(b) or false)
+    #assert(a.count() == 256)
+    found = a.quantiles((0..17).map(it / 16.0))
+    for found {
+        #assert(numbers.contains(it) && (index == 0 || found[index - 1] <= it))
+        // The number may come several times: its ranks reach from `below` to `up_to`. An error of a fifth
+        // is about ten standard errors.
+        below = numbers.count(it < found[index])
+        up_to = numbers.count(it <= found[index])
+        #assert(below <= 16 * index + 51 && up_to >= 16 * index - 51)
+    }
+    back = Quantiles.from_bytes(a.to_bytes()) or b
+    #assert(back.to_bytes() == a.to_bytes() && back.quantiles([0.3, 0.7]) == a.quantiles([0.3, 0.7]))
+}
+
+#law("a sample holds different items of the stream, as many as fit")
+sketch_samples(seed: i64, first: u8, second: u8, capacity: u8) {
+    size = 1 + capacity % 20
+    a = Reservoir[i64].new(size, seed) or panic "a valid capacity"
+    b = Reservoir[i64].new(size, seed + 1) or panic "a valid capacity"
+    for 0..first { @a.add(it) }
+    for 0..second { @b.add(1000 + it) }
+    #assert(@a.absorb(b) or false)
+    all = first + second
+    kept = a.items()
+    #assert(a.count() == all && len(kept) == (all < size ? all : size) && len(kept.unique()) == len(kept))
+    #assert(kept.all((it >= 0 && it < first) || (it >= 1000 && it < 1000 + second)))
+}
+
+#law("damaged bytes are refused, or they are what another summary would write")
+sketch_damage(seed: i64, place: i64, value: u8) {
+    h = HyperLogLog.new(4) or panic "a valid precision"
+    c = CountMin.new(5, 2) or panic "a valid size"
+    t = TopK.new(4) or panic "a valid capacity"
+    q = Quantiles.new(8, seed) or panic "a valid size"
+    for law_stream(seed, 40, 9) {
+        @h.add(it)
+        @c.add(it)
+        @t.add(it)
+        _ = @q.add(index * 0.7)
+    }
+    bytes = law_changed(h.to_bytes(), place, value)
+    #assert((HyperLogLog.from_bytes(bytes) or h).to_bytes() == bytes || law_refused(bytes, 0))
+    bytes = law_changed(c.to_bytes(), place, value)
+    #assert((CountMin.from_bytes(bytes) or c).to_bytes() == bytes || law_refused(bytes, 1))
+    bytes = law_changed(t.to_bytes(), place, value)
+    #assert((TopK.from_bytes(bytes) or t).to_bytes() == bytes || law_refused(bytes, 2))
+    bytes = law_changed(q.to_bytes(), place, value)
+    #assert((Quantiles.from_bytes(bytes) or q).to_bytes() == bytes || law_refused(bytes, 3))
+}
+
+law_refused(bytes: [i64], kind: i64) : bool {
+    when kind {
+        0 => { _ = HyperLogLog.from_bytes(bytes) or return true }
+        1 => { _ = CountMin.from_bytes(bytes) or return true }
+        2 => { _ = TopK.from_bytes(bytes) or return true }
+        else => { _ = Quantiles.from_bytes(bytes) or return true }
+    }
+    false
+}
+
+#law("no bytes stop the program")
+sketch_any_bytes(bytes: [u8]) {
+    wide = bytes.map(0 + it)
+    #assert(law_refused(wide, 0) && law_refused(wide, 1) && law_refused(wide, 2) && law_refused(wide, 3))
+}

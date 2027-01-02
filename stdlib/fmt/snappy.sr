@@ -1,0 +1,481 @@
+//! std.fmt.snappy — Snappy compression: the block format and the framing format
+//!
+//! Import with:
+//!   use std.fmt.snappy
+//!
+//!   packed = snappy_compress(data)
+//!   data = snappy_decompress(packed) or err { … }
+//!   stream = snappy_frame(data)                    // for files and pipes, with checksums
+//!   data = snappy_unframe(stream, 1_000_000) or err { … }
+//!
+//! Bytes are `i64` values in 0..255 stored in an array, as in `std.core.bytes`. A block has no
+//! checksum; what is sent or stored for long should be framed. Both readers take the most bytes
+//! that they may produce, and refuse malformed input with the byte offset where it is wrong.
+
+/// Most bytes that `snappy_decompress(data)` and `snappy_unframe(data)` produce: 64 MiB.
++SNAPPY_MAX_SIZE = 67108864
+
+/// Most uncompressed bytes in one chunk of the framing format.
++SNAPPY_CHUNK = 65536
+
+/// The polynomial of CRC-32C, bits reversed.
+CASTAGNOLI = 0x82F63B78
+
+CRC32C_TABLE = #for i in 0..256 {
+    crc = i
+    for 0..8 { crc = (crc >> 1) ^ (CASTAGNOLI * (crc & 1)) }
+    crc
+}
+
+/// "sNaPpY" with its header, which begins every framed stream.
+STREAM_HEAD = [0xff, 6, 0, 0, 0x73, 0x4e, 0x61, 0x50, 0x70, 0x59]
+
+/// Bits of the index of the table in which the compressor finds earlier places.
+TABLE_BITS = 14
+TABLE_SIZE = 16384
+
+// --- checksum -----------------------------------------------------------------------------
+
+/// CRC-32C (Castagnoli) of `data`, from 0 to 2^32 - 1.
++crc32c(data: [i64]) : i64 => crc32c_range(data, 0, len(data))
+
+crc32c_range(data: [i64], lo: i64, hi: i64) : i64 {
+    table = CRC32C_TABLE
+    crc = 0xFFFF_FFFF
+    for lo..hi { crc = (crc >> 8) ^ table[(crc ^ data[it]) & 255] }
+    crc ^ 0xFFFF_FFFF
+}
+
+/// The checksum as the framing format stores it: turned and moved, so that the checksum of data
+/// that contains checksums stays useful.
++crc32c_masked(crc: i64) : i64 => (((crc >> 15) | (crc << 17)) + 0xA282_EAD8) & 0xFFFF_FFFF
+
+/// The checksum that `crc32c_masked` was given.
++crc32c_unmasked(masked: i64) : i64 {
+    turned = (masked - 0xA282_EAD8) & 0xFFFF_FFFF
+    ((turned >> 17) | (turned << 15)) & 0xFFFF_FFFF
+}
+
+// --- compression --------------------------------------------------------------------------
+
+/// The four bytes at `at` as one number.
+four_at(data: [i64], at: i64) : i64 {
+    (data[at] & 255) | ((data[at + 1] & 255) << 8) | ((data[at + 2] & 255) << 16) | ((data[at + 3] & 255) << 24)
+}
+
+put_length(@out: [i64], n: i64) {
+    left = n
+    while left > 127 {
+        @out.push((left & 127) | 128)
+        left = left >> 7
+    }
+    @out.push(left)
+}
+
+put_literal(@out: [i64], data: [i64], lo: i64, hi: i64) {
+    if hi == lo { return }
+    n = hi - lo - 1
+    if n < 60 {
+        @out.push(n << 2)
+    } else {
+        width = n < 256 ? 1 : (n < 65536 ? 2 : (n < 16777216 ? 3 : 4))
+        @out.push((59 + width) << 2)
+        for 0..width { @out.push((n >> (8 * it)) & 255) }
+    }
+    for lo..hi { @out.push(data[it] & 255) }
+}
+
+/// A repetition of what stands `back` bytes before, of at least four bytes.
+put_copy(@out: [i64], back: i64, size: i64) {
+    left = size
+    while left > 64 {
+        // Not all 64 when that would leave fewer than four, which the short form cannot say.
+        part = left < 68 ? 60 : 64
+        put_long_copy(@out, back, part)
+        left -= part
+    }
+    if left < 12 && back < 2048 {
+        @out.push(1 | ((left - 4) << 2) | ((back >> 8) << 5))
+        @out.push(back & 255)
+    } else {
+        put_long_copy(@out, back, left)
+    }
+}
+
+put_long_copy(@out: [i64], back: i64, size: i64) {
+    @out.push(2 | ((size - 1) << 2))
+    @out.push(back & 255)
+    @out.push(back >> 8)
+}
+
+/// `data` as one Snappy block. Of each number the low eight bits count. The result has at most
+/// `32 + n + n / 6` bytes for `n` bytes of input, of which the format allows 4 GiB.
++snappy_compress(data: [i64]) : [i64] => compress_range(data, 0, len(data))
+
+compress_range(data: [i64], lo: i64, hi: i64) : [i64] {
+    out: [i64] = []
+    put_length(@out, hi - lo)
+    // Where four bytes with this hash were seen last, plus one.
+    seen = [0; (hi - lo < 256 ? 256 : TABLE_SIZE)]
+    shift = len(seen) == TABLE_SIZE ? 32 - TABLE_BITS : 24
+    pending = lo
+    at = lo
+    misses = 0
+    while at + 4 <= hi {
+        four = four_at(data, at)
+        slot = ((four * 0x1E35_A7BD) & 0xFFFF_FFFF) >> shift
+        found = seen[slot] - 1
+        seen[slot] = at + 1
+        if found < 0 || at - found > 65535 || four_at(data, found) != four {
+            // Data that does not repeat itself is passed in growing steps.
+            misses += 1
+            at += 1 + (misses >> 5)
+            continue
+        }
+        end = at + 4
+        while end < hi && (data[end] & 255) == (data[end - at + found] & 255) { end += 1 }
+        put_literal(@out, data, pending, at)
+        put_copy(@out, at - found, end - at)
+        at = end
+        pending = end
+        misses = 0
+    }
+    put_literal(@out, data, pending, hi)
+    out
+}
+
+// --- decompression ------------------------------------------------------------------------
+
+/// Everything behind these checks may take the numbers for bytes.
+check_bytes(data: [i64]) : bool! {
+    for data {
+        if it < 0 || it > 255 { fail "snappy: {it} at byte {index} is not a byte" }
+    }
+    true
+}
+
+/// `n` bytes at `at`, the lowest first.
+number_at(data: [i64], at: i64, n: i64) : i64 {
+    value = 0
+    for 0..n { value = value | (data[at + it] << (8 * it)) }
+    value
+}
+
+/// Adds `n` bytes that stand `back` before the end, one by one, since they may reach into what is
+/// written here.
+repeat_bytes(@out: [i64], back: i64, n: i64) {
+    from = len(out) - back
+    for at in from..(from + n) { @out.push(out[at]) }
+}
+
+/// A length and the place behind it.
+Length = {
+    value: i64
+    next: i64
+}
+
+/// The length that begins the block `data[lo..hi]`, or fail.
+read_length(data: [i64], lo: i64, hi: i64) : Length! {
+    value = 0
+    for 0..5 {
+        ensure lo + it < hi else { fail "snappy: the data ends too early at byte {hi}" }
+        b = data[lo + it]
+        value = value | ((b & 127) << (7 * it))
+        if b < 128 {
+            if value > 0xFFFF_FFFF { break }
+            return Length.{value, next: lo + it + 1}
+        }
+    }
+    fail "snappy: the length at byte {lo} is larger than 32 bits"
+}
+
+/// Adds what the block `data[lo..hi]` holds to `out`, which has to be exactly the length that the
+/// block declares, and at most `room`.
+read_block(data: [i64], lo: i64, hi: i64, @out: [i64], room: i64) : bool! {
+    head = read_length(data, lo, hi) or err { fail err }
+    size = head.value
+    ensure size <= room else { fail "snappy: {size} bytes are more than the {room} that are allowed" }
+    at = head.next
+    done = 0
+    while at < hi {
+        begin = at
+        tag = data[at]
+        kind = tag & 3
+        n = (tag >> 2) + 1
+        // Bytes behind the tag that belong to it.
+        more = kind == 3 ? 4 : kind
+        if kind == 0 && n > 60 { more = n - 60 }
+        at += 1 + more
+        ensure at <= hi else { fail "snappy: the data ends too early at byte {hi}" }
+        back = 0
+        if kind == 0 {
+            if more > 0 { n = 1 + number_at(data, begin + 1, more) }
+            ensure n <= hi - at else { fail "snappy: the data ends inside the literal at byte {begin}" }
+        } else {
+            if kind == 1 {
+                n = 4 + ((tag >> 2) & 7)
+                back = ((tag >> 5) << 8) | data[begin + 1]
+            } else {
+                back = number_at(data, begin + 1, more)
+            }
+            ensure back > 0 && back <= done else {
+                fail "snappy: the copy at byte {begin} begins {back} bytes back, before the data"
+            }
+        }
+        ensure n <= size - done else { fail "snappy: more than the declared {size} bytes at byte {begin}" }
+        if kind == 0 {
+            for from in at..(at + n) { @out.push(data[from]) }
+            at += n
+        } else {
+            repeat_bytes(@out, back, n)
+        }
+        done += n
+    }
+    ensure done == size else { fail "snappy: {done} of the declared {size} bytes" }
+    true
+}
+
+/// How many bytes the block `data` says it holds, or fail. Nothing else of it is looked at.
++snappy_size(data: [i64]) : i64! {
+    head = data.take(5)
+    _ = check_bytes(head) or err { fail err }
+    size = read_length(head, 0, len(head)) or err { fail err }
+    size.value
+}
+
+/// The bytes of a block, at most `SNAPPY_MAX_SIZE`. Fails on malformed data.
++snappy_decompress(data: [i64]) : [i64]! => snappy_decompress(data, SNAPPY_MAX_SIZE)
+
+/// The bytes of a block, or fail: when it declares more than `most` bytes, when it is cut off, when
+/// a copy reaches before the beginning, and when it does not hold what it declares.
++snappy_decompress(data: [i64], most: i64) : [i64]! {
+    _ = check_bytes(data) or err { fail err }
+    out: [i64] = []
+    _ = read_block(data, 0, len(data), @out, most) or err { fail err }
+    out
+}
+
+// --- framing ------------------------------------------------------------------------------
+
+/// `data` in the framing format: a mark at the beginning, and chunks of at most `SNAPPY_CHUNK`
+/// bytes, each with its checksum. Framed streams can be joined end to end.
++snappy_frame(data: [i64]) : [i64] {
+    out = STREAM_HEAD
+    lo = 0
+    while lo < len(data) {
+        hi = lo + SNAPPY_CHUNK < len(data) ? lo + SNAPPY_CHUNK : len(data)
+        body = compress_range(data, lo, hi)
+        kind = 0
+        // Less than an eighth is not worth the time to unpack it.
+        if len(body) >= (hi - lo) - (hi - lo) / 8 {
+            kind = 1
+            body = []
+            for lo..hi { @body.push(data[it] & 255) }
+        }
+        @out.push(kind)
+        size = len(body) + 4
+        for 0..3 { @out.push((size >> (8 * it)) & 255) }
+        check = crc32c_masked(crc32c_range(data, lo, hi))
+        for 0..4 { @out.push((check >> (8 * it)) & 255) }
+        out += body
+        lo = hi
+    }
+    out
+}
+
+/// The bytes of a framed stream, at most `SNAPPY_MAX_SIZE`. Fails on malformed data.
++snappy_unframe(data: [i64]) : [i64]! => snappy_unframe(data, SNAPPY_MAX_SIZE)
+
+/// The bytes of a framed stream, or fail: when it holds more than `most` bytes, when it does not
+/// begin with the mark, when it is cut off, when a checksum differs, and on chunks of a kind that
+/// may not be passed over. Padding and other kinds are ignored, as the format asks.
++snappy_unframe(data: [i64], most: i64) : [i64]! {
+    _ = check_bytes(data) or err { fail err }
+    ensure len(data) > 0 && data[0] == 0xff else { fail "snappy: the stream does not begin with its mark" }
+    out: [i64] = []
+    at = 0
+    while at < len(data) {
+        begin = at
+        ensure len(data) - at >= 4 else { fail "snappy: the data ends inside the chunk at byte {begin}" }
+        kind = data[at]
+        size = number_at(data, at + 1, 3)
+        at += 4
+        next = at + size
+        ensure next <= len(data) else { fail "snappy: the data ends inside the chunk at byte {begin}" }
+        if kind <= 1 {
+            ensure size >= 4 else { fail "snappy: the chunk at byte {begin} has no checksum" }
+            check = number_at(data, at, 4)
+            at += 4
+            before = len(out)
+            room = most - before < SNAPPY_CHUNK ? most - before : SNAPPY_CHUNK
+            if kind == 0 {
+                _ = read_block(data, at, next, @out, room) or err { fail err }
+            } else {
+                ensure next - at <= room else {
+                    fail "snappy: {next - at} bytes are more than the {room} that are allowed"
+                }
+                for at..next { @out.push(data[it]) }
+            }
+            ensure crc32c_masked(crc32c_range(out, before, len(out))) == check else {
+                fail "snappy: wrong checksum of the chunk at byte {begin}"
+            }
+        }
+        if kind == 0xff {
+            ensure size == 6 && data[at..next] == STREAM_HEAD[4..10] else {
+                fail "snappy: malformed mark at byte {begin}"
+            }
+        }
+        ensure kind < 2 || kind >= 0x80 else { fail "snappy: chunk of the unknown kind {kind} at byte {begin}" }
+        at = next
+    }
+    out
+}
+
+// --- tests --------------------------------------------------------------------------------
+
+bytes_of(text: str) : [i64] => host.sys_str_to_bytes(text)
+
+/// What unpacking `data` gives: its text, or the message of the failure.
+unpacked(data: [i64]) : str {
+    out = snappy_decompress(data, 1000) or err { return "{err}" }
+    host.sys_bytes_to_str(out)
+}
+
+unframed(data: [i64]) : str {
+    out = snappy_unframe(data, 1000) or err { return "{err}" }
+    host.sys_bytes_to_str(out)
+}
+
+/// `n` bytes that hardly repeat, the same for each seed.
+noise(n: i64, seed: i64) : [i64] {
+    out: [i64] = []
+    x = seed
+    for 0..n {
+        x = (x * 1103515245 + 12345) & 0x7FFF_FFFF
+        @out.push((x >> 16) & 255)
+    }
+    out
+}
+
+/// Test the checksum with the examples of RFC 3720, appendix B.4.
+test "crc32c" {
+    assert_eq(crc32c([]), 0)
+    assert_eq(crc32c(bytes_of("123456789")), 0xE306_9283)
+    assert_eq(crc32c([0; 32]), 0x8A91_36AA)
+    assert_eq(crc32c([255; 32]), 0x62A8_AB43)
+    assert_eq(crc32c(0..32), 0x46DD_794E)
+    assert_eq(crc32c((0..32).reversed()), 0x113F_DB5C)
+    for [0, 1, 0xFFFF_FFFF, 0xE306_9283] { assert_eq(crc32c_unmasked(crc32c_masked(it)), it) }
+}
+
+/// Test the elements of a block, written by hand.
+test "blocks written by hand" {
+    assert_eq(unpacked([0]), "")
+    assert_eq(unpacked([3, 8, 97, 98, 99]), "abc")
+    // A literal whose length stands in one, two, three and four further bytes.
+    assert_eq(unpacked([3, 240, 2, 97, 98, 99]), "abc")
+    assert_eq(unpacked([3, 244, 2, 0, 97, 98, 99]), "abc")
+    assert_eq(unpacked([3, 248, 2, 0, 0, 97, 98, 99]), "abc")
+    assert_eq(unpacked([3, 252, 2, 0, 0, 0, 97, 98, 99]), "abc")
+    // Copies with one, two and four bytes of distance; the second reaches into what it writes.
+    assert_eq(unpacked([8, 12, 97, 98, 99, 100, 1, 4]), "abcdabcd")
+    assert_eq(unpacked([7, 4, 97, 98, 18, 2, 0]), "abababa")
+    assert_eq(unpacked([3, 4, 97, 98, 3, 2, 0, 0, 0]), "aba")
+    assert_eq(snappy_size([172, 2, 0]) or -1, 300)
+    assert_eq(snappy_size([255, 255, 255, 255, 15]) or -1, 0xFFFF_FFFF)
+}
+
+/// Test what the compressor chooses for small inputs.
+test "small blocks" {
+    assert_eq(snappy_compress([]), [0])
+    assert_eq(snappy_compress([1, 2, 3]), [3, 8, 1, 2, 3])
+    assert_eq(snappy_compress([-1, 256]), [2, 4, 255, 0])
+    assert_eq(snappy_compress(bytes_of("abcdabcd")), [8, 12, 97, 98, 99, 100, 1, 4])
+    assert_eq(snappy_compress([7; 100]), [100, 0, 7, 254, 1, 0, 138, 1, 0])
+    // 65 more bytes are split into 60 and 5.
+    assert_eq(snappy_compress([7; 66]), [66, 0, 7, 238, 1, 0, 5, 1])
+}
+
+/// Test that every size around the limits of the forms comes back.
+test "round trips" {
+    for n in [0, 1, 3, 4, 5, 59, 60, 61, 62, 255, 256, 257, 258, 2047, 2048, 2060, 65535, 65536, 65537, 70000] {
+        for data in [noise(n, n), [n & 255; n], noise(n / 2, 5) + noise(n - n / 2, 5)] {
+            block = snappy_compress(data)
+            #assert(len(block) <= 32 + n + n / 6)
+            #assert((snappy_decompress(block, n) or [-1]) == data)
+            #assert((snappy_unframe(snappy_frame(data), n) or [-1]) == data)
+        }
+    }
+    text = "the quick brown fox jumps over the lazy dog. "
+    long = ""
+    for 0..200 { long += "{it} " + text }
+    data = bytes_of(long)
+    #assert(len(snappy_compress(data)) < len(data) / 4)
+    #assert((snappy_decompress(snappy_compress(data)) or []) == data)
+}
+
+/// Test that malformed blocks are refused, with the place.
+test "malformed blocks" {
+    assert_eq(unpacked([]), "snappy: the data ends too early at byte 0")
+    assert_eq(unpacked([128]), "snappy: the data ends too early at byte 1")
+    assert_eq(unpacked([255, 255, 255, 255, 16]), "snappy: the length at byte 0 is larger than 32 bits")
+    assert_eq(unpacked([128, 128, 128, 128, 128, 0]), "snappy: the length at byte 0 is larger than 32 bits")
+    assert_eq(unpacked([233, 7]), "snappy: 1001 bytes are more than the 1000 that are allowed")
+    assert_eq(unpacked([1]), "snappy: 0 of the declared 1 bytes")
+    assert_eq(unpacked([3, 8, 97, 98]), "snappy: the data ends inside the literal at byte 1")
+    assert_eq(unpacked([2, 8, 97, 98, 99]), "snappy: more than the declared 2 bytes at byte 1")
+    assert_eq(unpacked([9, 240]), "snappy: the data ends too early at byte 2")
+    assert_eq(unpacked([9, 252, 255, 255, 255, 255, 1]), "snappy: the data ends inside the literal at byte 1")
+    assert_eq(unpacked([8, 0, 97, 1, 0]), "snappy: the copy at byte 3 begins 0 bytes back, before the data")
+    assert_eq(unpacked([8, 0, 97, 1, 2]), "snappy: the copy at byte 3 begins 2 bytes back, before the data")
+    assert_eq(unpacked([4, 0, 97, 1, 1]), "snappy: more than the declared 4 bytes at byte 3")
+    assert_eq(unpacked([4, 0, 97, 2, 1]), "snappy: the data ends too early at byte 5")
+    assert_eq(unpacked([2, 0, 97]), "snappy: 1 of the declared 2 bytes")
+    assert_eq(unpacked([1, 0, 256]), "snappy: 256 at byte 2 is not a byte")
+    assert_eq(unpacked([-1]), "snappy: -1 at byte 0 is not a byte")
+    #assert_err(snappy_decompress(snappy_compress([7; 100]), 99))
+}
+
+/// Test the framing of a short text, which is stored, and of one that repeats itself.
+test "frames" {
+    assert_eq(snappy_frame([]), STREAM_HEAD)
+    stored = snappy_frame(bytes_of("abc"))
+    assert_eq(stored[10..14], [1, 7, 0, 0])
+    assert_eq(stored[18..21], [97, 98, 99])
+    check = crc32c_masked(crc32c(bytes_of("abc")))
+    assert_eq(stored[14..18], (0..4).map((check >> (8 * it)) & 255))
+    packed = snappy_frame([5; 100000])
+    assert_eq(packed[10], 0)
+    #assert(len(packed) < 5000)
+    // Streams can be joined, and padding and unknown chunks that may be skipped are passed over.
+    joined = stored + [0xfe, 2, 0, 0, 9, 9] + [0x80, 0, 0, 0] + stored
+    assert_eq(unframed(joined), "abcabc")
+}
+
+/// Test that damaged streams are refused.
+test "malformed frames" {
+    good = snappy_frame(bytes_of("abcabcabcabcabcabcabc"))
+    assert_eq(unframed(good), "abcabcabcabcabcabcabc")
+    // Every single byte that is changed or missing at the end is noticed.
+    wrong = 0
+    for 0..len(good) {
+        bad = good
+        bad[it] = bad[it] ^ 1
+        if unframed(bad) == "abcabcabcabcabcabcabc" { wrong += 1 }
+        if it > 0 && it != 10 && !is_refused(good[0..it]) { wrong += 1 }
+    }
+    assert_eq(wrong, 0)
+    assert_eq(unframed([]), "snappy: the stream does not begin with its mark")
+    assert_eq(unframed([0, 0, 0, 0]), "snappy: the stream does not begin with its mark")
+    assert_eq(unframed(STREAM_HEAD + [2, 0, 0, 0]), "snappy: chunk of the unknown kind 2 at byte 10")
+    assert_eq(unframed(STREAM_HEAD + [0, 3, 0, 0, 1, 2, 3]), "snappy: the chunk at byte 10 has no checksum")
+    assert_eq(unframed(STREAM_HEAD + [1, 9, 0, 0]), "snappy: the data ends inside the chunk at byte 10")
+    assert_eq(unframed(snappy_frame([1; 1001])), "snappy: 1001 bytes are more than the 1000 that are allowed")
+    assert_eq(unframed(snappy_frame(noise(1001, 1))), "snappy: 1001 bytes are more than the 1000 that are allowed")
+}
+
+/// Does reading this beginning of a stream fail?
+is_refused(data: [i64]) : bool {
+    _ = snappy_unframe(data) or return true
+    false
+}

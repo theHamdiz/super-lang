@@ -1,0 +1,268 @@
+//! ML-KEM-768 (FIPS 203): both sides get a secret that nobody can find out, not even with a quantum computer. One
+//! sends a key, the other one a ciphertext for it.
+//!
+//! A polynomial is a list of 256 numbers modulo 3329, a vector has three of them. No branch and no place in a list
+//! depends on a secret.
+
+use der.{joined}
+use sha3.{sha3_256, sha3_512, shake128, shake256}
+use words.{is_same}
+
+Q = 3329
+/// The polynomials in a vector.
+SIZE = 3
+KEY_SIZE = 1184
+SENT_SIZE = 1088
+
+/// Powers of 17, a root of one, in the order in which the transform needs them.
+ROOTS = powers()
+
+powers() : [i64] {
+    all = [1; 128]
+    for 1..128 { all[it] = all[it - 1] * 17 % Q }
+    (0..128).map(all[reversed(it)])
+}
+
+/// Seven bits from back to front.
+reversed(n: i64) : i64 {
+    out = 0
+    for 0..7 { out = out << 1 | n >>> it & 1 }
+    out
+}
+
+// --- polynomials ---
+
+/// Changes to the form in which products are easy (algorithm 9).
+transform(@f: [i64]) {
+    root = 1
+    half = 128
+    while half >= 2 {
+        start = 0
+        while start < 256 {
+            by = ROOTS[root]
+            root += 1
+            for at in start..start + half {
+                t = by * f[at + half] % Q
+                f[at + half] = f[at] + Q - t
+                f[at] = f[at] + t
+            }
+            start += 2 * half
+        }
+        half = half / 2
+    }
+    for 0..256 { f[it] = f[it] % Q }
+}
+
+/// The way back (algorithm 10).
+restore(@f: [i64]) {
+    root = 127
+    half = 2
+    while half <= 128 {
+        start = 0
+        while start < 256 {
+            by = ROOTS[root]
+            root -= 1
+            for at in start..start + half {
+                t = f[at]
+                f[at] = (t + f[at + half]) % Q
+                f[at + half] = by * (f[at + half] + Q - t) % Q
+            }
+            start += 2 * half
+        }
+        half = half * 2
+    }
+    for 0..256 { f[it] = f[it] * 3303 % Q }
+}
+
+/// The sum of the products of two vectors, all in the changed form (algorithm 11).
+product(a: [[i64]], b: [[i64]]) : [i64] {
+    out = [0; 256]
+    for k in 0..SIZE {
+        f, g = a[k], b[k]
+        for i in 0..64 {
+            by = ROOTS[64 + i]
+            at = 4 * i
+            out[at] = out[at] + f[at] * g[at] + f[at + 1] * g[at + 1] % Q * by
+            out[at + 1] = out[at + 1] + f[at] * g[at + 1] + f[at + 1] * g[at]
+            out[at + 2] = out[at + 2] + f[at + 2] * g[at + 2] + f[at + 3] * g[at + 3] % Q * (Q - by)
+            out[at + 3] = out[at + 3] + f[at + 2] * g[at + 3] + f[at + 3] * g[at + 2]
+        }
+    }
+    for 0..256 { out[it] = out[it] % Q }
+    out
+}
+
+added(a: [i64], b: [i64]) : [i64] => (0..256).map((a[it] + b[it]) % Q)
+
+/// Any numbers, made of a seed that everybody may know.
+spread(seed: _, column: i64, row: i64) : [i64] {
+    text = joined([seed, host.sys_io_array_to_bytes([column, row])])
+    size = 504
+    while true {
+        data = shake128(text, size)
+        out = [0; 256]
+        count = 0
+        at = 0
+        while at < size && count < 256 {
+            low = data[at] | (data[at + 1] & 15) << 8
+            high = data[at + 1] >>> 4 | data[at + 2] << 4
+            if low < Q {
+                out[count] = low
+                count += 1
+            }
+            if high < Q && count < 256 {
+                out[count] = high
+                count += 1
+            }
+            at += 3
+        }
+        if count == 256 { return out }
+        // Rare: numbers that are too large are left out.
+        size += 504
+    }
+    []
+}
+
+/// Small numbers around 0, made of a secret seed.
+small(seed: _, number: i64) : [i64] {
+    data = shake256(joined([seed, host.sys_io_array_to_bytes([number])]), 128)
+    out = [0; 256]
+    for 0..256 {
+        bits = data[it / 2] >>> 4 * (it % 2)
+        out[it] = ((bits & 1) + (bits >>> 1 & 1) + Q - (bits >>> 2 & 1) - (bits >>> 3 & 1)) % Q
+    }
+    out
+}
+
+small_vector(seed: _, from: i64) : [[i64]] => (0..SIZE).map(small(seed, from + it))
+
+/// The numbers with so many bits each, the lowest first.
+packed(f: [i64], bits: i64) : _ {
+    out = host.sys_bytes_new(32 * bits)
+    held = 0
+    count = 0
+    at = 0
+    for n in f {
+        held = held | n << count
+        count += bits
+        while count >= 8 {
+            out[at] = held & 255
+            held = held >>> 8
+            count -= 8
+            at += 1
+        }
+    }
+    out
+}
+
+unpacked(data: _, from: i64, bits: i64) : [i64] {
+    out = [0; 256]
+    held = 0
+    count = 0
+    at = from
+    for 0..256 {
+        while count < bits {
+            held = held | data[at] << count
+            count += 8
+            at += 1
+        }
+        out[it] = held & (1 << bits) - 1
+        held = held >>> bits
+        count -= bits
+    }
+    out
+}
+
+/// Fewer bits for each number, and back to a number that is near.
+rounded(f: [i64], bits: i64) : [i64] => f.map(((it << bits) + Q / 2) / Q & (1 << bits) - 1)
+widened(f: [i64], bits: i64) : [i64] => f.map(it * Q + (1 << bits - 1) >>> bits)
+
+vector_in(data: _, bits: i64) : [[i64]] => (0..SIZE).map(unpacked(data, it * 32 * bits, bits))
+
+// --- keys ---
+
+/// The secret vector and the public key for a seed of 32 bytes (algorithm 13).
+made(seed: _) : [_] {
+    both = sha3_512(joined([seed, host.sys_io_array_to_bytes([SIZE])]))
+    known, secret = host.sys_bytes_slice(both, 0, 32), host.sys_bytes_slice(both, 32, 64)
+    s, e = small_vector(secret, 0), small_vector(secret, SIZE)
+    for 0..SIZE {
+        @transform(@s[it])
+        @transform(@e[it])
+    }
+    parts = []
+    for row in 0..SIZE {
+        line = (0..SIZE).map(spread(known, it, row))
+        @parts.push(packed(added(product(line, s), e[row]), 12))
+    }
+    [s, joined(parts + [known])]
+}
+
+/// The ciphertext of a message of 32 bytes, made with `seed` (algorithm 14).
+encrypted(key: _, text: _, seed: _) : _ {
+    known = host.sys_bytes_slice(key, KEY_SIZE - 32, KEY_SIZE)
+    y = small_vector(seed, 0)
+    for 0..SIZE { @transform(@y[it]) }
+    parts = []
+    for column in 0..SIZE {
+        line = (0..SIZE).map(spread(known, column, it))
+        u = product(line, y)
+        @restore(@u)
+        @parts.push(packed(rounded(added(u, small(seed, SIZE + column)), 10), 10))
+    }
+    v = product(vector_in(key, 12), y)
+    @restore(@v)
+    bits = (0..256).map((text[it / 8] >>> it % 8 & 1) * ((Q + 1) / 2))
+    v = added(added(v, small(seed, 2 * SIZE)), bits)
+    @parts.push(packed(rounded(v, 4), 4))
+    joined(parts)
+}
+
+/// The message in a ciphertext (algorithm 15).
+decrypted(secret: [[i64]], sent: _) : _ {
+    u = vector_in(sent, 10).map(widened(it, 10))
+    for 0..SIZE { @transform(@u[it]) }
+    v = widened(unpacked(sent, 960, 4), 4)
+    w = product(secret, u)
+    @restore(@w)
+    packed(rounded((0..256).map((v[it] + Q - w[it]) % Q), 1), 1)
+}
+
+/// A new key: the seed, which is secret, and what the other side gets.
++new_kem() : [_] {
+    seed = host.sys_rand_bytes(64)
+    [seed, kem_public(seed)]
+}
+
++kem_public(seed: _) : _ => made(host.sys_bytes_slice(seed, 0, 32))[1]
+
+/// Is that a public key? Its numbers have to be below 3329.
++is_kem_key(key: _) : bool => len(key) == KEY_SIZE && vector_in(key, 12).all(it.all(it < Q))
+
+/// The ciphertext for the owner of the key, and the secret that both have then. `key` is one.
++kem_sent(key: _) : [_] => sent_with(key, host.sys_rand_bytes(32))
+
+/// The same with a given message.
++sent_with(key: _, text: _) : [_] {
+    both = sha3_512(joined([text, sha3_256(key)]))
+    [encrypted(key, text, host.sys_bytes_slice(both, 32, 64)), host.sys_bytes_slice(both, 0, 32)]
+}
+
+/// The secret in a ciphertext, or none if it has a wrong size. For one that was changed it is another secret, that
+/// nobody else can know (algorithm 18).
++kem_received(seed: _, sent: _) : _? {
+    if len(sent) != SENT_SIZE || len(seed) != 64 { return none }
+    pair = made(host.sys_bytes_slice(seed, 0, 32))
+    key = pair[1]
+    text = decrypted(pair[0], sent)
+    both = sha3_512(joined([text, sha3_256(key)]))
+    again = encrypted(key, text, host.sys_bytes_slice(both, 32, 64))
+    other = shake256(joined([host.sys_bytes_slice(seed, 32, 64), sent]), 32)
+    differences = 0
+    for 0..SENT_SIZE { differences = differences | again[it] ^ sent[it] }
+    // All bits if there is a difference.
+    changed = -differences >> 63
+    out = host.sys_bytes_new(32)
+    for 0..32 { out[it] = both[it] & ~changed & 255 | other[it] & changed }
+    out
+}

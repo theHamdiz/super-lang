@@ -1,0 +1,1059 @@
+//! TLS 1.3 (RFC 8446) and 1.2 (RFC 5246), both sides of it. The older one only with exchanges that leave no secret
+//! behind, and with ciphers that notice changes (RFC 5289 and 7905).
+//!
+//! A `Session` never waits: it takes the bytes that have come, and says which ones to send. So the same code serves a
+//! task with one connection and the server for HTTP with thousands. The runtime keeps the session of a socket and calls
+//! `step` when the program reads, writes or closes it.
+
+use der.{joined}
+use pem.{blocks}
+use sign.{EC, is_signed_with, algorithm_for, key_pair, KeyPair, RSA, wrapped_key}
+use tls_parts.{ALERT, ALERTS, ALL_GROUPS, answered, BOTH, OLD_GROUPS, ASKS_FOR_HELLO, BAD_CERTIFICATE, BAD_PROOF, BAD_RECORD, CERTIFICATES, CHANGE}
+use tls_parts.{CLIENT_HELLO, CLIENT_KEY, code_for, contains_number, COOKIE, DATA, derived, digest, DONE, Exchange, GIVEN_UP}
+use tls_parts.{EXCHANGE, extension, extensions, EXTRAS, FINISHED, GROUPS, has_name, Keys, LARGE_CURVE, list_in}
+use tls_parts.{LONG_MASTER, message, MESSAGE, MISSING, MOST, NAME, names_in, natural, NEW_KEYS, NO_AGREEMENT}
+use tls_parts.{NO_CERTIFICATE, NO_PROTOCOL, nothing, number, numbers_in, OLD, old_derived, OLD_SUITES, OLD_VERSION}
+use tls_parts.{OldKeys, ONLY_HASH, part, POINTS, PROOF, PROTOCOLS, record, RENEWS, REQUEST, SERVER_HELLO, SHARES}
+use tls_parts.{shares_in, SIGNATURES, sized, SMALL_CURVE, Suite, suite_for, SUITES, TICKET, TOO_LONG, UNEXPECTED, UNREADABLE}
+use tls_parts.{VERSION, VERSIONS, Way, way_for, WAYS, WRONG_VALUE}
+use wire.{Body, lowered}
+use words.{high_first, is_same, split}
+use x509.{address_of, certificates_in, check_name, is_host_name, read_certificate, Roots, roots_in, system_roots}
+use x509.{TO_ASK, TO_SERVE, trusted}
+
+// --- settings ---
+
+ClientSettings = {
+    name: str
+    protocols: [str]
+    roots: Roots
+}
+
+ServerSettings = {
+    chain: [_]
+    pair: KeyPair
+    protocols: [str]
+    /// Who vouches for clients, or none if they need no certificate.
+    clients: _
+}
+
+protocols_in(text: str) : [str] => split(split(text, " ").join(""), ",").keep(it != "")
+
+roots_for(text: str) : Roots! {
+    roots = system_roots()
+    if text == "" { return roots }
+    more = roots_in(text, true) or err { fail "ca: {err}" }
+    ensure len(more.by_name.keys()) > 0 else { fail "ca: no CERTIFICATE block in the PEM" }
+    for name in more.by_name.keys() {
+        for more.by_name[name] { @roots.add(it) }
+    }
+    roots
+}
+
+server_settings(certificates: str, key: str, protocols: str, clients: str) : ServerSettings! {
+    chain = certificates_in(certificates) or { fail "certificate: the PEM is not written right" }
+    ensure len(chain) > 0 else { fail "certificate: no CERTIFICATE block in the PEM" }
+    keys = blocks(key, ["PRIVATE KEY", "EC PRIVATE KEY", "RSA PRIVATE KEY"]) or { fail "private key: the PEM is not written right" }
+    ensure len(keys) > 0 else { fail "private key: no PRIVATE KEY block in the PEM" }
+    data = wrapped_key(keys[0].label, keys[0].data) or { fail "private key: the key cannot be read" }
+    pair = key_pair(data) or { fail "private key: this kind of key is not known" }
+    first = read_certificate(chain[0], false) or { fail "certificate: the first one cannot be read" }
+    ensure first.key == pair.public else { fail "certificate and private key: keys may not be consistent: KeyMismatch" }
+    roots = none
+    if clients != "" {
+        roots = roots_in(clients, true) or err { fail "client ca: {err}" }
+        ensure len(roots.by_name.keys()) > 0 else { fail "client ca: no CERTIFICATE block in the PEM" }
+    }
+    ServerSettings{chain, pair, protocols: protocols_in(protocols), clients: roots}
+}
+
+// --- a session ---
+
+// What a session waits for.
+WANTS_HELLO = 1
+WANTS_EXTRAS = 2
+WANTS_CERTIFICATE = 3
+WANTS_PROOF = 4
+WANTS_FINISH = 5
+IS_OPEN = 6
+// Version 1.2 has these too.
+WANTS_EXCHANGE = 7
+WANTS_DONE = 8
+WANTS_CHANGE = 9
+WANTS_KEY = 10
+
+/// The random number of a hello that only asks for another one.
+AGAIN = host.sys_hex_decode("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c")
+/// How the random number of a server ends that has 1.3 but answers with 1.2. If a client sees that although it has
+/// 1.3 too, somebody has changed its hello.
+WENT_BACK = host.sys_hex_decode("444f574e47524401")
+
+Session = {
+    is_server: bool
+    settings: _
+    wants: i64 = WANTS_HELLO
+    // What has come and is not a whole record or message yet.
+    raw: _
+    messages: _
+    /// All messages of the handshake, one behind the other.
+    talk: _
+    /// What the program has not read yet, and what has to be sent.
+    plain: _
+    out: _
+    suite: Suite = SUITES[0]
+    reading: _ = none
+    writing: _ = none
+    // The last secret of the schedule, and those that the two sides finish with.
+    secret: _
+    own_secret: _
+    other_secret: _
+    exchange: _ = none
+    // What the client said in its first hello.
+    random: _
+    id: _
+    groups: [i64] = []
+    was_asked_again: bool = false
+    /// The context of a request for a certificate, or none.
+    request: _ = none
+    peer: _ = none
+    /// The certificate of the other side, once it is trusted.
+    certificate: _ = none
+    protocol: str = ""
+    /// The other side has said that nothing more comes.
+    is_ended: bool = false
+    changes: i64 = 0
+    warnings: i64 = 0
+    /// The other side waits for new keys from here.
+    owes_keys: bool = false
+    // For version 1.2: whether it is spoken, the random number of the server, whether the secret has the whole talk in
+    // it, and the keys that begin with the next change.
+    is_old: bool = false
+    server_random: _
+    is_long: bool = false
+    next_reading: _ = none
+    next_writing: _ = none
+
+    new(is_server: bool, settings: _) : Session {
+        none_ = nothing()
+        Session{
+            is_server, settings, raw: none_, messages: none_, talk: none_, plain: none_, out: none_, secret: none_
+            own_secret: none_, other_secret: none_, random: none_, id: none_, server_random: none_
+        }
+    }
+
+    /// Gives up, and tells the other side why.
+    refuse(@self, alert: i64, why: str) : bool! {
+        if !self.is_server && !self.is_old && self.writing == none && len(self.own_secret) > 0 {
+            self.writing = Keys.of(self.suite, self.own_secret)
+        }
+        @self.send(ALERT, joined([number(2, 1), number(alert, 1)]))
+        fail why
+    }
+
+    send(@self, kind: i64, data: _) {
+        at = 0
+        while true {
+            to = len(data) - at > MOST ? at + MOST : len(data)
+            piece = host.sys_bytes_slice(data, at, to)
+            if self.writing == none {
+                self.out = host.sys_bytes_concat(self.out, record(kind, piece))
+            } else {
+                self.out = host.sys_bytes_concat(self.out, @self.writing.seal(kind, piece))
+            }
+            at = to
+            if at >= len(data) { break }
+        }
+        none
+    }
+
+    /// Sends messages of the handshake, and remembers them.
+    say(@self, data: _) {
+        self.talk = host.sys_bytes_concat(self.talk, data)
+        @self.send(MESSAGE, data)
+        none
+    }
+
+    // --- what comes ---
+
+    /// Takes bytes from the other side.
+    receive(@self, data: _) : bool! {
+        self.raw = host.sys_bytes_concat(self.raw, data)
+        raw = self.raw
+        at = 0
+        while len(raw) - at >= 5 && !self.is_ended {
+            kind = raw[at]
+            size = raw[at + 3] << 8 | raw[at + 4]
+            if kind < CHANGE || kind > DATA || raw[at + 1] != 3 {
+                return @self.refuse(UNREADABLE, "received corrupt message of type InvalidContentType")
+            }
+            if size > MOST + 256 { return @self.refuse(TOO_LONG, "peer sent excess record size") }
+            if len(raw) - at - 5 < size { break }
+            head = host.sys_bytes_slice(raw, at, at + 5)
+            @self.take(kind, head, host.sys_bytes_slice(raw, at + 5, at + 5 + size)) or err { fail err }
+            at += 5 + size
+        }
+        self.raw = host.sys_bytes_slice(raw, at, len(raw))
+        true
+    }
+
+    /// One record.
+    take(@self, kind: i64, head: _, content: _) : bool! {
+        if kind == CHANGE && self.is_old {
+            is_right = self.wants == WANTS_CHANGE && len(content) == 1 && content[0] == 1 && len(self.messages) == 0
+            if !is_right { return @self.refuse(UNEXPECTED, "received an unexpected ChangeCipherSpec") }
+            self.reading = self.next_reading
+            self.wants = WANTS_FINISH
+            return true
+        }
+        if kind == CHANGE {
+            // This means nothing any more. Some networks want to see it.
+            self.changes += 1
+            is_allowed = self.wants != IS_OPEN && len(content) == 1 && content[0] == 1 && self.changes < 3
+            if !is_allowed { return @self.refuse(UNEXPECTED, "received an unexpected ChangeCipherSpec") }
+            return true
+        }
+        // A client that gives up early has no keys yet.
+        is_plain = self.reading == none || kind == ALERT && self.is_server && !self.is_old && self.wants != IS_OPEN
+        if !is_plain {
+            if kind != DATA && !self.is_old { return @self.refuse(UNEXPECTED, "received a message without protection") }
+            opened = @self.reading.open(head, content)
+            if opened == none { return @self.refuse(BAD_RECORD, "cannot decrypt peer's message") }
+            content = opened
+            if !self.is_old {
+                end = len(opened)
+                while end > 0 && opened[end - 1] == 0 { end -= 1 }
+                if end == 0 { return @self.refuse(UNEXPECTED, "received a record without a type") }
+                kind = opened[end - 1]
+                content = host.sys_bytes_slice(opened, 0, end - 1)
+            }
+        }
+        if len(content) > MOST { return @self.refuse(TOO_LONG, "peer sent excess record size") }
+        if kind == ALERT { return @self.heard(content) }
+        if kind == DATA && self.wants == IS_OPEN && !is_plain {
+            self.plain = host.sys_bytes_concat(self.plain, content)
+            return true
+        }
+        if kind != MESSAGE || len(content) == 0 { return @self.refuse(UNEXPECTED, "received an unexpected record") }
+        self.messages = host.sys_bytes_concat(self.messages, content)
+        while len(self.messages) >= 4 {
+            all = self.messages
+            size = all[1] << 16 | all[2] << 8 | all[3]
+            if size >= 1 << 16 { return @self.refuse(TOO_LONG, "peer sent excess message size") }
+            if len(all) < 4 + size { break }
+            whole = host.sys_bytes_slice(all, 0, 4 + size)
+            self.messages = host.sys_bytes_slice(all, 4 + size, len(all))
+            @self.hear(all[0], whole, Body{data: whole, at: 4}) or err { fail err }
+        }
+        true
+    }
+
+    heard(@self, content: _) : bool! {
+        if len(content) != 2 { return @self.refuse(UNREADABLE, "received corrupt message of type Alert") }
+        // The end of what the other side sends.
+        if content[1] == 0 {
+            ensure self.wants == IS_OPEN else { fail "peer closed the connection during the handshake" }
+            self.is_ended = true
+            return true
+        }
+        // Only a warning: up to version 1.2 all of them can be, and after that the one for a user who gives up.
+        if content[0] == 1 && (self.is_old || self.wants == WANTS_HELLO || content[1] == GIVEN_UP) {
+            self.warnings += 1
+            if self.warnings > 4 { return @self.refuse(UNEXPECTED, "received too many warnings") }
+            return true
+        }
+        code = "{content[1]}"
+        fail "received fatal alert: {ALERTS[code] or code}"
+    }
+
+    /// One message of the handshake.
+    hear(@self, kind: i64, whole: _, b: Body) : bool! {
+        wants = self.wants
+        if wants == IS_OPEN && self.is_old {
+            // A server may ask for a new handshake, and a client need not follow.
+            if kind == ASKS_FOR_HELLO && !self.is_server && len(whole) == 4 { return true }
+        } else if wants == IS_OPEN {
+            if kind == TICKET && !self.is_server { return true }
+            if kind == NEW_KEYS && len(whole) == 5 && whole[4] < 2 && len(self.messages) == 0 { return @self.change_keys(whole[4] == 1) }
+        } else if wants == WANTS_HELLO {
+            if kind == CLIENT_HELLO && self.is_server { return @self.answer(whole, b) }
+            if kind == SERVER_HELLO && !self.is_server { return @self.agree(whole, b) }
+        } else if wants == WANTS_EXTRAS && kind == EXTRAS {
+            return @self.take_extras(whole, b)
+        } else if self.is_old && kind != CERTIFICATES && kind != PROOF && kind != FINISHED {
+            if wants == WANTS_EXCHANGE && kind == EXCHANGE { return @self.take_exchange(whole, b) }
+            if wants == WANTS_DONE && kind == REQUEST && self.request == none {
+                self.talk = host.sys_bytes_concat(self.talk, whole)
+                self.request = nothing()
+                return true
+            }
+            if wants == WANTS_DONE && kind == DONE && len(whole) == 4 { return @self.end_old_hello(whole) }
+            if wants == WANTS_KEY && kind == CLIENT_KEY { return @self.take_key(whole, b) }
+        } else if wants == WANTS_CERTIFICATE && kind == REQUEST && !self.is_server && self.request == none {
+            self.talk = host.sys_bytes_concat(self.talk, whole)
+            self.request = part(@b, 1)
+            if b.is_short { return @self.unreadable() }
+            return true
+        } else if wants == WANTS_CERTIFICATE && kind == CERTIFICATES {
+            return @self.take_certificates(whole, b)
+        } else if wants == WANTS_PROOF && kind == PROOF {
+            return @self.check_proof(whole, b)
+        } else if wants == WANTS_FINISH && kind == FINISHED {
+            return @self.finish(whole)
+        }
+        @self.refuse(UNEXPECTED, "received an unexpected message of the handshake")
+    }
+
+    unreadable(@self) : bool! => @self.refuse(UNREADABLE, "received a message that cannot be read")
+
+    /// The other side has new keys, and may want new ones from here.
+    change_keys(@self, wants_new: bool) : bool! {
+        self.reading = self.reading.next()
+        // One answer is enough for all that come before the next data, and nobody can make it hold more.
+        if wants_new { self.owes_keys = true }
+        true
+    }
+
+    /// Takes new keys for what is sent.
+    renew(@self, asks: i64) {
+        @self.send(MESSAGE, message(NEW_KEYS, number(asks, 1)))
+        self.writing = self.writing.next()
+        self.owes_keys = false
+        none
+    }
+
+    // --- secrets ---
+
+    derive(self, secret: _, label: str) : _ {
+        size = self.suite.hash_size
+        derived(size, secret, label, digest(size, self.talk), size)
+    }
+
+    /// The next secret of the schedule, with something new in it.
+    advance(@self, fresh: _) {
+        size = self.suite.hash_size
+        before = len(self.secret) == 0 ? code_for(size, host.sys_bytes_new(size), host.sys_bytes_new(size)) : self.secret
+        self.secret = code_for(size, derived(size, before, "derived", digest(size, nothing()), size), fresh)
+        none
+    }
+
+    /// The keys for the handshake.
+    protect(@self, common: _) {
+        @self.advance(common)
+        client, server = self.derive(self.secret, "c hs traffic"), self.derive(self.secret, "s hs traffic")
+        self.own_secret = self.is_server ? server : client
+        self.other_secret = self.is_server ? client : server
+        self.reading = Keys.of(self.suite, self.other_secret)
+        none
+    }
+
+    /// The code that one side ends its handshake with.
+    finish_code(self, secret: _) : _ {
+        size = self.suite.hash_size
+        code_for(size, derived(size, secret, "finished", nothing(), size), digest(size, self.talk))
+    }
+
+    /// What is signed to prove that somebody has the key of a certificate.
+    proof_text(self, by_server: bool) : _ {
+        spaces = host.sys_bytes_new(64)
+        for 0..64 { spaces[it] = 32 }
+        title = "TLS 1.3, " + (by_server ? "server" : "client") + " CertificateVerify\u{0}"
+        joined([spaces, host.sys_io_array_to_bytes(title), digest(self.suite.hash_size, self.talk)])
+    }
+
+    // --- certificates ---
+
+    take_certificates(@self, whole: _, b: Body) : bool! {
+        self.talk = host.sys_bytes_concat(self.talk, whole)
+        context = self.is_old ? nothing() : part(@b, 1)
+        list = Body{data: part(@b, 3)}
+        chain = []
+        while list.at < len(list.data) && !list.is_short {
+            @chain.push(part(@list, 3))
+            if !self.is_old { part(@list, 2) }
+        }
+        if b.is_short || list.is_short || b.at != len(whole) || len(context) != 0 { return @self.unreadable() }
+        if len(chain) == 0 {
+            return @self.refuse(self.is_server ? NO_CERTIFICATE : UNREADABLE, "peer sent no certificates")
+        }
+        roots = self.is_server ? self.settings.clients : self.settings.roots
+        c = trusted(chain, roots, self.is_server ? TO_ASK : TO_SERVE) or err {
+            why = "{err}"
+            return @self.refuse(alert_for(why), why)
+        }
+        if !self.is_server {
+            check_name(c, self.settings.name) or err {
+                why = "{err}"
+                return @self.refuse(BAD_CERTIFICATE, why)
+            }
+        }
+        self.peer = c
+        self.wants = !self.is_old ? WANTS_PROOF : self.is_server ? WANTS_KEY : WANTS_EXCHANGE
+        true
+    }
+
+    check_proof(@self, whole: _, b: Body) : bool! {
+        code = natural(@b, 2)
+        signature = part(@b, 2)
+        if b.is_short || b.at != len(whole) { return @self.unreadable() }
+        text = self.is_old ? self.talk : self.proof_text(!self.is_server)
+        @self.check_signature(code, text, signature) or err { fail err }
+        self.talk = host.sys_bytes_concat(self.talk, whole)
+        self.certificate = self.peer.data
+        self.wants = self.is_old ? WANTS_CHANGE : WANTS_FINISH
+        true
+    }
+
+    /// Fails if the other side has not signed the text with the key of its certificate.
+    check_signature(@self, code: i64, text: _, signature: _) : bool! {
+        way = way_for(code) or { return @self.refuse(WRONG_VALUE, "peer signed in a way that was not offered") }
+        a = algorithm_for(self.peer.key, way.hash_size, way.is_salted) or {
+            return @self.refuse(WRONG_VALUE, "peer signed with a key that is not known here")
+        }
+        // Version 1.3 has one curve for each way, and always salt.
+        is_right = a.kind == way.kind && (self.is_old || a.curve == way.curve && (way.kind != RSA || way.is_salted))
+        if !is_right || !is_signed_with(a, self.peer.key, text, signature) {
+            return @self.refuse(BAD_PROOF, "invalid peer certificate: BadSignature")
+        }
+        true
+    }
+
+    /// The handshake of the other side ends.
+    finish(@self, whole: _) : bool! {
+        code = host.sys_bytes_slice(whole, 4, len(whole))
+        if len(self.messages) != 0 { return @self.refuse(UNEXPECTED, "received a message across a change of keys") }
+        if self.is_old { return @self.finish_old(whole, code) }
+        if !is_same(code, self.finish_code(self.other_secret)) { return @self.refuse(BAD_PROOF, "the handshake was changed on its way") }
+        self.talk = host.sys_bytes_concat(self.talk, whole)
+        if self.is_server {
+            // The secret for this was made before.
+            self.reading = Keys.of(self.suite, self.secret)
+        } else {
+            @self.advance(host.sys_bytes_new(self.suite.hash_size))
+            client, server = self.derive(self.secret, "c ap traffic"), self.derive(self.secret, "s ap traffic")
+            if len(self.id) > 0 { @self.send(CHANGE, number(1, 1)) }
+            self.writing = Keys.of(self.suite, self.own_secret)
+            if self.request != none { @self.say(message(CERTIFICATES, joined([sized(self.request, 1), number(0, 3)]))) }
+            @self.say(message(FINISHED, self.finish_code(self.own_secret)))
+            self.writing = Keys.of(self.suite, client)
+            self.reading = Keys.of(self.suite, server)
+        }
+        self.wants = IS_OPEN
+        // Nobody needs these any more.
+        self.talk = nothing()
+        self.exchange = none
+        self.own_secret, self.other_secret, self.secret = nothing(), nothing(), nothing()
+        true
+    }
+
+    // --- the client ---
+
+    /// The first message, with an exchange for this group.
+    start(@self, group: i64, cookie: _) {
+        if len(self.random) == 0 {
+            self.random = host.sys_rand_bytes(32)
+            // Some networks want to see an old session here.
+            self.id = host.sys_rand_bytes(32)
+        }
+        self.exchange = Exchange.new(group)
+        s: ClientSettings = self.settings
+        parts = [
+            extension(VERSIONS, sized(high_first([VERSION, OLD], 2), 1)),
+            extension(GROUPS, sized(high_first(ALL_GROUPS, 2), 2)),
+            extension(SIGNATURES, sized(high_first(WAYS.map(it.code), 2), 2)),
+            extension(SHARES, sized(self.exchange.shares(), 2)),
+        ]
+        if address_of(s.name) == none {
+            name = joined([number(0, 1), sized(host.sys_io_array_to_bytes(s.name), 2)])
+            @parts.push(extension(NAME, sized(name, 2)))
+        }
+        if len(s.protocols) > 0 {
+            names = joined(s.protocols.map(sized(host.sys_io_array_to_bytes(it), 1)))
+            @parts.push(extension(PROTOCOLS, sized(names, 2)))
+        }
+        if len(cookie) > 0 { @parts.push(extension(COOKIE, sized(cookie, 2))) }
+        // For version 1.2.
+        @parts.push(joined([extension(LONG_MASTER, nothing()), extension(POINTS, sized(number(0, 1), 1)), extension(RENEWS, number(0, 1))]))
+        suites = sized(high_first(SUITES.map(it.code) + OLD_SUITES.map(it.code), 2), 2)
+        @self.say(message(CLIENT_HELLO, joined([
+            number(0x0303, 2), self.random, sized(self.id, 1), suites, sized(number(0, 1), 1), sized(joined(parts), 2)
+        ])))
+        none
+    }
+
+    /// The server has chosen.
+    agree(@self, whole: _, b: Body) : bool! {
+        old = natural(@b, 2)
+        random = @b.take(32)
+        id = part(@b, 1)
+        code = natural(@b, 2)
+        method = natural(@b, 1)
+        // An old server may leave the list out.
+        found = b.at == len(whole) ? {} : extensions(@b)
+        if found == none || b.at != len(whole) { return @self.unreadable() }
+        version = found["{VERSIONS}"]
+        if version == none && old == OLD && !self.was_asked_again && method == 0 { return @self.agree_old(whole, random, code, found) }
+        if version == none || !is_same(version, number(VERSION, 2)) {
+            return @self.refuse(OLD_VERSION, "peer is incompatible: the server has neither TLS 1.3 nor 1.2")
+        }
+        suite = suite_for(code, SUITES)
+        if suite == none || method != 0 || !is_same(id, self.id) || self.was_asked_again && suite.code != self.suite.code {
+            return @self.refuse(WRONG_VALUE, "peer misbehaved: it chose what was not offered")
+        }
+        self.suite = suite
+        share = found["{SHARES}"]
+        if is_same(random, AGAIN) { return @self.start_again(whole, share, found["{COOKIE}"]) }
+        if share == none { return @self.refuse(MISSING, "peer misbehaved: it sent no share") }
+        s = Body{data: share}
+        group = natural(@s, 2)
+        public = part(@s, 2)
+        common = s.is_short || s.at != len(share) ? none : self.exchange.common(group, public)
+        if common == none || len(self.messages) != 0 { return @self.refuse(WRONG_VALUE, "peer misbehaved: its share is of no use") }
+        self.talk = host.sys_bytes_concat(self.talk, whole)
+        @self.protect(common)
+        self.wants = WANTS_EXTRAS
+        true
+    }
+
+    /// The server wants another group.
+    start_again(@self, whole: _, share: _, cookie: _) : bool! {
+        group = share == none ? self.exchange.group : len(share) == 2 ? share[0] << 8 | share[1] : 0
+        is_new = [SMALL_CURVE, LARGE_CURVE].any(it == group) || share == none && cookie != none
+        if self.was_asked_again || !is_new { return @self.refuse(WRONG_VALUE, "peer misbehaved: it asked for what it had") }
+        given = nothing()
+        if cookie != none {
+            c = Body{data: cookie}
+            given = part(@c, 2)
+            if c.is_short || c.at != len(cookie) || len(given) == 0 { return @self.unreadable() }
+        }
+        self.was_asked_again = true
+        @self.shorten(whole)
+        @self.start(group, given)
+        true
+    }
+
+    /// After a second hello, only the hash of the first one counts.
+    shorten(@self, whole: _) {
+        size = self.suite.hash_size
+        self.talk = joined([message(ONLY_HASH, digest(size, self.talk)), whole])
+        none
+    }
+
+    /// The server has chosen a protocol.
+    take_protocol(@self, chosen: _) : bool! {
+        p = Body{data: chosen}
+        list = Body{data: part(@p, 2)}
+        name = host.sys_bytes_to_str(part(@list, 1))
+        if p.is_short || list.is_short || list.at != len(list.data) || !self.settings.protocols.any(it == name) {
+            return @self.refuse(WRONG_VALUE, "peer misbehaved: it chose a protocol that was not offered")
+        }
+        self.protocol = name
+        true
+    }
+
+    take_extras(@self, whole: _, b: Body) : bool! {
+        found = extensions(@b)
+        if found == none || b.at != len(whole) { return @self.unreadable() }
+        chosen = found["{PROTOCOLS}"]
+        if chosen != none { @self.take_protocol(chosen) or err { fail err } }
+        self.talk = host.sys_bytes_concat(self.talk, whole)
+        self.wants = WANTS_CERTIFICATE
+        true
+    }
+
+    // --- the server ---
+
+    /// A client says hello.
+    answer(@self, whole: _, b: Body) : bool! {
+        s: ServerSettings = self.settings
+        old = natural(@b, 2)
+        random = @b.take(32)
+        id = part(@b, 1)
+        suites = numbers_in(part(@b, 2))
+        methods = part(@b, 1)
+        found = extensions(@b)
+        if found == none || b.at != len(whole) || len(id) > 32 || old < 0x0300 || len(self.messages) != 0 { return @self.unreadable() }
+        versions = found["{VERSIONS}"]
+        has_new = versions != none && len(versions) > 0 && numbers_in(host.sys_bytes_slice(versions, 1, len(versions))).any(it == VERSION)
+        self.random = random
+        if !has_new {
+            has_old = old >= OLD && (versions == none || contains_number(numbers_in(host.sys_bytes_slice(versions, 1, len(versions))), OLD))
+            has_plain = (0..len(methods)).any(methods[it] == 0)
+            if !has_old || !has_plain || self.was_asked_again {
+                return @self.refuse(OLD_VERSION, "peer is incompatible: the client has neither TLS 1.3 nor 1.2")
+            }
+            return @self.answer_old(whole, suites, found)
+        }
+        if len(methods) != 1 || methods[0] != 0 { return @self.refuse(WRONG_VALUE, "peer is incompatible: it wants to compress") }
+        // The client says what it likes most first.
+        at = suites.position(suite_for(it, SUITES) != none)
+        if at < 0 || self.was_asked_again && suites[at] != self.suite.code {
+            return @self.refuse(NO_AGREEMENT, "peer is incompatible: no cipher suite in common")
+        }
+        self.suite = suite_for(suites[at], SUITES) or SUITES[0]
+        groups, ways, shares = list_in(found["{GROUPS}"]), list_in(found["{SIGNATURES}"]), shares_in(found["{SHARES}"])
+        if groups == none || ways == none || shares == none { return @self.refuse(MISSING, "peer misbehaved: its hello lacks a part") }
+        a = s.pair.a
+        way = WAYS.position(it.kind == a.kind && it.curve == a.curve && it.is_salted == (it.kind == RSA) && contains_number(ways, it.code))
+        if way < 0 { return @self.refuse(NO_AGREEMENT, "peer is incompatible: no way to sign in common") }
+        @self.choose_protocol(found["{PROTOCOLS}"]) or err { fail err }
+        group = ALL_GROUPS.keep(shares.has("{it}"))
+        self.talk = host.sys_bytes_concat(self.talk, whole)
+        self.id = id
+        if len(group) == 0 {
+            group = ALL_GROUPS.keep(contains_number(groups, it))
+            if len(group) == 0 || self.was_asked_again { return @self.refuse(NO_AGREEMENT, "peer is incompatible: no group in common") }
+            self.was_asked_again = true
+            again = self.hello(AGAIN, extension(SHARES, number(group[0], 2)))
+            @self.shorten(again)
+            @self.send(MESSAGE, again)
+            if len(id) > 0 { @self.send(CHANGE, number(1, 1)) }
+            return true
+        }
+        answer = answered(group[0], shares["{group[0]}"]) or {
+            return @self.refuse(WRONG_VALUE, "peer misbehaved: its share is of no use")
+        }
+        share = joined([number(group[0], 2), sized(answer[0], 2)])
+        @self.say(self.hello(host.sys_rand_bytes(32), extension(SHARES, share)))
+        if len(id) > 0 && !self.was_asked_again { @self.send(CHANGE, number(1, 1)) }
+        @self.protect(answer[1])
+        self.writing = Keys.of(self.suite, self.own_secret)
+        @self.prove(WAYS[way])
+    }
+
+    choose_protocol(@self, given: _) : bool! {
+        protocols: [str] = self.settings.protocols
+        if len(protocols) == 0 || given == none { return true }
+        offered = names_in(given) or { return @self.unreadable() }
+        chosen = protocols.position(has_name(offered, it))
+        if chosen < 0 { return @self.refuse(NO_PROTOCOL, "peer doesn't support any known protocol") }
+        self.protocol = protocols[chosen]
+        true
+    }
+
+    /// The first message of a server, with one part besides the version.
+    hello(self, random: _, more: _) : _ {
+        parts = joined([extension(VERSIONS, number(VERSION, 2)), more])
+        message(SERVER_HELLO, joined([
+            number(0x0303, 2), random, sized(self.id, 1), number(self.suite.code, 2), number(0, 1), sized(parts, 2)
+        ]))
+    }
+
+    /// Everything else that the server says, up to the end of its handshake.
+    prove(@self, way: Way) : bool! {
+        s: ServerSettings = self.settings
+        extras = nothing()
+        if self.protocol != "" {
+            extras = extension(PROTOCOLS, self.chosen_protocol())
+        }
+        all = @self.noted(message(EXTRAS, sized(extras, 2)))
+        if s.clients != none {
+            codes = high_first(WAYS.map(it.code), 2)
+            asks = joined([number(0, 1), sized(extension(SIGNATURES, sized(codes, 2)), 2)])
+            all = host.sys_bytes_concat(all, @self.noted(message(REQUEST, asks)))
+        }
+        chain = joined(s.chain.map(joined([sized(it, 3), number(0, 2)])))
+        all = host.sys_bytes_concat(all, @self.noted(message(CERTIFICATES, joined([number(0, 1), sized(chain, 3)]))))
+        signature = s.pair.signed(self.proof_text(true), way.hash_size, way.is_salted)
+        if signature == none { return @self.refuse(NO_AGREEMENT, "the key of the certificate cannot sign") }
+        all = host.sys_bytes_concat(all, @self.noted(message(PROOF, joined([number(way.code, 2), sized(signature, 2)]))))
+        all = host.sys_bytes_concat(all, @self.noted(message(FINISHED, self.finish_code(self.own_secret))))
+        @self.send(MESSAGE, all)
+        @self.advance(host.sys_bytes_new(self.suite.hash_size))
+        self.writing = Keys.of(self.suite, self.derive(self.secret, "s ap traffic"))
+        self.secret = self.derive(self.secret, "c ap traffic")
+        self.wants = s.clients == none ? WANTS_FINISH : WANTS_CERTIFICATE
+        true
+    }
+
+    // --- version 1.2 ---
+
+    /// The server speaks 1.2.
+    agree_old(@self, whole: _, random: _, code: i64, found: _) : bool! {
+        if is_same(host.sys_bytes_slice(random, 24, 32), WENT_BACK) {
+            return @self.refuse(WRONG_VALUE, "peer misbehaved: somebody has changed the hello")
+        }
+        suite = suite_for(code, OLD_SUITES) or { return @self.refuse(WRONG_VALUE, "peer misbehaved: it chose what was not offered") }
+        self.suite = suite
+        self.is_old = true
+        self.server_random = random
+        self.is_long = found["{LONG_MASTER}"] != none
+        chosen = found["{PROTOCOLS}"]
+        if chosen != none { @self.take_protocol(chosen) or err { fail err } }
+        self.talk = host.sys_bytes_concat(self.talk, whole)
+        self.wants = WANTS_CERTIFICATE
+        true
+    }
+
+    /// The share of the server, which it has signed.
+    take_exchange(@self, whole: _, b: Body) : bool! {
+        from = b.at
+        kind = natural(@b, 1)
+        group = natural(@b, 2)
+        public = part(@b, 1)
+        shares = host.sys_bytes_slice(whole, from, b.at)
+        code = natural(@b, 2)
+        signature = part(@b, 2)
+        if b.is_short || b.at != len(whole) { return @self.unreadable() }
+        if kind != 3 || !OLD_GROUPS.any(it == group) {
+            return @self.refuse(WRONG_VALUE, "peer misbehaved: it chose a group that was not offered")
+        }
+        key_kind = self.peer.kind()
+        if (key_kind == RSA) != (self.suite.kind == RSA) {
+            return @self.refuse(WRONG_VALUE, "peer misbehaved: its key does not fit to the suite")
+        }
+        @self.check_signature(code, joined([self.random, self.server_random, shares]), signature) or err { fail err }
+        self.exchange = Exchange.new(group)
+        self.own_secret = self.exchange.common(group, public) or { return @self.refuse(WRONG_VALUE, "peer misbehaved: its share is of no use") }
+        self.talk = host.sys_bytes_concat(self.talk, whole)
+        self.certificate = self.peer.data
+        self.wants = WANTS_DONE
+        true
+    }
+
+    /// The server has said everything: the client answers up to the end of its handshake.
+    end_old_hello(@self, whole: _) : bool! {
+        self.talk = host.sys_bytes_concat(self.talk, whole)
+        common = self.own_secret
+        self.own_secret = nothing()
+        if self.request != none { @self.say(message(CERTIFICATES, number(0, 3))) }
+        @self.say(message(CLIENT_KEY, sized(self.exchange.public, 1)))
+        @self.take_master(common)
+        @self.end_old("client finished")
+        self.wants = WANTS_CHANGE
+        true
+    }
+
+    /// The secret for the connection and the keys that follow from it.
+    take_master(@self, common: _) {
+        size = self.suite.hash_size
+        both = joined([self.random, self.server_random])
+        self.secret = self.is_long ? old_derived(size, common, "extended master secret", digest(size, self.talk), 48)
+        : old_derived(size, common, "master secret", both, 48)
+        count = self.suite.key_size
+        shown = self.suite.is_chacha ? 12 : 4
+        randoms = joined([self.server_random, self.random])
+        block = Body{data: old_derived(size, self.secret, "key expansion", randoms, 2 * count + 2 * shown)}
+        client, server = @block.take(count), @block.take(count)
+        client_start, server_start = @block.take(shown), @block.take(shown)
+        of_client = OldKeys{suite: self.suite, key: client, start: client_start}
+        of_server = OldKeys{suite: self.suite, key: server, start: server_start}
+        self.next_reading = self.is_server ? of_client : of_server
+        self.next_writing = self.is_server ? of_server : of_client
+        none
+    }
+
+    old_code(self, label: str) : _ => old_derived(self.suite.hash_size, self.secret, label, digest(self.suite.hash_size, self.talk), 12)
+
+    /// Begins with the new keys, and ends the own handshake.
+    end_old(@self, label: str) {
+        @self.send(CHANGE, number(1, 1))
+        self.writing = self.next_writing
+        @self.say(message(FINISHED, self.old_code(label)))
+        none
+    }
+
+    finish_old(@self, whole: _, code: _) : bool! {
+        if !is_same(code, self.old_code(self.is_server ? "client finished" : "server finished")) {
+            return @self.refuse(BAD_PROOF, "the handshake was changed on its way")
+        }
+        self.talk = host.sys_bytes_concat(self.talk, whole)
+        if self.is_server { @self.end_old("server finished") }
+        self.wants = IS_OPEN
+        self.talk = nothing()
+        self.exchange = none
+        self.secret = nothing()
+        true
+    }
+
+    /// Answers a client that has no 1.3.
+    answer_old(@self, whole: _, suites: [i64], found: _) : bool! {
+        s: ServerSettings = self.settings
+        kind = s.pair.a.kind == RSA ? RSA : EC
+        at = suites.position(is_suite_for(it, kind))
+        ways = list_in(found["{SIGNATURES}"]) or []
+        way = WAYS.position(it.kind == s.pair.a.kind && contains_number(ways, it.code))
+        // Every client knows this one.
+        groups = list_in(found["{GROUPS}"]) or [SMALL_CURVE]
+        group = OLD_GROUPS.keep(contains_number(groups, it))
+        if at < 0 || way < 0 || len(group) == 0 { return @self.refuse(NO_AGREEMENT, "peer is incompatible: nothing in common") }
+        @self.choose_protocol(found["{PROTOCOLS}"]) or err { fail err }
+        self.is_old = true
+        self.suite = suite_for(suites[at], OLD_SUITES) or OLD_SUITES[0]
+        self.is_long = found["{LONG_MASTER}"] != none
+        self.server_random = joined([host.sys_rand_bytes(24), WENT_BACK])
+        self.talk = host.sys_bytes_concat(self.talk, whole)
+        parts = [extension(RENEWS, number(0, 1))]
+        if self.is_long { @parts.push(extension(LONG_MASTER, nothing())) }
+        if found["{POINTS}"] != none { @parts.push(extension(POINTS, sized(number(0, 1), 1))) }
+        if self.protocol != "" { @parts.push(extension(PROTOCOLS, self.chosen_protocol())) }
+        @self.say(message(SERVER_HELLO, joined([
+            number(OLD, 2), self.server_random, number(0, 1), number(self.suite.code, 2), number(0, 1), sized(joined(parts), 2)
+        ])))
+        @self.say(message(CERTIFICATES, sized(joined(s.chain.map(sized(it, 3))), 3)))
+        self.exchange = Exchange.new(group[0])
+        shares = joined([number(3, 1), number(group[0], 2), sized(self.exchange.public, 1)])
+        chosen = WAYS[way]
+        signature = s.pair.signed(joined([self.random, self.server_random, shares]), chosen.hash_size, chosen.is_salted)
+        if signature == none { return @self.refuse(NO_AGREEMENT, "the key of the certificate cannot sign") }
+        @self.say(message(EXCHANGE, joined([shares, number(chosen.code, 2), sized(signature, 2)])))
+        if s.clients != none {
+            codes = high_first(WAYS.map(it.code), 2)
+            // The kinds of keys that a client may have: RSA and curves. No names of those who may vouch for it.
+            @self.say(message(REQUEST, joined([sized(high_first([1, 64], 1), 1), sized(codes, 2), number(0, 2)])))
+        }
+        @self.say(message(DONE, nothing()))
+        self.wants = s.clients == none ? WANTS_KEY : WANTS_CERTIFICATE
+        true
+    }
+
+    take_key(@self, whole: _, b: Body) : bool! {
+        public = part(@b, 1)
+        if b.is_short || b.at != len(whole) { return @self.unreadable() }
+        common = self.exchange.common(self.exchange.group, public) or { return @self.refuse(WRONG_VALUE, "peer misbehaved: its share is of no use") }
+        self.talk = host.sys_bytes_concat(self.talk, whole)
+        @self.take_master(common)
+        self.wants = self.peer == none ? WANTS_CHANGE : WANTS_PROOF
+        true
+    }
+
+    chosen_protocol(self) : _ => sized(sized(host.sys_io_array_to_bytes(self.protocol), 1), 2)
+
+    /// Remembers a message, and gives it back.
+    noted(@self, data: _) : _ {
+        self.talk = host.sys_bytes_concat(self.talk, data)
+        data
+    }
+
+    /// Protects what the program sends.
+    write(@self, data: _) {
+        if len(data) == 0 { return none }
+        // No key is used for more than this.
+        if self.owes_keys || self.writing.count > 1 << 22 && !self.is_old { @self.renew(0) }
+        @self.send(DATA, data)
+        none
+    }
+}
+
+/// The reason to give up that fits to what is wrong with a certificate.
+alert_for(why: str) : i64 {
+    if host.sys_byte_find(why, "UnknownIssuer", 0) >= 0 { return 48 }
+    if host.sys_byte_find(why, "expired", 0) >= 0 { return 45 }
+    if host.sys_byte_find(why, "BadSignature", 0) >= 0 { return BAD_PROOF }
+    BAD_CERTIFICATE
+}
+
+is_suite_for(code: i64, kind: str) : bool {
+    suite = suite_for(code, OLD_SUITES)
+    suite != none && suite.kind == kind
+}
+
+// --- sockets ---
+
+LATE = "tls: the handshake took too long"
+
+// What the runtime asks a session for.
+TAKES = 0
+WRITES = 1
+ENDS = 2
+
+/// One thing with a session: takes bytes from the other side (none of them for the end of the connection), protects what
+/// the program writes, or ends it. Gives the session back, what the program can read, what has to be sent, what went wrong
+/// or "", and 1 for a session that is open and 2 for one that the other side has ended, added up.
+step(session: Session, what: i64, data: _) : [_] {
+    why = ""
+    if what == TAKES {
+        if len(data) > 0 {
+            @session.receive(data) or err { why = "tls: {err}" }
+        } else if session.wants != IS_OPEN || !session.is_ended {
+            // Whoever cuts the connection must not get away with it.
+            why = session.wants == IS_OPEN ? "tls: peer closed connection without sending TLS close_notify"
+            : "tls: peer closed the connection during the handshake"
+        }
+    }
+    if what == WRITES { @session.write(data) }
+    if what == ENDS && session.writing != none { @session.send(ALERT, number(0x0100, 2)) }
+    plain, out = session.plain, session.out
+    session.plain = nothing()
+    session.out = nothing()
+    state = (session.wants == IS_OPEN ? 1 : 0) + (session.is_ended ? 2 : 0)
+    [session, plain, out, why, state]
+}
+
+client_session(settings: ClientSettings) : Session {
+    session = Session.new(false, settings)
+    @session.start(BOTH, nothing())
+    session
+}
+
+/// Makes a socket secret, in so many milliseconds if `limit` is not 0. It is closed if that does not work.
+secured(socket: i64, session: Session, limit: i64) : i64! {
+    end = host.sys_mono_ns() + limit * 1000000
+    while true {
+        // A limit for each read would let one that sends a byte at a time stay for as long as it likes.
+        if limit > 0 {
+            left = (end - host.sys_mono_ns() + 999999) / 1000000
+            if left <= 0 {
+                host.sys_fd_close(socket)
+                fail LATE
+            }
+            host.sys_socket_set_timeout(socket, left, left)
+        }
+        out = session.out
+        session.out = nothing()
+        if len(out) > 0 {
+            host.sys_tcp_write(socket, out) or err {
+                host.sys_fd_close(socket)
+                fail "{err}"
+            }
+        }
+        if session.wants == IS_OPEN { break }
+        data = host.sys_tcp_read(socket, 20000) or err {
+            host.sys_fd_close(socket)
+            fail limit > 0 && host.sys_mono_ns() >= end ? LATE : "{err}"
+        }
+        done = step(session, TAKES, data)
+        session = done[0]
+        session.plain = done[1]
+        session.out = done[2]
+        if done[3] != "" {
+            // The other side learns why, if it still listens.
+            host.sys_tcp_write(socket, done[2]) or 0
+            host.sys_fd_close(socket)
+            fail done[3]
+        }
+    }
+    if limit > 0 { host.sys_socket_set_timeout(socket, 0, 0) }
+    host.__secure(socket, session, |s, what, data| { step(s, what, data) })
+    socket
+}
+
+client_settings(name: str, protocols: str, roots: str) : ClientSettings! {
+    plain = name
+    if host.sys_byte_at(name, 0) == 91 { plain = host.sys_byte_slice(name, 1, host.sys_byte_len(name) - 1) }
+    // A dot at the end says that the name is whole.
+    size = host.sys_byte_len(plain)
+    if size > 1 && host.sys_byte_at(plain, size - 1) == 46 { plain = host.sys_byte_slice(plain, 0, size - 1) }
+    ensure address_of(plain) != none || is_host_name(plain) else { fail "tls: `{name}` is not a valid server name" }
+    ClientSettings{name: lowered(plain), protocols: protocols_in(protocols), roots: roots_for(roots) or err { fail "tls: {err}" }}
+}
+
+/// `example.com` for `example.com:443`.
+host_of(address: str) : str {
+    end = host.sys_byte_len(address)
+    while end > 0 && host.sys_byte_at(address, end - 1) != 58 { end -= 1 }
+    end == 0 ? address : host.sys_byte_slice(address, 0, end - 1)
+}
+
+text_of(value: _) : str => value == none ? "" : "{value}"
+
++sys_tls_connect(address: _, name: _, protocols: _, roots: _, limit: _) : _! {
+    to = text_of(address)
+    wanted = text_of(name)
+    patience: i64 = limit or 0
+    socket = host.sys_tcp_connect(to, patience) or err { fail "{err}" }
+    settings = client_settings(wanted == "" ? host_of(to) : wanted, text_of(protocols), text_of(roots)) or err {
+        host.sys_fd_close(socket)
+        fail err
+    }
+    secured(socket, client_session(settings), patience) or err { fail err }
+}
+
++sys_tls_upgrade(socket: _, name: _, protocols: _, roots: _) : _! {
+    ensure (host.__peer(socket) or err { fail "bad tcp fd" }) == none else { fail "tls: the connection is already encrypted" }
+    settings = client_settings(text_of(name), text_of(protocols), text_of(roots)) or err {
+        host.sys_fd_close(socket)
+        fail err
+    }
+    secured(socket, client_session(settings), 0) or err { fail err }
+}
+
++sys_tls_server(certificates: _, key: _, protocols: _, clients: _) : _! {
+    settings = server_settings(text_of(certificates), text_of(key), text_of(protocols), text_of(clients)) or err { fail "tls: {err}" }
+    id = host.sys_shelf_new()
+    host.__label(id, settings)
+    id
+}
+
++sys_tls_server_free(id: _) : bool {
+    if host.__label_of(id) == none { return false }
+    host.sys_shelf_close(id)
+    true
+}
+
++sys_tls_accept(listener: _, id: _, limit: _) : _! {
+    settings = host.__label_of(id)
+    ensure settings != none else { fail "tls: bad server settings handle" }
+    socket = host.sys_tcp_accept(listener) or err { fail "{err}" }
+    // One client must not be able to hold up others for good.
+    patience: i64 = limit or 0
+    if patience <= 0 { patience = 10000 }
+    secured(socket, Session.new(true, settings), patience) or err { fail err }
+}
+
+session_of(socket: _) : _! {
+    session = host.__peer(socket) or err { fail "bad tcp fd" }
+    ensure session != none else { fail "tls: the connection is not encrypted" }
+    session
+}
+
++sys_tls_info(socket: _) : _! {
+    session = session_of(socket) or err { fail err }
+    {version: session.is_old ? "TLSv1.2" : "TLSv1.3", cipher: session.suite.name, alpn: session.protocol}
+}
+
+/// The certificate of the other side, or none.
++sys_tls_certificate(socket: _) : _ => (session_of(socket) or return none).certificate
+
+// --- a server for HTTP ---
+
+/// What the server protects its connections with, and the files of that with what stood in them.
+Guard = {
+    files: [str]
+    texts: [str]
+    settings: ServerSettings
+}
+
+TITLES = ["certificate", "private key", "client CA"]
+
+/// What stands in the files.
+read_all(files: [str]) : [str]! {
+    texts: [str] = []
+    for name in files {
+        if name == "" && index == 2 {
+            @texts.push("")
+            continue
+        }
+        @texts.push(host.sys_read_str(name) or err { fail "tls: {TITLES[index]} file `{name}`: {err}" })
+    }
+    texts
+}
+
+settings_from(files: [str], texts: [str]) : ServerSettings! {
+    server_settings(texts[0], texts[1], "http/1.1", texts[2]) or err { fail "tls: {err} (certificate `{files[0]}`, key `{files[1]}`)" }
+}
+
+/// A new session, or a look at the files: the guard again, 1 if it is a new one, and what is wrong with the files or "".
+guard_step(guard: Guard, looks: bool) : _ {
+    if !looks { return Session.new(true, guard.settings) }
+    texts = read_all(guard.files) or err { return [guard, 0, "{err}"] }
+    if texts == guard.texts { return [guard, 0, ""] }
+    settings = settings_from(guard.files, texts) or err { return [guard, 0, "{err}"] }
+    [Guard{files: guard.files, texts, settings}, 1, ""]
+}
+
+/// Whether these files are good for a server.
++sys_srv_check_tls(certificate: _, key: _, clients: _) : _! {
+    files = [text_of(certificate), text_of(key), text_of(clients)]
+    texts = read_all(files) or err { fail err }
+    settings_from(files, texts) or err { fail err }
+    true
+}
+
++sys_srv_open(listener: _, options: _) : _! {
+    files = ["tls_cert", "tls_key", "tls_client_ca"].map(text_of(options[it] or none))
+    if files[0] == "" && files[1] == "" { return host.__srv_open(listener, options, none, none, none) }
+    texts = read_all(files) or err { fail err }
+    settings = settings_from(files, texts) or err { fail err }
+    guard = Guard{files, texts, settings}
+    host.__srv_open(listener, options, guard, |g, looks| { guard_step(g, looks) }, |s, what, data| { step(s, what, data) })
+}

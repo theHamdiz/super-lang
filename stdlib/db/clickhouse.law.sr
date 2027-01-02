@@ -1,0 +1,91 @@
+//! Laws for `std.db.clickhouse`: urls, requests, parameters and server errors.
+
+/// The pairs of a query string, decoded: `{name: value}`.
+law_query(url: str) : _ {
+    out = {}
+    for split(str_cut(url, "?").tail, "&") {
+        pair = str_cut(it, "=")
+        out[form_decode(pair.head)] = form_decode(pair.tail)
+    }
+    out
+}
+
+#law("a url gives the server, the login and the database, with defaults for what it leaves out")
+clickhouse_urls(port: i64) {
+    ensure port > 0 && port < 65536 else { return }
+    for ["http", "https"] {
+        db = ClickHouse.parse("{it}://me%40:p%2F@h:{port}/stats") or err { panic "{err}" }
+        #assert(db.base == "{it}://h:{port}" && db.user == "me@" && db.password == "p/" && db.database == "stats")
+        plain = ClickHouse.parse("{it}://h") or err { panic "{err}" }
+        #assert(plain.user == "default" && plain.password == "" && plain.database == "default")
+        #assert(plain.base == "{it}://h:{it == \"https\" ? 8443 : 8123}")
+    }
+    six = ClickHouse.parse("http://[::1]:{port}/x") or err { panic "{err}" }
+    #assert(six.base == "http://[::1]:{port}")
+    #assert_err(ClickHouse.parse("redis://h:{port}"))
+}
+
+#law("a request carries every parameter whole, and the login only in its headers")
+clickhouse_requests(n: i64, s: str) {
+    ensure !contains(s, "s3cret") && !contains(s, "u-ser") else { return }
+    db = ClickHouse.{base: "http://h:1", user: "u-ser", password: "s3cret", database: "d&b=1"}
+    req = db.request({n, plain: "p" + replace(replace(replace(s, "\\", ""), "\n", ""), "\t", "") + "&=%+ é", nothing: none}, "JSONCompact") or err { panic "{err}" }
+    got = law_query(req.url)
+    #assert(starts_with(req.url, "http://h:1/?"))
+    #assert(got["database"] == "d&b=1" && got["default_format"] == "JSONCompact" && got["wait_end_of_query"] == "1")
+    #assert(got["param_n"] == "{n}" && got["param_nothing"] == "\\N")
+    #assert(!contains(req.url, "u-ser") && !contains(req.url, "s3cret"))
+    #assert(req.headers[0..4] == ["X-ClickHouse-User", "u-ser", "X-ClickHouse-Key", "s3cret"])
+    bare = db.request({}, "") or err { panic "{err}" }
+    #assert(!contains(bare.url, "default_format") && !contains(bare.url, "param_"))
+}
+
+/// Undo the escapes the server knows in a parameter.
+law_unescape(s: str) : str {
+    out = ""
+    i = 0
+    while i < char_count(s) {
+        c = s[i]
+        if c == "\\" {
+            i += 1
+            c = s[i]
+            if c == "n" { c = "\n" }
+            if c == "t" { c = "\t" }
+            if c == "r" { c = "\r" }
+            if c == "0" { c = host.sys_chr(0) }
+        }
+        out = out + c
+        i += 1
+    }
+    out
+}
+
+#law("text parameters are escaped so that the server reads the same text")
+clickhouse_text_params(xs: _, s: str) {
+    marks = ["\\", "'", "\n", "\t", "\r", "n", "é", "&", "%"]
+    odd = ""
+    for xs { odd = odd + marks[(it & 65535) % 9] }
+    for [s, odd] {
+        req = ClickHouse.{base: "http://h"}.request({t: it}, "") or err { panic "{err}" }
+        #assert(law_unescape(law_query(req.url)["param_t"]) == it)
+    }
+}
+
+#law("a server error keeps its code and message and loses the version, in text or JSON")
+clickhouse_errors(code: i64, s: str) {
+    ensure code >= 0 else { return }
+    message = "no `{replace(s, \"\\n\", \" \")}` (version 1) here (NAME)"
+    for ["Exception", "NetException"] {
+        body = "Code: {code}. DB::{it}: {message} (version 25.8 (official build))\n"
+        #assert(clickhouse_error(500, body) == "clickhouse: {code}: {message}")
+        #assert(clickhouse_error(500, host.sys_json_encode({exception: body})) == "clickhouse: {code}: {message}")
+    }
+}
+
+#law("any other reply is reported with its status, and not at any length")
+clickhouse_other_errors(status: i64, s: str) {
+    ensure !contains(s, "Code: ") && !contains(s, "exception") else { return }
+    got = clickhouse_error(status, s)
+    #assert(starts_with(got, "clickhouse: HTTP {status}: ") && char_count(got) <= 340)
+    #assert(char_count(s) > 300 || got == "clickhouse: HTTP {status}: {trim(s)}")
+}

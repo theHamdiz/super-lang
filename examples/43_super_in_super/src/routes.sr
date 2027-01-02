@@ -1,0 +1,157 @@
+//! Attributes for routes: `#post("/orders")` before a handler. Each of them becomes a value of the module
+//! that nobody reads. The program makes it when it starts, and so puts the handler into the table of the
+//! HTTP module:
+//!
+//!     state __route_0 = __route("POST", "/orders", |__req| { create(__req) or err { __route_failed(err) } })
+
+use std.core.str.{ends_with, to_upper}
+use lexer
+use program
+use token
+use tree
+
+/// What an attribute says.
+Route = {
+    method: str
+    path: str
+}
+
+/// A function with such an attribute, or a value that is one.
+Handler = {
+    unit: i64
+    lo: i64
+    name: str
+    attributes: _
+    params: i64
+    /// Is its result declared, and no `T!`?
+    never_fails: bool = false
+}
+
+/// The program with a value for each route.
++with_routes(program: Program) : Program {
+    maker = Maker{program}
+    http = -1
+    for program.units { if ends_with(it.path, "net/http.sr") && program.is_library(index) { http = index } }
+    maker.http = http
+    handlers = []
+    for program.functions {
+        if it.owner >= 0 || !it.item.attributes.any(is_route(it)) { continue }
+        @handlers.push(Handler{
+            unit: it.unit, lo: it.item.lo, name: it.item.name, attributes: it.item.attributes, params: len(it.item.params)
+            never_fails: never_fails(it.item.result)
+        })
+    }
+    for program.values {
+        if !it.attributes.any(is_route(it)) { continue }
+        @handlers.push(Handler{unit: it.unit, lo: it.lo, name: it.name, attributes: it.attributes, params: params_of(it.value)})
+    }
+    if len(handlers) == 0 { return program }
+    ranks = unit_ranks(program)
+    before = |a, b| => a.unit == b.unit ? a.lo < b.lo : ranks["{a.unit}"] < ranks["{b.unit}"]
+    for handlers.sorted_by(before) { @maker.handler(it) }
+    maker.program
+}
+
+Maker = {
+    program: Program
+    /// The number of the HTTP module.
+    http: i64 = -1
+    /// Methods and paths that have a handler.
+    taken: _ = {}
+    count: i64 = 0
+
+    handler(@self, handler: Handler) {
+        own = {}
+        unit = handler.unit
+        for attribute in handler.attributes {
+            if !is_route(attribute) { continue }
+            route = route_of(attribute)
+            key = "{route.method} {route.path}"
+            // `#route("GET", "/x")` and `#get("/x")` before one function say the same.
+            if own.has(key) { continue }
+            own[key] = true
+            if self.http < 0 {
+                @self.program.report(unit, attribute.lo, attribute.hi, "a route needs the HTTP module")
+            } else if self.taken.has(key) {
+                @self.program.report(unit, attribute.lo, attribute.hi, "two handlers for `{key}`")
+            } else if handler.params > 1 {
+                @self.program.report(unit, attribute.lo, attribute.hi, "the handler `{handler.name}` takes {handler.params} parameters")
+            } else {
+                self.taken[key] = true
+                @self.add(handler, route, attribute)
+            }
+        }
+    }
+
+    add(@self, handler: Handler, route: Route, at: Attribute) {
+        make = Making{lo: at.lo, hi: at.hi, marks: self.program.marks}
+        request = @make.of(ExprKind.Name("__req"))
+        callee = @make.of(ExprKind.Name(handler.name))
+        answer = @make.of(ExprKind.Call(callee, handler.params == 0 ? [] : [request], false))
+        if !handler.never_fails {
+            reason = @make.of(ExprKind.Name("err"))
+            failed = @make.of(ExprKind.Name(with_home("__route_failed", self.http)))
+            said = @make.of(ExprKind.Call(failed, [reason], false))
+            answer = @make.of(ExprKind.OrErr(answer, @make.block(said)))
+        }
+        place = @make.place()
+        any = TypeExpr{kind: TypeKind.Named("_"), lo: place, hi: place}
+        param = Param{changes: false, comptime: false, name: "__req", type: any, lo: place, hi: place}
+        lambda = @make.of(ExprKind.Lambda([param], none, Body.Steps(@make.block(answer))))
+        method = @make.of(ExprKind.Text(route.method))
+        path = @make.of(ExprKind.Text(escaped(route.path)))
+        register = @make.of(ExprKind.Name(with_home("__route", self.http)))
+        value = @make.of(ExprKind.Call(register, [method, path, lambda], false))
+        self.program.marks = make.marks
+        for ["__route", "__route_failed"] { @self.program.bring(with_home(it, self.http), handler.unit) }
+        @self.program.values.push(ValueEntry{
+            unit: handler.unit, lo: value.lo, name: "__route_{self.count}", type: none, value, is_state: true, runs: true
+        })
+        self.count += 1
+    }
+}
+
+/// Makes code whose parts all stand at one place, each with a number of its own.
++Making = {
+    lo: i64
+    hi: i64
+    marks: i64
+
+    place(@self) : i64 {
+        self.marks += 1
+        marked_place(self.lo, self.marks)
+    }
+
+    of(@self, kind: ExprKind) : Expr {
+        lo = @self.place()
+        Expr{kind, lo, hi: marked_place(self.hi, self.marks)}
+    }
+
+    block(@self, value: Expr) : Block {
+        lo = @self.place()
+        hi = marked_place(self.hi, self.marks)
+        Block{stmts: [Stmt{kind: StmtKind.Value(value), lo, hi}], lo, hi}
+    }
+}
+
+route_of(attribute: Attribute) : Route {
+    if attribute.name == "route" { return Route{method: attribute.args[0], path: attribute.args[1]} }
+    Route{method: attribute.name == "any" ? "" : to_upper(attribute.name), path: attribute.args[0]}
+}
+
+/// How many parameters a function that is written as a value has; 1 if the source does not tell.
+params_of(value: Expr) : i64 {
+    when value.kind {
+        ExprKind.Lambda { params, result: _, body: _ } => len(params)
+        else => 1
+    }
+}
+
+/// Is `result` declared, and no `T!`?
+never_fails(result: TypeExpr?) : bool {
+    if result == none { return false }
+    when result.kind {
+        TypeKind.Fallible { inner: _ } => false
+        else => true
+    }
+}

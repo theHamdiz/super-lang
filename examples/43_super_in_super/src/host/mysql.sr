@@ -1,0 +1,874 @@
+//! A client for MySQL and MariaDB: the protocol since version 4.1.
+//!
+//! The server prepares every statement with parameters, so values never become part of its text. Types that Super does
+//! not have (decimal, dates, times) arrive as the exact text of the server.
+
+use data.{sys_db_url}
+use der.{joined, Reader as Der, SEQUENCE}
+use pem.{blocks}
+use pool.{borrowed, Client as Connected, closed, held_by, kept, pooled, put_back, Settings as Connecting, taken}
+use rsa.{read_public, sealed_for}
+use sha2.{sha1, sha256}
+use wire.{Body, dialed, first_words, last_refusal, Link, lost, lowered, MAYBE_TLS, mistaken, NO_TLS, number_of}
+use wire.{ONLY_TLS, Refusal, refused, SHORT, stays_here, tls_mode, trusted_in, words_of}
+use words.{low_first}
+
+DRIVER = "mysql"
+
+/// The largest message that a server may send, and the largest piece of one.
+MOST_BYTES = 1 << 30
+FRAME = 0xFF_FFFF
+
+// What a client and a server can do.
+LONG_PASSWORD = 1
+/// Rows that a statement found count, as in other databases, not only those that it changed.
+FOUND_ROWS = 1 << 1
+LONG_FLAG = 1 << 2
+WITH_DATABASE = 1 << 3
+PROTOCOL_41 = 1 << 9
+HAS_TLS = 1 << 11
+TRANSACTIONS = 1 << 13
+SECURE_LOGIN = 1 << 15
+MANY_STATEMENTS = 1 << 16
+MANY_RESULTS = 1 << 17
+MANY_PREPARED = 1 << 18
+LOGIN_BY_NAME = 1 << 19
+LONG_LOGIN = 1 << 21
+/// No message of its own ends the rows.
+NO_END = 1 << 24
+/// `utf8mb4_general_ci`, which every server knows.
+UTF8 = 45
+/// The character set of bytes that are no text.
+BINARY = 63
+
+IN_TRANSACTION = 1
+MORE_RESULTS = 8
+
+NATIVE = "mysql_native_password"
+CACHING = "caching_sha2_password"
+
+// --- what the url says ---
+
+Settings: Connecting = {
+    server: str
+    port: i64
+    user: str
+    password: str
+    database: str
+    tls: i64 = MAYBE_TLS
+    trusted: str = ""
+    connect_timeout: i64 = 10
+    pool_timeout: i64 = 30
+    statement_cache: i64 = 256
+    takes_key: bool = false
+
+    of(url: str) : Settings! {
+        u = sys_db_url(url, "mysql,mariadb") or err { fail mistaken(DRIVER, err) }
+        s = Settings{
+            server: u.host, port: u.port == 0 ? 3306 : u.port, user: u.user == "" ? "root" : u.user, password: u.password
+            database: u.db
+        }
+        for name in u.params.keys() { @s.set(name, u.params[name]) or err { fail mistaken(DRIVER, err) } }
+        s
+    }
+
+    set(@self, name: str, text: str) : bool! {
+        when name {
+            "sslmode" => self.tls = tls_mode(text) or err { fail err }
+            "ssl-mode" => self.tls = tls_mode(text) or err { fail err }
+            "sslrootcert" => self.trusted = text
+            "ssl-ca" => self.trusted = text
+            "connect_timeout" => {
+                seconds = number_of(name, text) or err { fail err }
+                self.connect_timeout = seconds > 0 ? seconds : 1
+            }
+            "pool_timeout" => self.pool_timeout = number_of(name, text) or err { fail err }
+            "statement_cache" => self.statement_cache = number_of(name, text) or err { fail err }
+            "allow_public_key_retrieval" => self.takes_key = text == "true" || text == "1"
+            else => fail "unknown url parameter `{name}`"
+        }
+        true
+    }
+
+    /// A connection to a server that has said hello.
+    greeted(self) : Greeted! {
+        link = dialed(DRIVER, self.server, self.port, self.connect_timeout) or err { fail err }
+        client = Client{link, cache_limit: self.statement_cache, patience: self.connect_timeout * 1000, database: self.database}
+        hello = @client.hello() or err {
+            @client.link.close()
+            fail err
+        }
+        Greeted{client, hello}
+    }
+
+    patience(self) : i64 => self.pool_timeout
+
+    connected(self) : Connected! {
+        first = self.greeted() or err { fail err }
+        client = first.client
+        hello = first.hello
+        if self.tls != NO_TLS {
+            @client.secure(self, hello) or err {
+                @client.link.close()
+                if self.tls == ONLY_TLS { fail lost(DRIVER, err) }
+                // Nothing was promised, so it may go on without. The password never travels in the clear: see `log_in`.
+                again = self.greeted() or err { fail err }
+                client = again.client
+                hello = again.hello
+                false
+            }
+        }
+        @client.log_in(self, hello) or err {
+            @client.link.close()
+            fail err
+        }
+        @client.link.wait_at_most(0)
+        client
+    }
+}
+
+Greeted = {
+    client: Client
+    hello: Hello
+}
+
+/// What the server says first.
+Hello = {
+    version: str
+    thread: i64
+    nonce: _
+    can: i64
+    login: str
+}
+
+// --- passwords ---
+
+/// Both, byte by byte; `b` begins again where it ends.
+mixed(a: _, b: _) : _ {
+    out = a
+    for 0..len(a) { out[it] = a[it] ^ b[it % len(b)] }
+    out
+}
+
+/// What proves the password without telling it, or none if the way is not known.
+proof(way: str, password: str, nonce: _) : _? {
+    if way != NATIVE && way != CACHING { return none }
+    if password == "" { return host.sys_bytes_new(0) }
+    data = host.sys_io_array_to_bytes(password)
+    if way == NATIVE {
+        once = sha1(data)
+        return mixed(once, sha1(joined([nonce, sha1(once)])))
+    }
+    once = sha256(data)
+    mixed(once, sha256(joined([sha256(once), nonce])))
+}
+
+/// The password under the key of the server.
+sealed_password(password: str, nonce: _, pem: str) : _! {
+    keys = blocks(pem, ["PUBLIC KEY"]) or []
+    ensure len(keys) > 0 else { fail "the server's RSA key: no PUBLIC KEY block in the PEM" }
+    bad = "the server sent an unusable RSA key"
+    all = Der.of(keys[0].data)
+    parts = @all.take(SEQUENCE) or { fail bad }
+    @parts.take(SEQUENCE) or { fail bad }
+    data = @parts.bits() or { fail bad }
+    key = read_public(Der.of(data)) or { fail bad }
+    sealed_for(key, mixed(joined([password, [0]]), nonce)) or { fail bad }
+}
+
+// --- messages ---
+
+/// A length, as short as it can be.
+length_of(n: i64) : _ {
+    if n < 251 { return low_first([n], 1) }
+    size = n < 65536 ? 2 : n < 1 << 24 ? 3 : 8
+    joined([[size == 8 ? 254 : 250 + size], low_first([n], size)])
+}
+
+/// Such a length, or -1 if there is none.
+read_length(@body: Body) : i64 {
+    first = @body.little(1)
+    if first < 251 { return first }
+    if first == 251 || first == 255 { return -1 }
+    @body.little(first == 252 ? 2 : first == 253 ? 3 : 8)
+}
+
+/// So many bytes behind their number.
+read_bytes(@body: Body) : _ => @body.take(read_length(@body))
+
+/// Up to the next zero, or all that is left.
+read_text(@body: Body) : str {
+    end = host.sys_bytes_find(body.data, [0], body.at)
+    if end < 0 { end = len(body.data) }
+    text = host.sys_bytes_to_str(host.sys_bytes_slice(body.data, body.at, end))
+    body.at = end + 1 > len(body.data) ? len(body.data) : end + 1
+    text
+}
+
+/// What a message is, by its first byte; -1 for an empty one.
+kind_of(data: _) : i64 => len(data) == 0 ? -1 : data[0]
+
+/// What the server says about an error.
+refusal(data: _) : Refusal {
+    body = Body{data}
+    @body.take(1)
+    number = @body.little(2)
+    code = "HY000"
+    if body.at < len(data) && data[body.at] == 35 {
+        @body.take(1)
+        code = host.sys_bytes_to_str(@body.take(5))
+    }
+    Refusal{code, number, message: body.rest()}
+}
+
+// --- values ---
+
+Column = {
+    name: str
+    kind: i64
+    is_binary: bool
+    is_unsigned: bool
+    /// `TINYINT(1)`, which is what `BOOLEAN` means here.
+    is_bool: bool
+    decimals: i64
+
+    whole(self, n: i64) : _ => self.is_bool && (n == 0 || n == 1) ? n == 1 : n
+
+    /// A value that was sent as bytes: all of a statement without parameters, and those of any size.
+    from_bytes(self, data: _) : _ {
+        when self.kind {
+            16 => if len(data) <= 8 {
+                n = 0
+                for data { n = n << 8 | it }
+                return unsigned(n)
+            }
+            242 => return data
+            255 => return data
+            else => {}
+        }
+        if self.kind >= 249 && self.kind <= 254 && self.is_binary { return data }
+        text = host.sys_bytes_to_str(data)
+        if is_whole(self.kind) {
+            n = to_whole(text) or return text
+            return self.whole(n)
+        }
+        if self.kind == 4 || self.kind == 5 {
+            x = host.sys_parse_float(text)
+            return x == none ? text : 1.0 * x
+        }
+        text
+    }
+
+    fraction(self, micros: i64) : str {
+        digits = padded(micros, 6)
+        if self.decimals >= 1 && self.decimals <= 6 { return "." + host.sys_byte_slice(digits, 0, self.decimals) }
+        micros > 0 ? "." + digits : ""
+    }
+
+    /// The next value of a row of a prepared statement.
+    read(self, @body: Body) : _ {
+        kind = self.kind
+        if is_whole(kind) {
+            size = kind == 1 ? 1 : kind == 2 || kind == 13 ? 2 : kind == 8 ? 8 : 4
+            n = @body.little(size)
+            if self.is_unsigned || kind == 13 { return unsigned(n) }
+            bits = 64 - 8 * size
+            return self.whole(n << bits >> bits)
+        }
+        when kind {
+            4 => return host.__short_float(@body.little(4))
+            5 => return host.__float(@body.little(8))
+            6 => return none
+            7 => return self.moment(read_bytes(@body))
+            10 => return self.moment(read_bytes(@body))
+            12 => return self.moment(read_bytes(@body))
+            11 => return self.duration(read_bytes(@body))
+            else => {}
+        }
+        self.from_bytes(read_bytes(@body))
+    }
+
+    /// A date, or a date and a time. Zeros at the end are left out.
+    moment(self, data: _) : str {
+        body = Body{data: joined([data, host.sys_bytes_new(11 - (len(data) > 11 ? 11 : len(data)))])}
+        year = @body.little(2)
+        date = "{padded(year, 4)}-{two(@body)}-{two(@body)}"
+        if self.kind == 10 { return date }
+        "{date} {two(@body)}:{two(@body)}:{two(@body)}{self.fraction(@body.little(4))}"
+    }
+
+    duration(self, data: _) : str {
+        body = Body{data: joined([data, host.sys_bytes_new(12 - (len(data) > 12 ? 12 : len(data)))])}
+        sign = @body.little(1) == 0 ? "" : "-"
+        days = @body.little(4)
+        hours = days * 24 + @body.little(1)
+        "{sign}{padded(hours, 2)}:{two(@body)}:{two(@body)}{self.fraction(@body.little(4))}"
+    }
+}
+
+is_whole(kind: i64) : bool => kind >= 1 && kind <= 3 || kind == 8 || kind == 9 || kind == 13
+
+/// The number with at least so many digits.
+padded(n: i64, size: i64) : str {
+    text = "{n}"
+    while len(text) < size { text = "0" + text }
+    text
+}
+
+/// One byte as two digits.
+two(@body: Body) : str => padded(@body.little(1), 2)
+
+/// A number that is never below zero: its digits, if there is no such number here.
+unsigned(n: i64) : _ {
+    if n >= 0 { return n }
+    tens = (n >>> 1) / 5
+    "{tens}{n - tens * 10}"
+}
+
+to_whole(text: str) : i64? {
+    is_negative = host.sys_byte_at(text, 0) == 45
+    size = host.sys_byte_len(text)
+    from = is_negative ? 1 : 0
+    if size == from || size - from > 19 { return none }
+    n = 0
+    for from..size {
+        digit = host.sys_byte_at(text, it) - 48
+        if digit < 0 || digit > 9 || n < (MIN + digit) / 10 { return none }
+        n = n * 10 - digit
+    }
+    if !is_negative && n == MIN { return none }
+    is_negative ? n : 0 - n
+}
+
+MIN = 1 << 63
+
+/// How a parameter is sent.
+Sent = {
+    type: i64
+    data: _
+}
+
+sent(value: _) : Sent! {
+    when host.__kind(value) {
+        "none" => return Sent{type: 6, data: ""}
+        "bool" => return Sent{type: 1, data: [value ? 1 : 0]}
+        "i64" => return Sent{type: 8, data: low_first([value], 8)}
+        "f64" => {
+            ensure value - value == 0.0 else { fail "the server cannot store {value}" }
+            return Sent{type: 5, data: low_first([host.__bits(value)], 8)}
+        }
+        "str" => return Sent{type: 253, data: joined([length_of(host.sys_byte_len(value)), value])}
+        "bytes" => return Sent{type: 252, data: joined([length_of(len(value)), value])}
+        "error" => fail "a parameter is an error value: {value}"
+        else => {}
+    }
+    ensure ["map", "struct", "array"].any(it == host.__kind(value)) else { fail "cannot send {value}" }
+    text = host.sys_json_encode(value)
+    Sent{type: 253, data: joined([length_of(host.sys_byte_len(text)), text])}
+}
+
+// --- statements ---
+
+/// First words of statements that change something for longer than they run.
+CHANGING = ["set", "use", "lock", "flush", "call", "prepare", "handler", "begin", "xa"]
+
+/// Statements that change the session: settings, variables, locks, temporary tables, and whatever a procedure does.
+changes_session(sql: str) : bool {
+    text = lowered(sql)
+    // The last two are comments that the server runs.
+    for [":=", "get_lock", "/*!", "/*m!"] { if host.sys_byte_find(text, it, 0) >= 0 { return true } }
+    words = first_words(text)
+    if len(words) == 0 { return false }
+    first = words[0]
+    if CHANGING.any(it == first) { return true }
+    if first == "create" { return words_of(text, 0).any(it == "temporary") }
+    reads = first == "select" || first == "with" || first == "values" || first == "table"
+    reads && host.sys_byte_find(text, "@", 0) >= 0 && words_of(text, 0).any(it == "into")
+}
+
+Statement = {
+    id: i64
+    params: i64
+    used: i64
+}
+
+Found = {
+    names: [str] = []
+    rows: _ = []
+    changed: i64 = 0
+    last_id: i64 = 0
+}
+
+Client: Connected = {
+    link: Link
+    /// The number of the next message.
+    turn: i64 = 0
+    can: i64 = 0
+    status: i64 = 0
+    version: str = ""
+    thread: i64 = 0
+    statements: _ = {}
+    cache_limit: i64
+    clock: i64 = 0
+    /// The session has settings or locks that its next user must not get.
+    is_dirty: bool = false
+    /// The one that the url names, or "".
+    database: str = ""
+    /// How long a pool waits for the answer when it looks after the connection.
+    patience: i64
+
+    is_broken(self) : bool => self.link.is_broken
+
+    message(@self) : _! {
+        data = none
+        while true {
+            @self.link.need(4) or err { fail err }
+            head = Body{data: @self.link.take(4)}
+            size = @head.little(3)
+            turn = @head.little(1)
+            before = data == none ? 0 : len(data)
+            ensure turn == self.turn && before + size <= MOST_BYTES else { fail @self.link.garbled("message out of order") }
+            self.turn = turn + 1 & 255
+            @self.link.need(size) or err { fail err }
+            part = @self.link.take(size)
+            data = data == none ? part : host.sys_bytes_concat(data, part)
+            if size < FRAME { return data }
+        }
+        data
+    }
+
+    /// Sends one message, in pieces if it is large.
+    send(@self, data: _) : bool! {
+        at = 0
+        while true {
+            size = len(data) - at < FRAME ? len(data) - at : FRAME
+            head = low_first([size | self.turn << 24], 4)
+            self.turn = self.turn + 1 & 255
+            @self.link.send(host.sys_bytes_concat(head, host.sys_bytes_slice(data, at, at + size))) or err { fail err }
+            at += size
+            // An empty piece follows a last one that is full.
+            if size < FRAME { return true }
+        }
+        true
+    }
+
+    command(@self, code: i64, parts: _) : bool! {
+        self.turn = 0
+        @self.send(joined([[code]] + parts))
+    }
+
+    // --- the login ---
+
+    hello(@self) : Hello! {
+        data = @self.message() or err { fail err }
+        if kind_of(data) == 255 { fail refused(DRIVER, refusal(data)) }
+        body = Body{data}
+        version = @body.little(1)
+        ensure version == 10 else { fail @self.link.garbled("handshake version {version} is not supported") }
+        name = read_text(@body)
+        thread = @body.little(4)
+        nonce = @body.take(8)
+        @body.take(1)
+        can = @body.little(2)
+        @body.take(3)
+        can = can | @body.little(2) << 16
+        size = @body.little(1)
+        @body.take(10)
+        nonce = host.sys_bytes_slice(joined([nonce, @body.take(size - 8 > 13 ? size - 8 : 13)]), 0, 20)
+        ensure !body.is_short else { fail @self.link.garbled(SHORT) }
+        Hello{version: name, thread, nonce, can, login: read_text(@body)}
+    }
+
+    /// What to use of all that the server can do.
+    wanted(self, s: Settings, hello: Hello) : i64 {
+        useful = LONG_PASSWORD | FOUND_ROWS | LONG_FLAG | TRANSACTIONS | MANY_STATEMENTS | MANY_RESULTS | MANY_PREPARED | LOGIN_BY_NAME | LONG_LOGIN | NO_END
+        can = PROTOCOL_41 | SECURE_LOGIN | useful & hello.can
+        if s.database != "" { can = can | WITH_DATABASE }
+        self.link.is_secret ? can | HAS_TLS : can
+    }
+
+    greeting(self, can: i64) : _ => joined([low_first([can, MOST_BYTES], 4), [UTF8], host.sys_bytes_new(23)])
+
+    secure(@self, s: Settings, hello: Hello) : bool! {
+        if (hello.can & HAS_TLS) == 0 {
+            ensure s.tls == MAYBE_TLS else { fail "the server does not offer TLS and sslmode=require needs it" }
+            return true
+        }
+        trusted = trusted_in(s.trusted) or err { fail err }
+        @self.send(self.greeting(self.wanted(s, hello) | HAS_TLS)) or err { fail err }
+        @self.link.secure(trusted) or err {
+            fail "{err} (sslmode=require verifies the certificate; pass sslrootcert=<file> for a private CA)"
+        }
+    }
+
+    log_in(@self, s: Settings, hello: Hello) : bool! {
+        ensure (hello.can & PROTOCOL_41) != 0 else { fail @self.link.lost("server {hello.version} is too old") }
+        // The server names another way after this first try, if it wants one.
+        way = hello.login == CACHING ? CACHING : NATIVE
+        nonce = hello.nonce
+        self.can = self.wanted(s, hello)
+        self.version = hello.version
+        self.thread = hello.thread
+        answer = proof(way, s.password, nonce) or host.sys_bytes_new(0)
+        parts = [self.greeting(self.can), s.user, [0], [len(answer)], answer]
+        if s.database != "" { parts = parts + [s.database, [0]] }
+        if (self.can & LOGIN_BY_NAME) != 0 { parts = parts + [way, [0]] }
+        @self.send(joined(parts)) or err { fail err }
+        while true {
+            data = @self.message() or err { fail err }
+            when kind_of(data) {
+                0 => {
+                    @self.done(data) or err { fail err }
+                    return true
+                }
+                255 => fail refused(DRIVER, refusal(data))
+                254 => {
+                    body = Body{data, at: 1}
+                    way = read_text(@body)
+                    end = len(data) > body.at && data[len(data) - 1] == 0 ? len(data) - 1 : len(data)
+                    nonce = host.sys_bytes_slice(data, body.at, end)
+                    answer = proof(way, s.password, nonce) or { fail @self.link.lost("login method `{way}` is not supported") }
+                    ensure len(nonce) == 20 else { fail @self.link.garbled(SHORT) }
+                    @self.send(answer) or err { fail err }
+                }
+                1 => {
+                    step = way == CACHING && len(data) > 1 ? data[1] : 0
+                    // After 3 the server knew the password already.
+                    if step == 4 {
+                        @self.tell_password(s, nonce) or err { fail err }
+                    } else if step != 3 {
+                        fail @self.link.garbled("unexpected login step")
+                    }
+                }
+                else => fail @self.link.garbled("unexpected message during login")
+            }
+        }
+        true
+    }
+
+    /// The server has not seen this password yet and needs it.
+    tell_password(@self, s: Settings, nonce: _) : bool! {
+        if self.link.is_secret { return @self.send(joined([s.password, [0]])) }
+        // Without TLS nobody vouches for the key: someone in the middle could offer another one.
+        ensure s.takes_key || stays_here(self.link) else {
+            fail @self.link.lost("refusing to send the password without TLS; use sslmode=require, or allow_public_key_retrieval=true on a network you trust")
+        }
+        @self.send(low_first([2], 1)) or err { fail err }
+        data = @self.message() or err { fail err }
+        if kind_of(data) == 255 { fail refused(DRIVER, refusal(data)) }
+        ensure kind_of(data) == 1 else { fail @self.link.garbled("no RSA key") }
+        pem = host.sys_bytes_to_str(host.sys_bytes_slice(data, 1, len(data)))
+        password = sealed_password(s.password, nonce, pem) or err { fail @self.link.lost(err) }
+        @self.send(password)
+    }
+
+    // --- results ---
+
+    /// What a statement without rows has changed.
+    done(@self, data: _) : Found! {
+        body = Body{data, at: 1}
+        changed = read_length(@body)
+        last_id = read_length(@body)
+        self.status = @body.little(2)
+        ensure !body.is_short else { fail @self.link.garbled(SHORT) }
+        most = MIN ^ -1
+        Found{changed: changed < 0 ? most : changed, last_id: last_id < 0 ? most : last_id}
+    }
+
+    columns(@self, count: i64) : [Column]! {
+        found = []
+        for 0..count {
+            data = @self.message() or err { fail err }
+            body = Body{data}
+            for 0..4 { read_bytes(@body) }
+            name = host.sys_bytes_to_str(read_bytes(@body))
+            read_bytes(@body)
+            read_length(@body)
+            letters = @body.little(2)
+            size = @body.little(4)
+            kind = @body.little(1)
+            is_unsigned = (@body.little(2) & 32) != 0
+            decimals = @body.little(1)
+            ensure !body.is_short else { fail @self.link.garbled(SHORT) }
+            @found.push(Column{name, kind, is_binary: letters == BINARY, is_unsigned, is_bool: kind == 1 && size == 1 && !is_unsigned, decimals})
+        }
+        if count > 0 && (self.can & NO_END) == 0 { @self.message() or err { fail err } }
+        found
+    }
+
+    /// Reads everything that a command gives. The rows are those of the last statement that has some.
+    results(@self, is_prepared: bool) : Found! {
+        found = Found{}
+        while true {
+            data = @self.message() or err { fail err }
+            when kind_of(data) {
+                0 => {
+                    one = @self.done(data) or err { fail err }
+                    found.changed += one.changed
+                    if one.last_id != 0 { found.last_id = one.last_id }
+                }
+                255 => fail refused(DRIVER, refusal(data))
+                // The server asks for a file of ours. It never gets one.
+                251 => fail @self.link.garbled("the server asked for a local file")
+                -1 => fail @self.link.garbled("empty message")
+                else => {
+                    body = Body{data}
+                    columns = @self.columns(read_length(@body)) or err { fail err }
+                    found.names = columns.map(it.name)
+                    found.rows = @self.rows(columns, is_prepared) or err { fail err }
+                }
+            }
+            if (self.status & MORE_RESULTS) == 0 { return found }
+        }
+        found
+    }
+
+    rows(@self, columns: [Column], is_prepared: bool) : _! {
+        found = []
+        while true {
+            data = @self.message() or err { fail err }
+            kind = kind_of(data)
+            if kind == 255 { fail refused(DRIVER, refusal(data)) }
+            // A longer message that begins like this is a row with a huge first value.
+            if kind == 254 && len(data) < FRAME {
+                if (self.can & NO_END) != 0 {
+                    @self.done(data) or err { fail err }
+                } else {
+                    body = Body{data, at: 3}
+                    self.status = @body.little(2)
+                    ensure !body.is_short else { fail @self.link.garbled(SHORT) }
+                }
+                return found
+            }
+            body = Body{data}
+            row = []
+            if is_prepared {
+                @body.take(1)
+                nulls = @body.take((len(columns) + 9) / 8)
+                ensure !body.is_short else { fail @self.link.garbled(SHORT) }
+                for column in columns {
+                    at = index + 2
+                    @row.push((nulls[at / 8] >> at % 8 & 1) == 1 ? none : column.read(@body))
+                }
+            } else {
+                for column in columns {
+                    if body.at < len(data) && data[body.at] == 251 {
+                        @body.take(1)
+                        @row.push(none)
+                    } else {
+                        @row.push(column.from_bytes(read_bytes(@body)))
+                    }
+                }
+            }
+            ensure !body.is_short else { fail @self.link.garbled(SHORT) }
+            @found.push(row)
+        }
+        found
+    }
+
+    // --- statements ---
+
+    /// Statements with `;` between them and without parameters.
+    simple(@self, sql: str) : Found! {
+        if changes_session(sql) || host.sys_byte_find(sql, ";", 0) >= 0 { self.is_dirty = true }
+        @self.command(3, [sql]) or err { fail err }
+        @self.results(false)
+    }
+
+    /// The server forgets a statement, and does not answer.
+    forget(@self, id: i64) : bool! => @self.command(25, [low_first([id], 4)])
+
+    prepared(@self, sql: str) : Statement! {
+        self.clock += 1
+        known = self.statements[sql]
+        if known != none {
+            self.statements[sql] = Statement{id: known.id, params: known.params, used: self.clock}
+            return known
+        }
+        @self.command(22, [sql]) or err { fail err }
+        data = @self.message() or err { fail err }
+        if kind_of(data) == 255 { fail refused(DRIVER, refusal(data)) }
+        body = Body{data, at: 1}
+        id = @body.little(4)
+        columns = @body.little(2)
+        params = @body.little(2)
+        ensure !body.is_short else { fail @self.link.garbled(SHORT) }
+        @self.columns(params) or err { fail err }
+        @self.columns(columns) or err { fail err }
+        new = Statement{id, params, used: self.clock}
+        if self.cache_limit > 0 {
+            if len(self.statements) >= self.cache_limit { @self.forget_oldest() or err { fail err } }
+            self.statements[sql] = new
+        }
+        new
+    }
+
+    forget_oldest(@self) : bool! {
+        oldest = ""
+        used = self.clock + 1
+        for sql in self.statements.keys() {
+            if self.statements[sql].used < used {
+                used = self.statements[sql].used
+                oldest = sql
+            }
+        }
+        id = self.statements[oldest].id
+        @self.statements.remove(oldest)
+        @self.forget(id)
+    }
+
+    query(@self, sql: str, params: _) : Found! {
+        values = params == none ? [] : host.__kind(params) == "array" ? params : [params]
+        statement = @self.prepared(sql) or err {
+            // Some statements cannot be prepared.
+            if last_refusal(DRIVER).number == 1295 && len(values) == 0 && !self.link.is_broken { return @self.simple(sql) }
+            fail err
+        }
+        found = @self.execute(statement, sql, values) or err {
+            note = host.__noted()
+            if self.cache_limit == 0 && !self.link.is_broken { @self.forget(statement.id) or false }
+            host.__note(note)
+            fail err
+        }
+        if self.cache_limit == 0 { @self.forget(statement.id) or err { fail err } }
+        found
+    }
+
+    execute(@self, statement: Statement, sql: str, values: _) : Found! {
+        count = len(values)
+        ensure count == statement.params else {
+            fail mistaken(DRIVER, "the statement takes {statement.params} parameter(s), got {count}")
+        }
+        nulls = host.sys_bytes_new((count + 7) / 8)
+        types = host.sys_bytes_new(2 * count)
+        parts = []
+        for value in values {
+            one = sent(value) or err { fail mistaken(DRIVER, err) }
+            if one.type == 6 { nulls[index / 8] = nulls[index / 8] | 1 << index % 8 }
+            types[2 * index] = one.type
+            @parts.push(one.data)
+        }
+        if changes_session(sql) { self.is_dirty = true }
+        head = [low_first([statement.id], 4), [0], low_first([1], 4)]
+        @self.command(23, count == 0 ? head : head + [nulls, [1], types] + parts) or err { fail err }
+        @self.results(true)
+    }
+
+    // --- for pools ---
+
+    /// A quick look at a connection that nobody has used for so many seconds.
+    is_alive(@self, seconds: i64) : bool {
+        // Something on the way may have dropped a connection after a long time, without a word.
+        if seconds < 30 && !self.link.has_news() { return true }
+        @self.link.wait_at_most(self.patience)
+        @self.command(14, []) or { return false }
+        @self.results(false) or { return false }
+        @self.link.wait_at_most(0)
+        true
+    }
+
+    /// Takes back what the last user has left behind. `was_held` is for one who had the session for any number of
+    /// statements.
+    reset(@self, was_held: bool) : bool! {
+        is_open = (self.status & IN_TRANSACTION) != 0
+        if !was_held && !self.is_dirty && !is_open { return true }
+        @self.link.wait_at_most(self.patience)
+        if was_held || self.is_dirty {
+            // This ends the transaction and forgets settings, locks and statements.
+            @self.command(31, []) or err { fail err }
+            @self.results(false) or err { fail err }
+            self.statements = {}
+            // It also takes the server's own character set instead of the one of the login.
+            @self.simple("SET NAMES utf8mb4") or err { fail err }
+            self.is_dirty = false
+            // The database stays the one that the last user has chosen.
+            if self.database != "" {
+                @self.command(2, [self.database]) or err { fail err }
+                @self.results(false) or err { fail err }
+            } else {
+                chosen = @self.simple("SELECT DATABASE()") or err { fail err }
+                ensure chosen.rows[0][0] == none else { return false }
+            }
+        } else {
+            @self.simple("ROLLBACK") or err { fail err }
+        }
+        @self.link.wait_at_most(0)
+        true
+    }
+
+    close(@self) {
+        if !self.link.is_broken { @self.command(1, []) or false }
+        @self.link.close()
+        none
+    }
+}
+
+// --- functions of the host ---
+
++sys_mysql_connect(url: str) : _! {
+    settings = Settings.of(url) or err { fail err }
+    client = settings.connected() or err { fail err }
+    kept(DRIVER, client, 0)
+}
+
++sys_mysql_pool(url: str, size: i64) : _! {
+    settings = Settings.of(url) or err { fail err }
+    pooled(DRIVER, settings, size)
+}
+
+/// A connection of the pool for one user.
++sys_mysql_acquire(pool: i64, patience: i64) : _! => borrowed(DRIVER, pool, patience)
+
++sys_mysql_close(id: i64) : bool => closed(DRIVER, id)
+
+/// Runs statements on the connection behind `id`.
+run(id: i64, sql: str, params: _, is_simple: bool) : Found! {
+    held = held_by(DRIVER, id) or err { fail err }
+    client: Client = taken(held, -1) or err { fail err }
+    found = (is_simple ? @client.simple(sql) : @client.query(sql, params)) or err {
+        put_back(held, client, false)
+        fail err
+    }
+    put_back(held, client, false)
+    found
+}
+
++sys_mysql_query(id: i64, sql: str, params: _) : _! {
+    found = run(id, sql, params, false) or err { fail err }
+    rows = []
+    for row in found.rows {
+        named = {}
+        for row { named[found.names[index]] = it }
+        @rows.push(named)
+    }
+    rows
+}
+
++sys_mysql_table(id: i64, sql: str, params: _) : _! {
+    found = run(id, sql, params, false) or err { fail err }
+    {cols: found.names, rows: found.rows, affected: found.changed, last_id: found.last_id}
+}
+
++sys_mysql_run(id: i64, sql: str, params: _) : _! {
+    found = run(id, sql, params, false) or err { fail err }
+    found.changed
+}
+
+/// Any number of statements with `;` between them.
++sys_mysql_exec(id: i64, sql: str) : _! {
+    found = run(id, sql, none, true) or err { fail err }
+    found.changed
+}
+
++sys_mysql_status(id: i64) : _! {
+    held = held_by(DRIVER, id) or err { fail err }
+    client: Client = taken(held, -1) or err { fail err }
+    found = {
+        in_tx: (client.status & IN_TRANSACTION) != 0, tls: client.link.is_secret, thread_id: client.thread
+        version: client.version
+    }
+    put_back(held, client, false)
+    found
+}
+
++sys_mysql_last_error() : _ => last_refusal(DRIVER)

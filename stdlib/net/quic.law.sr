@@ -1,0 +1,248 @@
+//! Laws for `std.net.quic`: packets, frames and numbers read back as they were written, streams come
+//! together from any order of pieces, and cut or impossible input is refused.
+
+/// Bytes of `s`.
+law_bytes(s: str) : _ => host.sys_str_to_bytes(s)
+
+#law("a varint reads back, and its first two bits give its size")
+varint_round(n: i64, shift: i64) {
+    // Every size is met, not only the longest.
+    v = (n & QUIC_MAX_VARINT) >>> (shift & 63)
+    raw = quic_varint(v) or []
+    size = host.sys_arr_len(raw)
+    #assert(size == quic_varint_size(v) && size == quic_varint_len(raw[0]))
+    r = quic_read_varint([9] + raw + [255], 1) or QVar.{}
+    #assert(r.value == v && r.next == size + 1)
+    #assert((quic_read_varint(raw[0..(size - 1)], 0) or QVar.{next: -1}).next == -1)
+    #assert(size == 1 || v >= 1 << (4 * size - 2))
+}
+
+#law("a varint of a stated size reads back, and too small a size is refused")
+varint_sized(n: i64, shift: i64) {
+    v = (n & QUIC_MAX_VARINT) >>> (shift & 63)
+    for [1, 2, 4, 8] {
+        raw = quic_varint_sized(v, it) or []
+        #assert((raw != []) == (it >= quic_varint_size(v)))
+        if raw != [] { #assert(host.sys_arr_len(raw) == it && (quic_read_varint(raw, 0) or QVar.{}).value == v) }
+    }
+    #assert((quic_varint_sized(v, 3) or []) == [] && (quic_varint(-1 - v) or []) == [])
+}
+
+#law("numbers outside 62 bits have no varint")
+varint_limits(n: i64) {
+    size = quic_varint_size(n)
+    #assert((size == 0) == (n < 0 || n > QUIC_MAX_VARINT))
+}
+
+#law("a shortened packet number is found again near the largest one received")
+packet_numbers(a: i64, gap: i64, back: i64) {
+    acked = a & 0xFFFFFFFFFFFF
+    full = acked + 1 + (gap & 0x3FFFFFFF)
+    len = quic_pn_len(full, acked)
+    #assert(len >= 1 && len <= 4)
+    // The receiver has seen at least what it acknowledged and nothing after `full`.
+    span = full - acked
+    seen = acked + (back & 0x3FFFFFFF) % span
+    #assert(quic_pn_decode(seen, quic_pn_truncate(full, len), len) == full)
+}
+
+#law("a decoded packet number keeps the bytes that were sent and lies near the expected one")
+packet_number_window(largest: i64, bits: i64) {
+    big = largest & 0xFFFFFFFFFFFF
+    t = bits & 0xFFFF
+    got = quic_pn_decode(big, t, 2)
+    #assert(quic_pn_truncate(got, 2) == t && got >= 0)
+    #assert(got < 65536 || got - big <= 32769 && big - got < 32768)
+}
+
+#law("a stream id holds its number, side and direction")
+stream_ids(n: i64, server: bool, uni: bool) {
+    index = n & 0xFFFFFFFFFFFFFFF
+    id = quic_stream_id(index, server, uni)
+    #assert(quic_stream_index(id) == index && quic_stream_is_server(id) == server && quic_stream_is_uni(id) == uni)
+}
+
+#law("long packets of both versions read back with every field")
+long_packets(a: str, b: str, pn: i64, pick: i64) {
+    d = quic_new_cid(a, pick & 31)
+    s = quic_new_cid(b, (pick >>> 5) & 31)
+    len = 1 + ((pick >>> 10) & 3)
+    num = pn & ((1 << (8 * len)) - 1)
+    kind = ((pick >>> 12) & 0xFF) % 3
+    v = if ((pick >>> 20) & 1) == 0 { QUIC_V1 } else { QUIC_V2 }
+    token = if kind == QUIC_INITIAL { law_bytes(a) } else { [] }
+    raw = quic_long_packet(kind, v, d, s, token, num, len, law_bytes(b)) or []
+    h = quic_parse_packet(raw + [1, 2, 3], 0, 0) or QHeader.{}
+    #assert(h.long && h.ptype == kind && h.version == v && h.dcid == d && h.scid == s && h.token == token)
+    #assert(h.pn == num && h.pn_len == len && h.payload == law_bytes(b) && h.total == host.sys_arr_len(raw))
+    #assert(h.header_len + host.sys_arr_len(h.payload) == h.total)
+    p = quic_peek_long(raw) or QHeader.{}
+    #assert(p.version == v && p.dcid == d && p.scid == s)
+    #assert((quic_parse_packet(raw[0..(h.total - 1)], 0, 0) or QHeader.{}).total == 0)
+}
+
+#law("a short packet reads back when the length of its connection id is known")
+short_packets(a: str, pn: i64, spin: bool, phase: bool) {
+    d = quic_new_cid(a, pn & 31)
+    len = 1 + ((pn >>> 5) & 3)
+    num = (pn >>> 7) & ((1 << (8 * len)) - 1)
+    raw = quic_short_packet(d, num, len, spin, phase, law_bytes(a)) or []
+    h = quic_parse_packet(raw, 0, host.sys_arr_len(d)) or QHeader.{}
+    #assert(!h.long && h.ptype == QUIC_ONE_RTT && h.dcid == d && h.pn == num && h.pn_len == len)
+    #assert(h.spin == spin && h.key_phase == phase && h.payload == law_bytes(a) && h.total == host.sys_arr_len(raw))
+    #assert((quic_short_packet(d, 1 << (8 * len), len, spin, phase, []) or []) == [])
+}
+
+#law("packets in one datagram come apart as they were")
+datagrams(a: str, b: str) {
+    d = quic_new_cid(a, 8)
+    x = quic_initial(QUIC_V1, d, [], law_bytes(b), 1, 1, law_bytes(a)) or []
+    y = quic_handshake(QUIC_V1, d, [], 2, 2, law_bytes(b)) or []
+    z = quic_short_packet(d, 3, 3, false, false, law_bytes(a)) or []
+    ps = quic_split_datagram(x + y + z, 8) or []
+    #assert(host.sys_arr_len(ps) == 3 && ps[0].pn == 1 && ps[1].pn == 2 && ps[2].pn == 3)
+    #assert(ps[0].payload == law_bytes(a) && ps[1].payload == law_bytes(b) && ps[2].payload == law_bytes(a))
+    // Where a packet lies in the datagram makes no difference.
+    retry = quic_retry_packet(QUIC_V1, d, [1], law_bytes(b) + [1], quic_new_cid(b, 16)) or []
+    versions = quic_version_negotiation(d, [1, 2], [QUIC_V1, QUIC_V2], 0) or []
+    for ([x, y, z, retry, versions]) {
+        alone = quic_parse_packet(it, 0, 8) or QHeader.{}
+        inside = quic_parse_packet([0, 0, 0] + it, 3, 8) or QHeader.{}
+        #assert(alone.total == host.sys_arr_len(it) && inside.total == alone.total && inside.header_len == alone.header_len)
+        #assert(inside.dcid == d && inside.pn == alone.pn && inside.payload == alone.payload)
+    }
+    // Only bytes go into a packet.
+    #assert((quic_short_packet(d, 3, 3, false, false, law_bytes(a) + [256]) or []) == [] && (quic_short_packet([-1], 3, 3, false, false, law_bytes(a)) or []) == [])
+    #assert((quic_split_datagram(x + y[0..(host.sys_arr_len(y) - 1)], 8) or []) == [])
+}
+
+#law("a padded first packet reaches its size and keeps its frames")
+padded_initial(token: str, extra: i64, min: i64) {
+    t = law_bytes(token) + host.sys_arr_new(extra & 63, 7)
+    want = 60 + (min & 127)
+    raw = quic_initial_padded(QUIC_V1, [1, 2], [3], t, 0, 1, [1], want) or []
+    size = host.sys_arr_len(raw)
+    plain = host.sys_arr_len(quic_initial(QUIC_V1, [1, 2], [3], t, 0, 1, [1]) or [])
+    #assert(size >= want && (size <= want + 1 || size == plain))
+    fs = quic_parse_frames((quic_parse_packet(raw, 0, 0) or QHeader.{}).payload) or []
+    #assert(host.sys_arr_len(fs) >= 1 && fs[0].kind == 1 && host.sys_arr_len(fs) <= 2)
+}
+
+#law("retry and version negotiation packets read back")
+retry_and_versions(a: str, v: i64, w: i64) {
+    ensure a != "" else { return }
+    tag = quic_new_cid(a, 16)
+    raw = quic_retry_packet(QUIC_V2, [1], [2, 3], law_bytes(a), tag) or []
+    h = quic_parse_packet(raw, 0, 0) or QHeader.{}
+    #assert(h.ptype == QUIC_RETRY && h.dcid == [1] && h.scid == [2, 3] && h.token == law_bytes(a) && h.tag == tag)
+    list = [v & 0xFFFFFFFF, w & 0xFFFFFFFF]
+    n = quic_parse_packet(quic_version_negotiation([1], tag, list, w) or [], 0, 0) or QHeader.{}
+    #assert(n.ptype == QUIC_VERSION_NEGOTIATION && n.version == 0 && n.dcid == [1] && n.scid == tag && n.versions == list)
+}
+
+#law("frames in a row read back with their fields")
+frames_round(id: i64, off: i64, text: str, fin: bool) {
+    s = id & 0xFFFFFFFFFFFFFFF
+    o = off & 0xFFFFFFFFFFFFFFF
+    body = law_bytes(text)
+    wire = (quic_crypto(o, body) or []) + (quic_reset_stream(s, 7, o) or []) + (quic_stop_sending(s, o) or []) + (quic_max_stream_data(s, o) or []) + (quic_streams_blocked(fin, s) or []) + (quic_max_streams(fin, o) or []) + (quic_connection_close(s, o, text, fin) or []) + (quic_stream(s, o, body, fin, true) or []) + (quic_stream(s, 0, body, fin, false) or [])
+    f = quic_parse_frames(wire) or []
+    #assert(host.sys_arr_len(f) == 9)
+    #assert(f[0].kind == 6 && f[0].offset == o && f[0].data == body && f[1].stream_id == s && f[1].error_code == 7 && f[1].value == o)
+    #assert(f[2].stream_id == s && f[2].error_code == o && f[3].stream_id == s && f[3].value == o)
+    #assert(f[4].kind == 22 && f[4].bidi == fin && f[4].value == s && f[5].kind == 18 && f[5].bidi == fin && f[5].value == o)
+    #assert(f[6].error_code == s && f[6].reason == text && f[6].app == fin && f[6].frame_type == if fin { 0 } else { o })
+    #assert(f[7].stream_id == s && f[7].offset == o && f[7].fin == fin && f[7].data == body)
+    #assert(f[8].stream_id == s && f[8].offset == 0 && f[8].fin == fin && f[8].data == body)
+}
+
+#law("a frame that was cut off is refused")
+frames_cut(id: i64, text: str) {
+    s = id & QUIC_MAX_VARINT
+    cid = quic_new_cid(text, 1 + (id & 15))
+    wires = [quic_crypto(0, law_bytes(text)) or [], quic_new_connection_id(s, 0, cid, quic_reset_token("k", cid)) or [], quic_ack(s, 9, 0, [], []) or [], quic_max_data(s) or [], quic_connection_close(s, 0, text, false) or []]
+    for wires {
+        w = it
+        #assert(host.sys_arr_len(quic_parse_frames(w) or []) == 1)
+        for 1..host.sys_arr_len(w) { #assert((quic_parse_frames(w[0..it]) or []) == []) }
+    }
+}
+
+#law("an acknowledgement covers exactly the packets that were received")
+acks(bits: i64, base: i64) {
+    low = base & 0xFFFFFFFF
+    pns = []
+    // The numbers go in without order, and one of them twice.
+    for [31, 30, 5, 31, 0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 21, 22, 23, 24, 25, 26, 27, 28, 29] {
+        if ((bits >>> it) & 1) == 1 { pns = pns + [low + it] }
+    }
+    ensure pns != [] else {
+        #assert((quic_ack_from_pns(pns, 0) or []) == [])
+        return
+    }
+    fs = quic_parse_frames(quic_ack_from_pns(pns, 3) or []) or []
+    #assert(host.sys_arr_len(fs) == 1 && fs[0].ack_delay == 3)
+    f = fs[0]
+    count = 0
+    for 0..32 {
+        got = ((bits >>> it) & 1) == 1
+        #assert(quic_ack_covers(f, low + it) == got)
+        if got { count += 1 }
+    }
+    #assert(quic_ack_count(f) == count && !quic_ack_covers(f, low - 1) && !quic_ack_covers(f, low + 32))
+}
+
+#law("an acknowledgement with stated gaps reads back, and ranges below zero are refused both ways")
+ack_ranges(a: i64, b: i64, c: i64) {
+    largest = a & 0xFF
+    first = b & 0x3F
+    gap = (b >>> 6) & 0x3F
+    len = c & 0x3F
+    // The lowest packet number that the second range names.
+    low = largest - first - gap - 2 - len
+    raw = quic_ack(largest, 0, first, [gap], [len]) or []
+    #assert((quic_ack(200, 0, first, [-1 - gap], [len]) or []) == [] && (quic_ack(200, 0, first, [gap], [-1 - len]) or []) == [])
+    #assert((raw != []) == (low >= 0))
+    wire = [2] + (quic_varint(largest) or []) + [0, 1, first, gap, len]
+    fs = quic_parse_frames(wire) or []
+    #assert((fs != []) == (low >= 0))
+    if low >= 0 { #assert(raw == wire && quic_ack_intervals(fs[0]) == [largest, largest - first, low + len, low]) }
+}
+
+#law("a stream comes together from any order of pieces, and pieces sent again cost nothing")
+stream_order(text: str, order: i64, cuts: i64) {
+    ensure text != "" else { return }
+    all = law_bytes(text)
+    n = host.sys_arr_len(all)
+    s = StreamAssembler.{window: n}
+    for 0..12 {
+        from = ((order >>> (4 * it)) & 15) % n
+        len = 1 + ((cuts >>> (3 * it)) & 7)
+        to = if from + len > n { n } else { from + len }
+        moved = @s.sa_insert(from, all[from..to], to == n) or -1
+        #assert(moved >= 0 && s.ready == all[0..s.next_off] && s.sa_buffered() <= n - s.next_off)
+    }
+    // The gaps are filled and the end is known.
+    #assert((@s.sa_insert(0, all, true) or -1) >= 0 && s.ready == all && s.sa_complete() && s.sa_buffered() == 0)
+    #assert((@s.sa_insert(n, [1], false) or -1) == -1 && (@s.sa_insert(0, all[0..(n - 1)], true) or -1) == -1)
+}
+
+#law("transport parameters read back, and a second value for one is refused")
+parameters(a: i64, b: i64) {
+    x = a & QUIC_MAX_VARINT
+    y = b & QUIC_MAX_VARINT
+    raw = quic_params_encode([4, 1, 9], [x, y, 3]) or []
+    p = quic_params_decode(raw) or QParams.{}
+    #assert(p.ids == [4, 1, 9] && quic_param_int(p, 4, -1) == x && quic_param_int(p, 1, -1) == y && quic_param_int(p, 5, -1) == -1)
+    #assert((quic_params_decode(raw[0..(host.sys_arr_len(raw) - 1)]) or QParams.{}).ids == [])
+    #assert((quic_params_decode(raw + raw) or QParams.{}).ids == [])
+}
+
+#law("reset tokens and connection ids depend on their key and seed")
+tokens(a: str, b: str) {
+    ca = quic_new_cid(a, 20)
+    cb = quic_new_cid(b, 20)
+    #assert(host.sys_arr_len(ca) == 20 && (ca == cb) == (a == b) && quic_new_cid(a, 4) == ca[0..4])
+    #assert(host.sys_arr_len(quic_reset_token(a, ca)) == 16 && (quic_reset_token("k", ca) == quic_reset_token("k", cb)) == (a == b))
+    #assert(quic_same(ca, cb) == (a == b) && !quic_same(ca, ca[0..19]))
+}

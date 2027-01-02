@@ -1,0 +1,234 @@
+//! Ed25519 (RFC 8032): signatures that need nothing random.
+
+use big.{digits, from_bytes, is_less, mask_for, Modulus, size_of, to_bytes}
+use seal.{exactly}
+use sha2.{sha512}
+use words.{data_of, is_same}
+use x25519.{chosen, Number}
+
+/// A point of -x^2 + y^2 = 1 + d x^2 y^2: x and y are X / Z and Y / Z, and t is X * Y / Z. The formulas hold for all
+/// points (Hisil and others 2008).
+Point = {
+    x: Number
+    y: Number
+    z: Number
+    t: Number
+
+    plus(self, p: Step) : Point {
+        a = self.y.minus(self.x).times(p.less)
+        b = self.y.plus(self.x).times(p.more)
+        c = self.t.times(p.t)
+        zz = self.z.times(p.z)
+        of_parts(b.minus(a), zz.minus(c), zz.plus(c), b.plus(a))
+    }
+
+    twice(self) : Point {
+        a, b, zz = self.x.squared(), self.y.squared(), self.z.squared()
+        h = a.plus(b)
+        g = a.minus(b)
+        of_parts(h.minus(self.x.plus(self.y).squared()), zz.plus(zz).plus(g), g, h)
+    }
+
+    /// This point as something to add.
+    step(self) : Step {
+        z = self.z.plus(self.z).times(Number.small(1))
+        Step{more: self.y.plus(self.x), less: self.y.minus(self.x), z, t: self.t.times(twice_d())}
+    }
+
+    /// y, with the lowest bit of x above it.
+    packed(self) : _ {
+        by = self.z.inverted()
+        data = self.y.times(by).bytes()
+        data[31] = data[31] | (self.x.times(by).bytes()[0] & 1) << 7
+        data
+    }
+}
+
+of_parts(e: Number, f: Number, g: Number, h: Number) : Point => Point{x: e.times(f), y: g.times(h), z: f.times(g), t: e.times(h)}
+
+/// What a sum needs of its second point: Y + X, Y - X, 2 Z and 2 d T.
+Step = {
+    more: Number
+    less: Number
+    z: Number
+    t: Number
+}
+
+twice_d() : Number => Number{a: 0x69B9426B2F159, b: 0x35050762ADD7A, c: 0x3CF44C0038052, d: 0x6738CC7407977, e: 0x2406D9DC56DFF}
+zero() : Point => Point{x: Number.small(0), y: Number.small(1), z: Number.small(1), t: Number.small(0)}
+
+base() : Point {
+    x = Number{a: 0x62D608F25D51A, b: 0x412A4B4F6592A, c: 0x75B7171A4B31D, d: 0x1FF60527118FE, e: 0x216936D3CD6E5}
+    y = Number{a: 0x6666666666658, b: 0x4CCCCCCCCCCCC, c: 0x1999999999999, d: 0x3333333333333, e: 0x6666666666666}
+    Point{x, y, z: Number.small(1), t: x.times(y)}
+}
+
+/// One of the eight points from `row` on, turned around for a digit below zero, or zero for 0. All are read, so that
+/// nobody can see which one it was.
+picked(points: [Step], row: i64, digit: i64) : Step {
+    size = size_of(digit)
+    one = Number.small(1)
+    out = Step{more: one, less: one, z: Number.small(2), t: Number.small(0)}
+    for 0..8 {
+        p = points[row + it]
+        bit = mask_for(size, it + 1) & 1
+        out = Step{
+            more: chosen(out.more, p.more, bit), less: chosen(out.less, p.less, bit), z: chosen(out.z, p.z, bit)
+            t: chosen(out.t, p.t, bit)
+        }
+    }
+    turns = digit >>> 63
+    t = Number.small(0).minus(out.t)
+    Step{more: chosen(out.more, out.less, turns), less: chosen(out.less, out.more, turns), z: out.z, t: chosen(out.t, t, turns)}
+}
+
+/// The point times 1 to 8.
+row_of(p: Point) : [Step] {
+    first = p.step()
+    out = [first]
+    for 0..7 {
+        p = p.plus(first)
+        @out.push(p.step())
+    }
+    out
+}
+
+/// The base times 1 to 8, 16 times that, and so on: eight points for each digit.
+base_table() : [Step] {
+    known = host.__kept("Ed25519")
+    if known != none { return known }
+    table: [Step] = []
+    p = base()
+    for 0..65 {
+        for row_of(p) { @table.push(it) }
+        p = p.twice().twice().twice().twice()
+    }
+    host.__keep("Ed25519", table)
+    table
+}
+
+/// The base as often as the 32 bytes say, the highest first.
+times_base(count: _) : Point {
+    table = base_table()
+    out = zero()
+    for digit in digits(count) { out = out.plus(picked(table, 8 * index, digit)) }
+    out
+}
+
+times(p: Point, count: _) : Point {
+    row = row_of(p)
+    all = digits(count)
+    out = zero()
+    for 0..65 {
+        out = out.twice().twice().twice().twice().plus(picked(row, 0, all[64 - it]))
+    }
+    out
+}
+
+/// The point that 32 bytes stand for, or none.
+unpacked(data: _) : Point? {
+    is_odd = data[31] >>> 7
+    low = data
+    low[31] = low[31] & 127
+    y = Number.of(low)
+    if !is_same(y.bytes(), low) { return none }
+    // x^2 = (y^2 - 1) / (d y^2 + 1)
+    one = Number.small(1)
+    yy = y.squared()
+    u = yy.minus(one)
+    v = yy.times(Number{a: 0x34DCA135978A3, b: 0x1A8283B156EBD, c: 0x5E7A26001C029, d: 0x739C663A03CBB, e: 0x52036CEE2B6FF}).plus(one)
+    v3 = v.squared().times(v)
+    n = v3.squared().times(v).times(u)
+    x = n.long_power().long.raised(2).times(n).times(v3).times(u)
+    square = x.squared().times(v)
+    if !is_equal(square, u) {
+        if !is_equal(square.plus(u), Number.small(0)) { return none }
+        // This is a root of -1.
+        x = x.times(Number{a: 0x61B274A0EA0B0, b: 0xD5A5FC8F189D, c: 0x7EF5E9CBD0C60, d: 0x78595A6804C9E, e: 0x2B8324804FC1D})
+    }
+    first = x.bytes()[0] & 1
+    if first != is_odd {
+        if is_equal(x, Number.small(0)) { return none }
+        x = Number.small(0).minus(x)
+    }
+    x = x.times(one)
+    Point{x, y, z: one, t: x.times(y)}
+}
+
+is_equal(a: Number, b: Number) : bool => is_same(a.times(Number.small(1)).bytes(), b.times(Number.small(1)).bytes())
+
+/// The number of points that the multiples of the base reach.
+order() : Modulus {
+    known = host.__kept("order of Ed25519")
+    if known != none { return known }
+    n = Modulus.of(from_bytes(host.sys_hex_decode("1000000000000000000000000000000014def9dea2f79cd65812631a5cf5d3ed"), 0, 32, 1))
+    host.__keep("order of Ed25519", n)
+    n
+}
+
+/// The bytes in the opposite order: numbers have the lowest first here.
+backwards(data: _) : _ {
+    out = host.sys_bytes_new(len(data))
+    for 0..len(data) { out[len(data) - 1 - it] = data[it] }
+    out
+}
+
+number(data: _) : [i64] => from_bytes(backwards(data), 0, len(data), 1)
+
+/// The number modulo the order that a hash of all this stands for, in the form of the order.
+hashed(n: Modulus, parts: [_]) : [i64] {
+    all = host.sys_bytes_new(0)
+    for parts { all = host.sys_bytes_concat(all, it) }
+    n.enter(number(sha512(all)))
+}
+
+/// The secret number in the first half of the hash of a seed, the highest byte first. The second half makes signatures
+/// differ from each other.
+secret(hash: _) : _ {
+    low = host.sys_bytes_slice(hash, 0, 32)
+    low[0] = low[0] & 248
+    low[31] = low[31] & 127 | 64
+    backwards(low)
+}
+
++public_of(seed: _) : _ => times_base(secret(sha512(seed))).packed()
+
++signed(seed: _, message: _) : _ {
+    n = order()
+    hash = sha512(seed)
+    a = secret(hash)
+    r = hashed(n, [host.sys_bytes_slice(hash, 32, 64), message])
+    start = times_base(to_bytes(n.leave(r), 32)).packed()
+    k = hashed(n, [start, times_base(a).packed(), message])
+    s = n.leave(n.plus(n.times(k, n.enter(from_bytes(a, 0, 32, 1))), r))
+    host.sys_bytes_concat(start, backwards(to_bytes(s, 32)))
+}
+
+/// Is it a signature of the message?
++is_signed(public: _, message: _, signature: _) : bool {
+    if len(public) != 32 || len(signature) != 64 { return false }
+    n = order()
+    start = host.sys_bytes_slice(signature, 0, 32)
+    s = backwards(host.sys_bytes_slice(signature, 32, 64))
+    if !is_less(from_bytes(s, 0, 32, 1), n.m) { return false }
+    p = unpacked(public) or return false
+    // R = s B - k A
+    none_ = Number.small(0)
+    p = Point{x: none_.minus(p.x), y: p.y, z: p.z, t: none_.minus(p.t)}
+    k = to_bytes(n.leave(hashed(n, [start, public, message])), 32)
+    is_same(times_base(s).plus(times(p, k).step()).packed(), start)
+}
+
++sys_ed25519_public(seed: _) : _! {
+    host.sys_hex_encode(public_of(exactly(seed, 32, "ed25519: seed") or err { fail err }))
+}
+
++sys_ed25519_sign(seed: _, text: _) : _! {
+    host.sys_hex_encode(signed(exactly(seed, 32, "ed25519: seed") or err { fail err }, data_of("{text}")))
+}
+
++sys_ed25519_verify(public: _, text: _, signature: _) {
+    key = host.sys_hex_decode(public) or return false
+    mark = host.sys_hex_decode(signature) or return false
+    is_signed(key, data_of("{text}"), mark)
+}

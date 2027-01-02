@@ -1,0 +1,290 @@
+//! std.sys.mem — raw memory: numbers, bytes and texts at an address
+//!
+//! Import with:
+//!   use std.sys.mem
+//!
+//!   block = MemBuffer.new(16) or err { return print(err) }   // 16 bytes with a fixed address
+//!   block.set_i32(4, -7) or err { return print(err) }
+//!   n = block.i32(4) or 0                                     // -7
+//!   same = mem_i32(block.address() + 4) or 0                  // -7, by address
+//!
+//!   status = MemRegister.u32(0x4000_4400)                     // a register of a device
+//!   status.set_bits(1 << 13) or err { return print(err) }
+//!
+//! Super programs do not need this module: the compiler decides where values live and when they go.
+//! It is for memory that is not Super's: what a C library answers (`std.sys.ffi`), a mapped file
+//! (`std.sys.mmap`), and the registers of devices on a processor without an operating system.
+//!
+//! A `MemBuffer` checks every access, and frees its memory when nobody holds it any more. The
+//! functions that take an address check only that it is not in the first page, and that a number
+//! stands at a multiple of its size. **A wrong address ends the program or changes something else**,
+//! as it does in C. This module and `std.sys.ffi` are the only ones that can do that.
+//!
+//! Every access happens exactly once and in the order of the program, which devices rely on.
+
+/// The largest block, 4 GiB. A processor with 32-bit addresses has room for less than 2 GiB.
++MEM_LONGEST = 4294967296
+
+// --- by address ------------------------------------------------------------------------------
+
+/// The signed 8-bit number at `address`.
++mem_i8(address: i64) : i64! => host.sys_mem_load(address, "i8")
+/// The unsigned 8-bit number at `address`.
++mem_u8(address: i64) : i64! => host.sys_mem_load(address, "u8")
+/// The signed 16-bit number at `address`.
++mem_i16(address: i64) : i64! => host.sys_mem_load(address, "i16")
+/// The unsigned 16-bit number at `address`.
++mem_u16(address: i64) : i64! => host.sys_mem_load(address, "u16")
+/// The signed 32-bit number at `address`.
++mem_i32(address: i64) : i64! => host.sys_mem_load(address, "i32")
+/// The unsigned 32-bit number at `address`.
++mem_u32(address: i64) : i64! => host.sys_mem_load(address, "u32")
+/// The 64-bit number at `address`. An unsigned one keeps its bits.
++mem_i64(address: i64) : i64! => host.sys_mem_load(address, "i64")
+/// The 32-bit floating point number at `address`.
++mem_f32(address: i64) : f64! => host.sys_mem_load(address, "f32")
+/// The 64-bit floating point number at `address`.
++mem_f64(address: i64) : f64! => host.sys_mem_load(address, "f64")
+
+/// Store the low 8 bits of `value` at `address`.
++mem_set_u8(address: i64, value: i64) : bool! => host.sys_mem_store(address, "u8", value)
+/// Store the low 16 bits of `value` at `address`.
++mem_set_u16(address: i64, value: i64) : bool! => host.sys_mem_store(address, "u16", value)
+/// Store the low 32 bits of `value` at `address`.
++mem_set_u32(address: i64, value: i64) : bool! => host.sys_mem_store(address, "u32", value)
+/// Store the 64 bits of `value` at `address`.
++mem_set_i64(address: i64, value: i64) : bool! => host.sys_mem_store(address, "i64", value)
+/// Store `value` at `address`, rounded to 32 bits.
++mem_set_f32(address: i64, value: f64) : bool! => host.sys_mem_store(address, "f32", value)
+/// Store the 64-bit floating point number `value` at `address`.
++mem_set_f64(address: i64, value: f64) : bool! => host.sys_mem_store(address, "f64", value)
+
+/// A copy of the `n` bytes at `address`.
++mem_bytes(address: i64, n: i64) : _! => host.sys_mem_read(address, n)
+
+/// Copy a text or bytes to `address`.
++mem_write(address: i64, data: _) : bool! => host.sys_mem_write(address, data)
+
+/// The text at `address`, up to the first 0 byte, as C keeps texts.
++mem_text(address: i64) : str! => host.sys_mem_text(address)
+
+// --- blocks ----------------------------------------------------------------------------------
+
+/// The memory of a `MemBuffer`. It is freed when its last holder goes away.
+MemBlock: Drop = {
+    at: i64 = 0
+
+    drop(@self) {
+        if self.at != 0 { _ = host.sys_mem_free(self.at) }
+    }
+}
+
+/// A block of memory whose address stays the same, so that it can be given to C. Copies of the
+/// value are the same block. The address must not be used after the last of them is gone.
++MemBuffer = {
+    -block: MemBlock
+    /// How many bytes it has.
+    size: i64
+
+    /// `size` bytes that are 0, at a multiple of 16.
+    new(size: i64) : MemBuffer! {
+        at = host.sys_mem_new(size) or err { fail err }
+        MemBuffer{block: MemBlock{at}, size}
+    }
+
+    /// A copy of a text or bytes, without a 0 at the end.
+    of(data: _) : MemBuffer! {
+        raw = mem_raw(data)
+        made = MemBuffer.new(host.sys_arr_len(raw)) or err { fail err }
+        _ = made.write(0, raw) or err { fail err }
+        made
+    }
+
+    /// A text as C keeps it, with a 0 byte after it. Fails for a text with a 0 byte inside.
+    text_of(text: str) : MemBuffer! {
+        ensure host.sys_byte_find(text, host.sys_chr(0), 0) < 0 else { fail "mem: C would cut a text with a 0 byte" }
+        made = MemBuffer.new(host.sys_byte_len(text) + 1) or err { fail err }
+        _ = made.write(0, text) or err { fail err }
+        made
+    }
+
+    /// Where the first byte is.
+    address(self) : i64 => self.block.at
+
+    /// Where the byte `offset` is. Fails unless `n` bytes from there belong to the block.
+    place(self, offset: i64, n: i64) : i64! {
+        ensure mem_inside(self.size, offset, n) else { fail "mem: {n} bytes at {offset} are not in a block of {self.size}" }
+        self.block.at + offset
+    }
+
+    -load(self, offset: i64, kind: str, n: i64) : _! {
+        at = self.place(offset, n) or err { fail err }
+        host.sys_mem_load(at, kind) or err { fail err }
+    }
+
+    -store(self, offset: i64, kind: str, n: i64, value: _) : bool! {
+        at = self.place(offset, n) or err { fail err }
+        host.sys_mem_store(at, kind, value) or err { fail err }
+    }
+
+    /// The signed 8-bit number at `offset`. This and the next ones fail outside of the block, and
+    /// when `offset` is not a multiple of the size of the number.
+    i8(self, offset: i64) : i64! => self.load(offset, "i8", 1)
+    u8(self, offset: i64) : i64! => self.load(offset, "u8", 1)
+    i16(self, offset: i64) : i64! => self.load(offset, "i16", 2)
+    u16(self, offset: i64) : i64! => self.load(offset, "u16", 2)
+    i32(self, offset: i64) : i64! => self.load(offset, "i32", 4)
+    u32(self, offset: i64) : i64! => self.load(offset, "u32", 4)
+    i64(self, offset: i64) : i64! => self.load(offset, "i64", 8)
+    f32(self, offset: i64) : f64! => self.load(offset, "f32", 4)
+    f64(self, offset: i64) : f64! => self.load(offset, "f64", 8)
+
+    /// Store the low 8 bits of `value`. The next ones are the same for more bits.
+    set_u8(self, offset: i64, value: i64) : bool! => self.store(offset, "u8", 1, value)
+    set_u16(self, offset: i64, value: i64) : bool! => self.store(offset, "u16", 2, value)
+    set_i32(self, offset: i64, value: i64) : bool! => self.store(offset, "i32", 4, value)
+    set_i64(self, offset: i64, value: i64) : bool! => self.store(offset, "i64", 8, value)
+    set_f32(self, offset: i64, value: f64) : bool! => self.store(offset, "f32", 4, value)
+    set_f64(self, offset: i64, value: f64) : bool! => self.store(offset, "f64", 8, value)
+
+    /// A copy of `n` bytes from `offset`.
+    bytes(self, offset: i64, n: i64) : _! {
+        at = self.place(offset, n) or err { fail err }
+        host.sys_mem_read(at, n) or err { fail err }
+    }
+
+    /// Copy a text or bytes to `offset`.
+    write(self, offset: i64, data: _) : bool! {
+        raw = mem_raw(data)
+        at = self.place(offset, host.sys_arr_len(raw)) or err { fail err }
+        host.sys_mem_write(at, raw) or err { fail err }
+    }
+
+    /// The text from `offset` up to the first 0 byte, or to the end of the block.
+    text(self, offset: i64) : str! {
+        at = self.place(offset, 0) or err { fail err }
+        rest = host.sys_mem_read(at, self.size - offset) or err { fail err }
+        n = 0
+        while n < self.size - offset && rest[n] != 0 { n += 1 }
+        host.sys_bytes_to_str(rest[0..n])
+    }
+}
+
+/// The bytes of a text, or of a list of numbers.
+mem_raw(data: _) : _ => host.sys_bytes_concat(data, "")
+
+/// Are `n` bytes from `offset` inside of `size` bytes?
++mem_inside(size: i64, offset: i64, n: i64) : bool => offset >= 0 && n >= 0 && offset <= size && n <= size - offset
+
+// --- registers -------------------------------------------------------------------------------
+
+/// A register of a device, at an address that its data sheet gives.
++MemRegister = {
+    address: i64
+    /// `u8`, `u16`, `u32` or `i64`.
+    kind: str = "u32"
+
+    /// A register of 8 bits.
+    u8(address: i64) : MemRegister => .{address, kind: "u8"}
+    /// A register of 16 bits.
+    u16(address: i64) : MemRegister => .{address, kind: "u16"}
+    /// A register of 32 bits.
+    u32(address: i64) : MemRegister => .{address, kind: "u32"}
+    /// A register of 64 bits.
+    u64(address: i64) : MemRegister => .{address, kind: "i64"}
+
+    /// What it holds now.
+    read(self) : i64! => host.sys_mem_load(self.address, self.kind)
+
+    /// Give it a value.
+    write(self, value: i64) : bool! => host.sys_mem_store(self.address, self.kind, value)
+
+    /// Read it, set the bits of `mask`, and write it back.
+    set_bits(self, mask: i64) : bool! {
+        now = self.read() or err { fail err }
+        self.write(now | mask) or err { fail err }
+    }
+
+    /// Read it, clear the bits of `mask`, and write it back.
+    clear_bits(self, mask: i64) : bool! {
+        now = self.read() or err { fail err }
+        self.write(now & ~mask) or err { fail err }
+    }
+
+    /// Read it until the bits of `mask` are those of `value`, at most `tries` times. False when
+    /// that did not happen.
+    wait_for(self, mask: i64, value: i64, tries: i64) : bool! {
+        for 0..tries {
+            now = self.read() or err { fail err }
+            if (now & mask) == (value & mask) { return true }
+        }
+        false
+    }
+}
+
+// --- tests -----------------------------------------------------------------------------------
+
+test "numbers of every size come back from a block" {
+    block = MemBuffer.new(32) or err { panic err }
+    #assert(block.size == 32 && block.address() % 16 == 0)
+    for 0..4 { assert_eq(block.i64(it * 8) or -1, 0) }
+    #assert(block.set_u8(0, -1) or false)
+    #assert(block.set_u16(2, 0x1FFFE) or false)
+    #assert(block.set_i32(4, -7) or false)
+    #assert(block.set_i64(8, -9223372036854775807 - 1) or false)
+    #assert(block.set_f32(16, 0.1) or false)
+    #assert(block.set_f64(24, 0.1) or false)
+    assert_eq(block.u8(0) or 0, 255)
+    assert_eq(block.i8(0) or 0, -1)
+    assert_eq(block.u16(2) or 0, 65534)
+    assert_eq(block.i16(2) or 0, -2)
+    assert_eq(block.i32(4) or 0, -7)
+    assert_eq(block.u32(4) or 0, 4294967289)
+    assert_eq(block.i64(8) or 0, -9223372036854775807 - 1)
+    assert_eq(block.f32(16) or 0.0, 0.10000000149011612)
+    assert_eq(block.f64(24) or 0.0, 0.1)
+    at = block.address()
+    assert_eq(mem_i32(at + 4) or 0, -7)
+    #assert(mem_set_u32(at + 4, 5) or false)
+    assert_eq(block.i32(4) or 0, 5)
+}
+
+test "a block refuses what is outside of it or not aligned" {
+    block = MemBuffer.new(8) or err { panic err }
+    for [-1, 8, 9223372036854775807] { #assert_err(block.u8(it), "mem: 1 bytes at {it} are not in a block of 8") }
+    #assert_err(block.i64(1), "mem: 8 bytes at 1 are not in a block of 8")
+    #assert(host.__is_err(block.i32(2)))
+    #assert(host.__is_err(block.write(5, "four")))
+    #assert(host.__is_err(MemBuffer.new(-1)) && host.__is_err(MemBuffer.new(MEM_LONGEST + 1)))
+    #assert(host.__is_err(mem_u8(0)) && host.__is_err(mem_set_u8(1, 1)) && host.__is_err(mem_bytes(16, 1)) && host.__is_err(mem_text(0)))
+}
+
+test "texts and bytes" {
+    text = MemBuffer.text_of("naïve") or err { panic err }
+    assert_eq(text.size, 7)
+    assert_eq(text.text(0) or "", "naïve")
+    assert_eq(mem_text(text.address()) or "", "naïve")
+    assert_eq(text.text(4) or "", "ve")
+    assert_eq(text.text(7) or "x", "")
+    #assert(host.__is_err(MemBuffer.text_of("a" + host.sys_chr(0))))
+    raw = MemBuffer.of("abc") or err { panic err }
+    assert_eq(raw.text(1) or "", "bc")
+    #assert(raw.write(1, [120, 121]) or false)
+    assert_eq(raw.text(0) or "", "axy")
+    assert_eq(host.sys_bytes_to_str(raw.bytes(1, 2) or []), "xy")
+    #assert(mem_write(raw.address(), "z") or false)
+    assert_eq(raw.text(0) or "", "zxy")
+}
+
+test "a register keeps the bits that nobody asked for" {
+    block = MemBuffer.new(8) or err { panic err }
+    reg = MemRegister.u32(block.address() + 4)
+    #assert(reg.write(0b1010) or false)
+    #assert(reg.set_bits(0b0001) or false)
+    #assert(reg.clear_bits(0b1000) or false)
+    assert_eq(reg.read() or 0, 0b0011)
+    #assert(reg.wait_for(0b0010, 0b0010, 1) or false)
+    #assert(!(reg.wait_for(0b1000, 0b1000, 3) or true))
+    assert_eq(block.u32(0) or 1, 0)
+    assert_eq(MemRegister.u8(block.address() + 4).read() or 0, 3)
+}

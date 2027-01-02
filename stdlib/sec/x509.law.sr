@@ -1,0 +1,256 @@
+//! Laws for `std.sec.x509`: DER has one encoding per value, readers undo writers and refuse
+//! everything else, and host names match as RFC 6125 says. Certificates are built with the
+//! helpers of the module's tests.
+
+law_bytes(xs: _) : _ {
+    out = []
+    for xs { out = host.sys_arr_push(out, it & 255) }
+    out
+}
+
+/// The element that `bytes` is, or one with tag -1.
+law_tlv(bytes: _) : Tlv => der_parse(bytes) or Tlv.{tag: -1}
+
+/// `n` bytes.
+law_run(n: i64) : _ => host.sys_arr_new(n, 7)
+
+#law("a length has the short form below 128 and otherwise no leading zero")
+x509_length(n: i64) {
+    ensure n >= 0 && n < 4294967296 else { return }
+    l = der_len(n)
+    k = host.sys_arr_len(l)
+    if n < 128 {
+        #assert(l == [n])
+        return
+    }
+    v = 0
+    for 1..k { v = v * 256 + l[it] }
+    #assert(l[0] == 127 + k && v == n && l[1] != 0)
+}
+
+#law("an element is read back whole, at any place in the data")
+x509_element(tag: i64, xs: _, n: i64, before: _, after: _) {
+    ensure tag >= 0 && tag <= 255 && (tag & 31) != 31 && n >= 0 && n <= 300 else { return }
+    for [law_bytes(xs), law_run(n)] {
+        e = der_encode(tag, it)
+        t = law_tlv(e)
+        #assert(t.tag == tag && t.number == (tag & 31) && t.cls == tag / 64 && t.constructed == (tag / 32 % 2 == 1))
+        #assert(der_content(e, t) == it && der_raw(e, t) == e)
+        a = law_bytes(before)
+        data = a + e + law_bytes(after)
+        u = der_read(data, host.sys_arr_len(a)) or Tlv.{tag: -1}
+        #assert(der_raw(data, u) == e && u.end == host.sys_arr_len(a) + host.sys_arr_len(e))
+        // Exactly one element, no more and no less.
+        #assert(law_tlv(e + [0]).tag == -1 && law_tlv(e[0..(host.sys_arr_len(e) - 1)]).tag == -1)
+    }
+}
+
+#law("a tag number above 30 follows in base 128, and has no other form")
+x509_high_tag(number: i64) {
+    ensure number > 0 && number < 2097152 else { return }
+    digits = [number & 127]
+    if number > 127 { digits = [(number >> 7) & 127 | 128] + digits }
+    if number > 16383 { digits = [number >> 14 | 128] + digits }
+    t = law_tlv([191] + digits + [1, 9])
+    #assert(t.number == if number > 30 { number } else { 0 } && (t.tag == -1) == (number <= 30))
+    #assert(law_tlv([191, 128] + digits + [1, 9]).tag == -1)
+}
+
+#law("whatever parses is written back as the same bytes")
+x509_canonical(tag: i64, lead: i64, xs: _) {
+    ensure tag >= 0 && tag <= 255 && lead >= 0 && lead <= 131 else { return }
+    data = [tag, lead] + law_bytes(xs)
+    t = der_read(data, 0) or err { return }
+    if t.number < 31 { #assert(der_encode(t.tag, der_content(data, t)) == data[0..t.end]) }
+}
+
+#law("a sequence gives back its elements")
+x509_children(a: _, b: i64, c: str) {
+    parts = [der_octets(law_bytes(a)), der_int(b), der_utf8(c), der_seq([])]
+    e = der_seq(parts)
+    kids = der_children(e, law_tlv(e)) or []
+    #assert(host.sys_arr_len(kids) == 4)
+    for kids { #assert(der_raw(e, it) == parts[index]) }
+    // A child may not reach past its parent.
+    #assert((der_children([48, 2, 4, 1, 9], Tlv.{constructed: true, start: 2, end: 4, size: 2}) or [1]) == [1])
+}
+
+#law("an integer has one shortest encoding, and no other is read")
+x509_integer(n: i64) {
+    e = der_int(n)
+    #assert((der_int_value(e, law_tlv(e)) or n + 1) == n)
+    body = der_content(e, law_tlv(e))
+    longer = der_encode(DER_INTEGER, [if n < 0 { 255 } else { 0 }] + body)
+    #assert((der_int_value(longer, law_tlv(longer)) or 77) == 77 && (der_int_hex(longer, law_tlv(longer)) or "no") == "no")
+    if n >= 0 { #assert(der_int_bytes([0, 0] + body) == e) }
+}
+
+#law("a boolean is 0 or 255")
+x509_boolean(b: i64) {
+    ensure b >= 0 && b <= 255 else { return }
+    e = [1, 1, b]
+    ok = true
+    v = der_bool_value(e, law_tlv(e)) or err {
+        ok = false
+        false
+    }
+    #assert(ok == (b == 0 || b == 255) && v == (b == 255))
+    if ok { #assert(der_bool(v) == e) }
+}
+
+#law("unused bits of a bit string are at most seven, and zero")
+x509_bits(xs: _, last: i64, unused: i64) {
+    ensure last >= 0 && last <= 255 && unused >= 0 && unused <= 9 else { return }
+    bytes = law_bytes(xs) + [last]
+    e = der_bits(bytes, unused)
+    good = unused <= 7 && last % (1 << unused) == 0
+    #assert((der_bitstring(e, law_tlv(e)) or []) == if good { [unused, bytes] } else { [] })
+}
+
+#law("an object identifier survives both directions")
+x509_oid(a: i64, b: i64, c: i64, d: i64) {
+    ensure a >= 0 && a <= 2 && b >= 0 && b <= 5000 && c >= 0 && d >= 0 && c < 100000000000000000 && d < 100000000000000000 else { return }
+    text = "{a}.{b}.{c}.{d}"
+    for [text + ".", "{a}..{c}", "{a}.{b}.0{c}", "{a}.{b}.-{c}", "{a}"] { #assert((der_oid(it) or []) == []) }
+    e = der_oid(text) or []
+    #assert((e != []) == (a == 2 || b < 40))
+    if e != [] { #assert((der_oid_value(e, law_tlv(e)) or "") == text) }
+}
+
+#law("an identifier is read only in its shortest form and up to its last byte")
+x509_oid_bytes(xs: _) {
+    bytes = law_bytes(xs)
+    ensure host.sys_arr_len(bytes) < 9 else { return }
+    text = der_oid_text(bytes) or err { return }
+    e = der_oid(text) or []
+    if e != [] { #assert(der_content(e, law_tlv(e)) == bytes) }
+    #assert((der_oid_text(bytes + [128]) or "no") == "no" && (der_oid_text(bytes + [128, 1]) or "no") == "no")
+}
+
+#law("every second from year 0 to 9999 is written and read back")
+x509_time(ts: i64) {
+    ensure ts >= -62167219200 && ts <= 253402300799 else { return }
+    e = der_time(ts)
+    t = law_tlv(e)
+    #assert((der_time_value(e, t) or ts + 1) == ts)
+    // RFC 5280: two-digit years exactly for 1950 to 2049.
+    #assert((t.tag == DER_UTCTIME) == (ts >= -631152000 && ts < 2524608000))
+}
+
+#law("a calendar date is refused unless the calendar has it")
+x509_calendar(y: i64, m: i64, d: i64, s: i64) {
+    ensure y >= 0 && y <= 9999 && m >= 0 && m <= 13 && d >= 0 && d <= 32 && s >= 0 && s < 86400 else { return }
+    days = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31, 0]
+    last = days[m]
+    if m == 2 && (y % 4 == 0 && y % 100 != 0 || y % 400 == 0) { last = 29 }
+    ts = x509_unix_from_civil(y, m, d, s / 3600, s / 60 % 60, s % 60) or -999999999999
+    #assert((ts != -999999999999) == (d >= 1 && d <= last))
+    ensure d >= 1 && d <= last else { return }
+    iso = x509_unix_iso(ts)
+    #assert(iso[0..10] == "{xc_pad(y, 4)}-{xc_pad(m, 2)}-{xc_pad(d, 2)}")
+    #assert((x509_unix_from_civil(y, m, d, 24, 0, 0) or -1) == -1 && (x509_unix_from_civil(y, m, d, 0, 0, 60) or -1) == -1)
+}
+
+#law("PEM gives back its bytes, among other text and with either line end")
+x509_pem(xs: _, n: i64, note: str) {
+    ensure n >= 0 && n <= 200 && host.sys_str_find(note, "-----") < 0 else { return }
+    for [law_bytes(xs), law_run(n)] {
+        text = pem_encode("THING", it)
+        #assert((pem_decode_label("{note}\n{text}{note}", "THING") or [-1]) == it)
+        #assert((pem_decode_label(xc_join(xc_split(text, "\n"), "\r\n"), "THING") or [-1]) == it)
+        #assert((pem_decode_label(text, "OTHER") or [-1]) == [-1])
+        // The last line is missing, or belongs to another block.
+        #assert((pem_decode_label(text[0..(host.sys_str_len(text) - 5)], "THING") or [-1]) == [-1])
+        for xc_split(text, "\n") { #assert(host.sys_str_len(it) <= 64) }
+    }
+}
+
+#law("a wildcard stands for one whole first label")
+x509_wildcard(a: str, b: str) {
+    ensure host.sys_str_find(a + b, ".") < 0 && host.sys_str_find(a + b, "*") < 0 else { return }
+    #assert(x509_dns_match("*.example.com", a + ".example.com") == (a != ""))
+    #assert(!x509_dns_match("*.example.com", a + "." + b + ".example.com") && !x509_dns_match("*.example.com", "example.com" + a))
+    // Not below a single label, and not for a part of a label.
+    #assert(!x509_dns_match("*." + a, b + "." + a) && !x509_dns_match("x" + a + "*.example.com", "x" + a + b + ".example.com"))
+    #assert(x509_dns_match(a + ".example.com", b + ".EXAMPLE.com") == (xc_lower(a) == xc_lower(b)))
+}
+
+#law("a certificate is good for the names in it, and its common name counts only without any")
+x509_host(name: str, cn: str) {
+    raw = host.sys_str_to_bytes(name)
+    ensure xc_is_ascii(raw) && name != "" && host.sys_str_find(name, "*") < 0 && host.sys_str_find(name, ".") < 0 && host.sys_str_find(name, ":") < 0 else { return }
+    c = xt_host_cert([xt_dns(name)], cn)
+    #assert(x509_matches_host(c, name) && x509_matches_host(c, cn) == (xc_lower(name) == xc_lower(cn)))
+    #assert(!x509_matches_host(c, name + ".evil") && !x509_matches_host(c, "evil." + name) && !x509_matches_host(c, ""))
+    mail = xt_host_cert([der_encode(129, raw)], name)
+    #assert(!x509_matches_host(mail, name))
+    #assert(x509_matches_host(xt_host_cert([], name), name))
+}
+
+#law("an address in a certificate matches that address only")
+x509_address(a: i64, b: i64) {
+    ensure a >= 0 && b >= 0 && a <= 4294967295 && b <= 4294967295 else { return }
+    v4 = [a >> 24, (a >> 16) & 255, (a >> 8) & 255, a & 255]
+    c = xt_host_cert([der_encode(135, v4)], "x")
+    other = "{b >> 24}.{(b >> 16) & 255}.{(b >> 8) & 255}.{b & 255}"
+    #assert(x509_matches_host(c, x509_ip_text(v4) or "") && x509_matches_host(c, other) == (a == b))
+    v6 = v4 + [0, 0, 0, 0, 0, 0, 0, 0] + v4
+    d = xt_host_cert([der_encode(135, v6)], "x")
+    full = x509_ip_text(v6) or ""
+    #assert(x509_matches_host(d, full) && x509_matches_host(d, full[0..9] + "::" + full[30..39]) && !x509_matches_host(d, other))
+}
+
+#law("a built certificate reads back, and every cut or changed length is refused")
+x509_certificate(serial: i64, from: i64, span: i64, cut: i64) {
+    ensure serial >= 0 && from >= 0 && from < 4000000000 && span >= 0 && span < 4000000000 else { return }
+    alg = xt_alg("1.2.840.10045.4.3.2")
+    der = xt_make(xt_v3(), der_int(serial), alg, alg, xt_name("CA"), from, from + span, xt_name("leaf"), xt_ec_spki(), [xt_ext("2.5.29.17", false, xt_san([xt_dns("a.test")]))], NOTHING)
+    c = xt_p(der)
+    #assert(c.version == 3 && c.not_before == from && c.not_after == from + span && c.subject_cn == "leaf" && c.issuer_cn == "CA" && c.sans == ["DNS:a.test"])
+    #assert(x509_valid_at(c, from) && x509_valid_at(c, from + span) && !x509_valid_at(c, from - 1) && !x509_valid_at(c, from + span + 1))
+    v = 0
+    for 0..host.sys_str_len(c.serial) { v = v * 16 + enc_hex_value(c.serial[it]) }
+    #assert(v == serial)
+    n = host.sys_arr_len(der)
+    k = (cut & 0xFFFF_FFFF) % n
+    #assert(xt_p(der[0..k]).serial == "failed" && xt_p(der + [k & 255]).serial == "failed")
+}
+
+#law("arbitrary bytes never pass for a certificate")
+x509_garbage(xs: _) {
+    #assert(xt_p(law_bytes(xs)).serial == "failed" && xt_p(der_seq([law_bytes(xs)])).serial == "failed")
+    #assert(xt_p(der_seq([der_seq([]), der_seq([]), law_bytes(xs)])).serial == "failed")
+}
+
+#law("only a CA that signed under its own name and key id can have issued")
+x509_issuer(a: str, b: str, ca: bool) {
+    ski = xt_seq_bytes(20)
+    leaf = xt_leaf_cert(b, ski)
+    #assert(x509_issued_by(leaf, xt_ca_cert(a, ski, ca, [4])) == (ca && a == b))
+}
+
+#law("a CA with another key id, or that may not sign, has not issued")
+x509_wrong_issuer() {
+    ski = xt_seq_bytes(20)
+    leaf = xt_leaf_cert("CA", ski)
+    #assert(!x509_issued_by(leaf, xt_ca_cert("CA", xt_repeat(1, 20), true, [4])) && !x509_issued_by(leaf, xt_ca_cert("CA", ski, true, [128])))
+}
+
+#law("a name's text cannot be taken for another name's")
+x509_name_text(a: str, b: str) {
+    one = xt_name_text(der_seq([xt_rdn("2.5.4.3", der_utf8(a))]))
+    two = xt_name_text(der_seq([xt_rdn("2.5.4.3", der_utf8(b))]))
+    #assert((one == two) == (a == b))
+    both = xt_name_text(der_seq([xt_rdn("2.5.4.10", der_utf8(b)), xt_rdn("2.5.4.3", der_utf8(a))]))
+    #assert(both == one + ",O=" + two[3..host.sys_str_len(two)] && one != both)
+}
+
+#law("hex and equality of byte arrays")
+x509_bytes(xs: _, ys: _) {
+    a = law_bytes(xs)
+    b = law_bytes(ys)
+    #assert(x509_same(a, b) == (a == b) && x509_same(a, a) && !x509_same(a, a + [0]))
+    h = x509_hex(a)
+    #assert(host.sys_str_len(h) == 2 * host.sys_arr_len(a))
+    for a { #assert(enc_hex_value(h[index * 2]) * 16 + enc_hex_value(h[index * 2 + 1]) == it) }
+}

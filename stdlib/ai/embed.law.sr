@@ -1,0 +1,186 @@
+//! Laws for `std.ai.embed`: similarity at any scale, a search checked against the rank of every
+//! row, and byte-pair merging that keeps the text.
+
+/// `n` components from an array of integers, between -16 and 16 in steps of 1/32.
+law_vec(ks: _, from: i64, n: i64) {
+    out = []
+    have = host.sys_arr_len(ks)
+    for 0..n {
+        k = 0
+        if have > 0 { k = ks[(from + it) % have] + 37 * (from + it) }
+        out = host.sys_arr_push(out, host.sys_to_float((k & 1023) - 512) / 32.0)
+    }
+    out
+}
+
+law_near(a: f64, b: f64, tol: f64) : bool => host.sys_abs(a - b) <= tol
+
+/// Text of a few letters, so that merges apply often.
+law_words(ks: _) : str {
+    letters = ["t", "h", "e", " ", "i", "n", "g", "a", "é", "#"]
+    out = ""
+    for ks { out = out + letters[(it & 1023) % 10] }
+    out
+}
+
+law_scaled(a: _, k: f64) {
+    out = []
+    for a { out = host.sys_arr_push(out, it * k) }
+    out
+}
+
+#law("the scalar product is symmetric and linear, and the distance follows from it")
+embed_dot(ks: _, i: i64) {
+    n = i & 7
+    a = law_vec(ks, 0, n)
+    b = law_vec(ks, 3, n)
+    c = law_vec(ks, 9, n)
+    sum = []
+    for 0..n { sum = host.sys_arr_push(sum, b[it] + c[it]) }
+    // Exact: the products are multiples of 2^-10 far below 2^43.
+    #assert(emb_dot(a, b) == emb_dot(b, a) && emb_dot(a, sum) == emb_dot(a, b) + emb_dot(a, c))
+    #assert(law_near(emb_norm(a) * emb_norm(a), emb_dot(a, a), 1.0e-11))
+    #assert(law_near(emb_l2(a, b) * emb_l2(a, b), emb_dot(a, a) - 2.0 * emb_dot(a, b) + emb_dot(b, b), 1.0e-11))
+    #assert(emb_l2(a, a) == 0.0 && emb_l2(a, c) <= emb_l2(a, b) + emb_l2(b, c) + 1.0e-12)
+}
+
+#law("the cosine depends on directions only, whatever the lengths of the vectors")
+embed_cosine(ks: _, i: i64, power: i64, other: i64) {
+    n = (i & 7) + 1
+    a = law_vec(ks, 0, n)
+    b = law_vec(ks, 5, n)
+    c = emb_cosine(a, b)
+    #assert(host.sys_abs(c) <= 1.0 + 1.0e-14)
+    if emb_norm(a) == 0.0 || emb_norm(b) == 0.0 {
+        #assert(c == 0.0)
+        return
+    }
+    #assert(law_near(c * emb_norm(a) * emb_norm(b), emb_dot(a, b), 1.0e-10))
+    k = host.sys_pow(10.0, host.sys_to_float(power % 301))
+    k2 = host.sys_pow(10.0, host.sys_to_float(other % 301))
+    far = law_scaled(a, k)
+    #assert(law_near(emb_cosine(far, b), c, 1.0e-14) && law_near(emb_cosine(law_scaled(b, k2), law_scaled(far, -1.0)), 0.0 - c, 1.0e-14))
+    #assert(law_near(emb_norm(far) / k, emb_norm(a), 1.0e-12) && law_near(emb_l2(far, law_scaled(b, k)) / k, emb_l2(a, b), 1.0e-12))
+    u = emb_normalize(far)
+    #assert(host.sys_arr_len(u) == n && law_near(emb_norm(u), 1.0, 1.0e-14) && law_near(emb_cosine(u, a), 1.0, 1.0e-14))
+}
+
+#law("a search returns the best rows in order, the lower index first among equals")
+embed_search(ks: _, i: i64, k: i64) {
+    rows = []
+    for 0..(i & 15) { rows = host.sys_arr_push(rows, [host.sys_to_float((it * i) & 3), 1.0]) }
+    // One row of another length: never better than a comparable one.
+    rows = host.sys_arr_push(rows, [1.0])
+    n = host.sys_arr_len(rows)
+    q = law_vec(ks, 1, 2)
+    want = k & 15
+    for [EMB_COSINE, EMB_DOT, EMB_L2] {
+        metric = it
+        hits = emb_search(q, rows, want, metric)
+        #assert(host.sys_arr_len(hits) == (want < n ? want : n) && emb_top_k(q, rows, want, metric) == hits.map(it.index))
+        rank = [0; n]
+        for hits {
+            #assert(it.score == emb_score(q, rows[it.index], metric))
+            rank[it.index] = index + 1
+        }
+        // Every row is placed exactly where the number of rows before it says.
+        for row in 0..n {
+            s = emb_score(q, rows[row], metric)
+            before = 0
+            for 0..n {
+                other = emb_score(q, rows[it], metric)
+                if other > s || (other == s && it < row) { before += 1 }
+            }
+            #assert(rank[row] == (before < want ? before + 1 : 0))
+        }
+    }
+    #assert(host.sys_arr_len(emb_search(q, rows, -1 - want, EMB_DOT)) == 0)
+}
+
+#law("every metric scores the vector itself at least as high as its opposite")
+embed_scores(ks: _, i: i64) {
+    a = law_vec(ks, 0, (i & 7) + 1)
+    back = law_scaled(a, -1.0)
+    for [EMB_COSINE, EMB_DOT, EMB_L2] { #assert(emb_score(a, a, it) >= emb_score(a, back, it)) }
+    #assert(emb_score(a, a, EMB_L2) == 0.0 && emb_score(a, back, EMB_L2) == 0.0 - emb_l2(a, back))
+    #assert(emb_score(a, back, EMB_DOT) == emb_dot(a, back) && emb_score(a, back, EMB_COSINE) == emb_cosine(a, back))
+}
+
+/// The same by trying the rules one after the other, from the first again after each success.
+law_units(v: EmbVocab, text: str) {
+    units = emb_chars(text)
+    r = 0
+    while r < host.sys_arr_len(v.merge_left) {
+        shorter = emb_merge_pair(units, v.merge_left[r], v.merge_right[r])
+        r = host.sys_arr_len(shorter) < host.sys_arr_len(units) ? 0 : r + 1
+        units = shorter
+    }
+    units
+}
+
+#law("merged units spell the text and no rule applies to them any more")
+embed_units(ks: _) {
+    v = EmbVocab.mini()
+    text = law_words(ks)
+    units = emb_bpe_units(v, text)
+    joined = ""
+    for units { joined = joined + it }
+    #assert(joined == text)
+    for 1..host.sys_arr_len(units) { #assert(v.rank(units[it - 1], units[it]) == -1) }
+    #assert(units == law_units(v, text))
+    // Ids name the units; what the vocabulary does not know is id 0 and decodes to nothing.
+    ids = emb_bpe_encode(v, text)
+    #assert(host.sys_arr_len(ids) == host.sys_arr_len(units))
+    known = ""
+    for units {
+        #assert(ids[index] == (it == "é" || it == "#" ? 0 : v.id_of(it)))
+        if ids[index] > 0 { known = known + it }
+    }
+    #assert(emb_bpe_decode(v, ids) == known)
+}
+
+#law("a merge joins every pair from the left and nothing else")
+embed_merge(ks: _) {
+    units = emb_chars(law_words(ks))
+    out = emb_merge_pair(units, "t", "h")
+    at = 0
+    for out {
+        if it == "th" {
+            #assert(units[at] == "t" && units[at + 1] == "h")
+            at += 2
+        } else {
+            #assert(it == units[at] && !(it == "t" && at + 1 < host.sys_arr_len(units) && units[at + 1] == "h"))
+            at += 1
+        }
+    }
+    #assert(at == host.sys_arr_len(units))
+}
+
+#law("a vocabulary numbers its tokens and rules in the order they came")
+embed_vocab(ks: _) {
+    v = EmbVocab.empty()
+    seen = ["<unk>"]
+    #assert(@v.add_token("<unk>") == 0 && v.size() == 1)
+    for ks {
+        tok = "w{it & 7}"
+        id = @v.add_token(tok)
+        if id == host.sys_arr_len(seen) { seen = host.sys_arr_push(seen, tok) }
+        #assert(seen[id] == tok && v.id_of(tok) == id && v.size() == host.sys_arr_len(seen))
+    }
+    #assert(@v.add_merge("w1", "x") == 0 && @v.add_merge("w1", "x") == 1 && @v.add_merge("x", "w1") == 2)
+    #assert(v.rank("w1", "x") == 0 && v.rank("x", "w1") == 2 && v.rank("x", "x") == -1 && v.id_of("w1x") > 0)
+    #assert(emb_split_space("w1 x y") == ["w1", "x y"] && emb_split_space("w1") == ["w1", ""])
+}
+
+#law("a hashed embedding counts tokens, so their order does not matter")
+embed_hash(ks: _, i: i64) {
+    v = EmbVocab.mini()
+    dim = (i & 31) + 1
+    text = law_words(ks)
+    e = emb_hash_embed(v, text, dim)
+    #assert(host.sys_arr_len(e) == dim && law_near(emb_norm(e), text == "" ? 0.0 : 1.0, 1.0e-14))
+    // The space separates merges, so these two texts have the same tokens.
+    ab = emb_hash_embed(v, text + " x ing", dim)
+    ba = emb_hash_embed(v, "ing x " + text, dim)
+    #assert(emb_l2(ab, ba) < 1.0e-14 && emb_hash_embed(v, text, 0 - dim) == [])
+}

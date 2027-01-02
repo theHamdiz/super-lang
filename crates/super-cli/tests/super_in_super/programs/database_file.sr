@@ -1,0 +1,111 @@
+//! A database in memory and one in a file: values of every kind, parameters, transactions, locks and mistakes.
+
+use std.db.sqlite
+
+Note = {
+    id: i64
+    body: str
+    done: bool
+}
+
+shown(found: _!) {
+    rows = found or err { return print("error: {err}") }
+    print("{rows}")
+}
+
+values(db: Sqlite) {
+    db.exec("CREATE TABLE v (id INTEGER PRIMARY KEY, t TEXT, x REAL, raw BLOB, ok BOOLEAN)") or err { return print(err) }
+    text = "it's \"quoted\" — 日本 ☕\n"
+    print(db.run("INSERT INTO v (t, x, raw, ok) VALUES (?, ?, ?, ?)", [text, 0.1, host.sys_bytes_new(3), true]) or -1)
+    print(db.run("INSERT INTO v (t, x, ok) VALUES (:t, :x, @ok)", {t: {deep: [1, none]}, x: 7, ok: false}) or -1)
+    print(db.run("INSERT INTO v (t) VALUES ($2), ($1), ($2)", ["one", none]) or -1)
+    shown(db.query("SELECT * FROM v ORDER BY id", []))
+    // Some versions of SQLite do not read such a number exactly from the text.
+    shown(db.query("SELECT 9223372036854775807 AS big, ? AS wide, NULL AS nil, x'00ff' AS raw, '' AS empty", [-1.5e300]))
+    shown(db.table("SELECT id, ok FROM v WHERE id < ?", [3]))
+    shown(db.query("SELECT 1 AS a WHERE 0", []))
+    print("{db.last_id()} {db.changes()} {db.in_tx()}")
+}
+
+mistakes(db: Sqlite) {
+    shown(db.query("SELEC 1", []))
+    shown(db.query("SELECT * FROM nowhere", []))
+    shown(db.query("SELECT ?, ?", [1]))
+    shown(db.query("SELECT :a", {b: 1}))
+    shown(db.query("SELECT ?", {b: 1}))
+    shown(db.query("SELECT 1; SELECT 2", []))
+    shown(db.query("SELECT 1; -- nothing more", []))
+    shown(db.query("SELECT ?2", [1, "two"]))
+    shown(db.query("SELECT '日本' || nope", []))
+    db.exec("CREATE TABLE one (a INTEGER PRIMARY KEY, b TEXT NOT NULL UNIQUE)") or false
+    db.exec("INSERT INTO one VALUES (1, 'x'); INSERT INTO one VALUES (1, 'y')") or err { print("error: {err}") }
+    db.run("INSERT INTO one VALUES (2, 'x')", []) or err {
+        print("error: {err}")
+        0
+    }
+    db.run("INSERT INTO one VALUES (2, ?)", [none]) or err {
+        print("error: {err}")
+        0
+    }
+    Sqlite.open("/nowhere/at/all.db") or err { print("error: {err}") }
+    Sqlite.open("/tmp/a\u{0}b.db") or err { print("error: {err}") }
+    host.sys_sqlite_open(":memory:", "up") or err { print("error: {err}") }
+    print("{host.sys_sqlite_close(12345)}")
+}
+
+files() {
+    path = "{host.sys_temp_dir()}/super-programs-{host.sys_mono_ns()}.db"
+    db = Sqlite.open(path) or err { return print(err) }
+    db.exec("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT, done BOOLEAN); INSERT INTO notes (body, done) VALUES ('a', 1), ('b', 0)") or err { print(err) }
+    other = Sqlite.open(path) or err { return print(err) }
+    db.exec("BEGIN IMMEDIATE") or false
+    print("{db.in_tx()} {other.in_tx()}")
+    other.busy_timeout(30) or false
+    other.run("INSERT INTO notes (body) VALUES ('c')", []) or err {
+        print("error: {err}")
+        0
+    }
+    shown(other.query("SELECT count(*) AS n FROM notes", []))
+    // A task that waits for the lock lets the one that holds it go on.
+    other.busy_timeout(5000) or false
+    waits = spawn { other.run("INSERT INTO notes (body, done) VALUES ('c', 1)", []) }
+    host.sys_sleep_ms(20)
+    db.run("DELETE FROM notes WHERE id = ?", [1]) or 0
+    db.exec("COMMIT") or false
+    print("{await waits}")
+    notes = db.query(Note, "SELECT * FROM notes", []) or []
+    for notes { print("{it.id} {it.body} {it.done}") }
+    db.backup(path + ".copy") or err { print(err) }
+    copy = Sqlite.open_readonly(path + ".copy") or err { return print(err) }
+    shown(copy.query("SELECT * FROM notes", []))
+    copy.run("DELETE FROM notes", []) or err {
+        print("error: {err}")
+        0
+    }
+    // Nothing that such a connection says lets it write.
+    copy.exec("PRAGMA query_only = 0; DELETE FROM notes") or err { print("error: {err}") }
+    // Another connection changes a table that a statement of this one knows already.
+    shown(db.query("SELECT * FROM notes WHERE id = 2", []))
+    other.exec("ALTER TABLE notes DROP COLUMN done; ALTER TABLE notes ADD COLUMN stars BOOLEAN DEFAULT 1") or err { print(err) }
+    shown(db.query("SELECT * FROM notes WHERE id = 2", []))
+    // One that is new has to wait for a lock too.
+    db.exec("BEGIN EXCLUSIVE") or false
+    fresh = Sqlite.open_readonly(path) or err { return print(err) }
+    waits = spawn { fresh.query("SELECT id AS n FROM notes ORDER BY id", []) }
+    host.sys_sleep_ms(20)
+    db.exec("COMMIT") or false
+    shown(await waits)
+    @fresh.close()
+    @db.close()
+    shown(db.query("SELECT 1", []))
+    @copy.close()
+    @other.close()
+    for ["", "-wal", "-shm", ".copy", ".copy-wal", ".copy-shm"] { host.sys_remove(path + it) or false }
+}
+
+main() {
+    db = Sqlite.open(":memory:") or err { return print(err) }
+    values(db)
+    mistakes(db)
+    files()
+}

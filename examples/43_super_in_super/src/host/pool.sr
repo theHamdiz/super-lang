@@ -1,0 +1,145 @@
+//! What a program holds by a number: a connection to a database, or a pool of them.
+//!
+//! Connections lie on a shelf while nobody uses them, so whoever needs one waits there. The shelf of a pool has a place
+//! for every connection that it may open, with or without one in it.
+
+use wire.{lost, mistaken}
+
+/// A connection.
++Client = trait {
+    is_broken(self) : bool
+    /// Does it still answer, after so many seconds without use?
+    is_alive(@self, idle: i64) : bool
+    /// Forgets what somebody did with it, who may have `held` it for several statements.
+    reset(@self, held: bool) : bool!
+    close(@self)
+}
+
+/// The settings of a pool.
++Settings = trait {
+    connected(self) : Client!
+    /// How many seconds one waits for a connection at most.
+    patience(self) : i64 => 30
+}
+
+/// What belongs to a shelf.
+Held = {
+    shelf: i64
+    driver: str
+    /// How a pool connects, or none for a connection.
+    settings: Settings?
+    size: i64 = 1
+    /// How many milliseconds a pool lets one wait.
+    patience: i64 = -1
+    /// The pool that gets the connection back, or 0.
+    home: i64 = 0
+}
+
+Place = {
+    client: _
+    /// When it was used last.
+    since: i64
+}
+
+SECOND = 1_000_000_000
+
+/// A number for the connection.
++kept(driver: str, client: Client, home: i64) : i64 {
+    shelf = host.sys_shelf_new()
+    host.__label(shelf, Held{shelf, driver, settings: none, home})
+    host.sys_shelf_put(shelf, client)
+    shelf
+}
+
+/// A number for a pool of at most `size` connections. It opens one at once, so wrong settings are noticed here.
++pooled(driver: str, settings: Settings, size: i64) : i64! {
+    ensure size >= 1 && size <= 10000 else { fail mistaken(driver, "pool size must be between 1 and 10000") }
+    first = settings.connected() or err { fail err }
+    shelf = host.sys_shelf_new()
+    host.__label(shelf, Held{shelf, driver, settings, size, patience: settings.patience() * 1000})
+    for 1..size { host.sys_shelf_put(shelf, Place{client: none, since: 0}) }
+    host.sys_shelf_put(shelf, Place{client: first, since: host.sys_mono_ns()})
+    shelf
+}
+
+/// What has that number.
++held_by(driver: str, id: i64) : Held! {
+    held = host.__label_of(id)
+    ensure held != none && held.driver == driver else { fail mistaken(driver, "the connection is closed") }
+    held
+}
+
+/// A connection for this task alone. `patience` is for a pool, in milliseconds; its own one if it is negative.
++taken(held: Held, patience: i64) : _! {
+    settings = held.settings or {
+        client: Client = host.sys_shelf_take(held.shelf, -1) or { fail mistaken(held.driver, "the connection is closed") }
+        if client.is_broken() {
+            host.sys_shelf_put(held.shelf, client)
+            fail lost(held.driver, "the connection is closed")
+        }
+        return client
+    }
+    wait = patience < 0 ? held.patience : patience
+    place = host.sys_shelf_take(held.shelf, wait) or err {
+        busy = "all {held.size} pool connections are busy (waited {wait} ms)"
+        fail mistaken(held.driver, err == "busy" ? busy : "the pool is closed")
+    }
+    client = place.client
+    if client != none {
+        note = host.__noted()
+        if @client.is_alive((host.sys_mono_ns() - place.since) / SECOND) { return client }
+        host.__note(note)
+        @client.close()
+    }
+    settings.connected() or err {
+        host.sys_shelf_put(held.shelf, Place{client: none, since: 0})
+        fail err
+    }
+}
+
+/// Puts it back. Whoever `held` it for any number of statements may have left anything behind.
++put_back(held: Held, client: Client, was_held: bool) {
+    if held.settings == none {
+        if !host.sys_shelf_put(held.shelf, client) { let_go(held, client) }
+        return none
+    }
+    // Why a statement failed matters more than what went wrong here.
+    note = host.__noted()
+    is_good = !client.is_broken() && (@client.reset(was_held) or false) && !client.is_broken()
+    host.__note(note)
+    if !is_good { @client.close() }
+    fits = host.sys_shelf_put(held.shelf, Place{client: is_good ? client : none, since: host.sys_mono_ns()})
+    if is_good && !fits { @client.close() }
+    none
+}
+
+/// The end of a connection that has a number: it is closed, or goes back to its pool.
+let_go(held: Held, client: Client) {
+    home = held.home == 0 ? none : host.__label_of(held.home)
+    if home != none { put_back(home, client, true) } else { @client.close() }
+    none
+}
+
+/// Closes what has that number. False if nothing has it.
++closed(driver: str, id: i64) : bool {
+    held = host.__label_of(id)
+    if held == none { return false }
+    if held.driver != driver { return false }
+    for host.sys_shelf_close(id) {
+        if held.settings == none {
+            let_go(held, it)
+        } else if it.client != none {
+            client = it.client
+            @client.close()
+        }
+    }
+    true
+}
+
+/// A connection of the pool with a number of its own; closing that gives it back.
++borrowed(driver: str, pool: i64, patience: i64) : i64! {
+    held = held_by(driver, pool) or err { fail err }
+    ensure held.settings != none else { fail mistaken(driver, "not a pool") }
+    client = taken(held, patience) or err { fail err }
+    kept(driver, client, pool)
+}
